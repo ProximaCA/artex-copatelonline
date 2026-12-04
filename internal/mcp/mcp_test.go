@@ -605,6 +605,16 @@ func TestAutoCaptureSkipsLessonRecordErrorsAndCollapsesUnknownTools(t *testing.T
 		t.Fatalf("expected invalid copatel_lesson_record not to create _global dir, statErr=%v", statErr)
 	}
 
+	// Empty list response must encode empty JSON arrays, never null.
+	emptyList := invoke("copatel_lesson_record", `{"action":"list"}`)
+	if emptyList.IsError {
+		t.Fatalf("expected empty list to succeed: %+v", emptyList)
+	}
+	emptyListRaw, _ := json.Marshal(emptyList.StructuredContent)
+	if strings.Contains(string(emptyListRaw), "null") || !strings.Contains(string(emptyListRaw), `"lessons":[]`) || !strings.Contains(string(emptyListRaw), `"cheatsheet":[]`) {
+		t.Fatalf("expected non-null empty arrays on MCP lesson list, got %s", string(emptyListRaw))
+	}
+
 	// Many distinct unknown tool names collapse into a single unknown_tool/UNKNOWN_TOOL lesson.
 	for i := range 5 {
 		res := invoke(fmt.Sprintf("typo_tool_%d", i), `{}`)

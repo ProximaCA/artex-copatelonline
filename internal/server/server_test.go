@@ -720,4 +720,30 @@ func TestLessonsStorageErrorsReturnHTTP500WithoutHostPathDisclosure(t *testing.T
 	if !strings.Contains(string(persistBody), "INTERNAL_ERROR") || strings.Contains(string(persistBody), blockDir) {
 		t.Fatalf("expected INTERNAL_ERROR without host path %q, got %s", blockDir, string(persistBody))
 	}
+
+	// 3. Empty store returns JSON [] arrays for lessons and cheatsheet (never null).
+	emptyStore, err := hive.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore empty: %v", err)
+	}
+	emptyEng := NewWithOptions(Options{
+		Version:    "v2.7.0",
+		AdminToken: "tok-500",
+		Hive:       emptyStore,
+		Registry:   validator.NewRegistry(),
+	})
+	emptyTS := httptest.NewServer(emptyEng.Handler())
+	defer emptyTS.Close()
+
+	emptyReq, _ := http.NewRequest(http.MethodGet, emptyTS.URL+"/api/v1/lessons", nil)
+	emptyReq.Header.Set("Authorization", "Bearer tok-500")
+	emptyResp, err := http.DefaultClient.Do(emptyReq)
+	if err != nil || emptyResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET empty /api/v1/lessons: %v (err=%v)", emptyResp, err)
+	}
+	emptyBody, _ := io.ReadAll(emptyResp.Body)
+	_ = emptyResp.Body.Close()
+	if strings.Contains(string(emptyBody), "null") || !strings.Contains(string(emptyBody), `"lessons":[]`) || !strings.Contains(string(emptyBody), `"cheatsheet":[]`) {
+		t.Fatalf("expected non-null empty arrays for empty lessons store, got %s", string(emptyBody))
+	}
 }

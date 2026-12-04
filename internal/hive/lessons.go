@@ -210,14 +210,15 @@ func (s *Store) RecordAutoLesson(tool, errCode, message, hint string) {
 // ListLessons returns a read-only, priority-sorted snapshot of global agent lessons without creating files or directories.
 func (s *Store) ListLessons() ([]AgentLesson, error) {
 	if s == nil {
-		return nil, nil
+		return []AgentLesson{}, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.loadLessonsReadOnlyLocked(); err != nil {
 		return nil, err
 	}
-	out := slices.Clone(s.lessons)
+	out := make([]AgentLesson, len(s.lessons))
+	copy(out, s.lessons)
 	sortLessonsByPriority(out)
 	return out, nil
 }
@@ -225,11 +226,11 @@ func (s *Store) ListLessons() ([]AgentLesson, error) {
 // TopCheatsheetLines returns up to limit concise, one-line cheat-sheet hints for newly spawned agents (strictly read-only).
 func (s *Store) TopCheatsheetLines(limit int) []string {
 	if s == nil || limit <= 0 {
-		return nil
+		return []string{}
 	}
 	lessons, err := s.ListLessons()
 	if err != nil || len(lessons) == 0 {
-		return nil
+		return []string{}
 	}
 	if len(lessons) > limit {
 		lessons = lessons[:limit]

@@ -171,4 +171,18 @@ func TestCLISubcommandsStatsAndValidationBounds(t *testing.T) {
 	if !strings.Contains(out.String(), "copatel_plan") {
 		t.Fatalf("expected copatel_plan in copatel lessons list output, got %s", out.String())
 	}
+
+	// Explicit --action list must stay strictly read-only even when --mistake/--fix are provided,
+	// and empty existing --projects-dir must emit JSON [] rather than null.
+	emptyLessonsDir := t.TempDir()
+	out.Reset()
+	if err := cli.Run([]string{"lessons", "--projects-dir", emptyLessonsDir, "--action", "list", "--mistake", "should not write", "--fix", "should not write", "--json"}, "v2.7.0", &out, &errBuf); err != nil {
+		t.Fatalf("copatel lessons explicit --action list failed: %v", err)
+	}
+	if strings.TrimSpace(out.String()) != "[]" {
+		t.Fatalf("expected JSON [] for empty existing lessons dir, got %q", out.String())
+	}
+	if _, statErr := os.Stat(filepath.Join(emptyLessonsDir, "_global")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected explicit --action list not to create _global dir")
+	}
 }

@@ -634,9 +634,13 @@ func runLessons(args []string, stdout, stderr io.Writer) error {
 
 	_, envExplicit := os.LookupEnv("COPATEL_PROJECTS_DIR")
 	flagExplicit := false
+	actionExplicit := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "projects-dir" {
+		switch f.Name {
+		case "projects-dir":
 			flagExplicit = true
+		case "action":
+			actionExplicit = true
 		}
 	})
 
@@ -644,7 +648,7 @@ func runLessons(args []string, stdout, stderr io.Writer) error {
 	if act == "" {
 		act = "list"
 	}
-	if act == "list" && (strings.TrimSpace(*mistake) != "" || strings.TrimSpace(*fix) != "") {
+	if !actionExplicit && act == "list" && (strings.TrimSpace(*mistake) != "" || strings.TrimSpace(*fix) != "") {
 		act = "record"
 	}
 

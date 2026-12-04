@@ -884,6 +884,11 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		if strings.TrimSpace(req.TargetURL) == "" {
 			return errToolDetail(apperr.New(apperr.CodeMissingTargetURL, "target_url is required", "Provide target_url (aliases target or url are also accepted).", false))
 		}
+		cleanTarget, targetErr := ValidateTargetURL(req.TargetURL)
+		if targetErr != nil {
+			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, targetErr.Error(), "Provide an http:// or https:// target URL with a non-empty host.", false))
+		}
+		req.TargetURL = cleanTarget
 		if req.BudgetUSD < 0 || req.TokenBudget < 0 || req.MaxWorkers < 0 {
 			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, "budget_usd, token_budget, and max_workers must be non-negative", "Provide non-negative numeric values.", false))
 		}

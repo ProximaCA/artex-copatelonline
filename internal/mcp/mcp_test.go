@@ -289,6 +289,9 @@ func TestAliasesStandardizedErrorsAndDegradedSessionStatus(t *testing.T) {
 	}
 
 	assertToolErrCode(callTool(srv, "session_start", `{}`), apperr.CodeMissingTargetURL)
+	assertToolErrCode(callTool(srv, "session_start", `{"target_url":"javascript:alert(1)"}`), apperr.CodeInvalidArgument)
+	assertToolErrCode(callTool(srv, "session_start", `{"target_url":"file:///etc/passwd","fallback_local":true}`), apperr.CodeInvalidArgument)
+	assertToolErrCode(callTool(srv, "session_start", `{"target_url":"not-a-url"}`), apperr.CodeInvalidArgument)
 	assertToolErrCode(callTool(srv, "session_status", `{}`), apperr.CodeMissingSessionID)
 	assertToolErrCode(callTool(srv, "session_status", `{"id":"copatel-missing"}`), apperr.CodeSessionNotFound)
 	assertToolErrCode(callTool(srv, "nonexistent_tool", `{}`), apperr.CodeUnknownTool)

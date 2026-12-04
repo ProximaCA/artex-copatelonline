@@ -360,6 +360,24 @@ func TestRESTAliasesStandardizedErrorsAndBridgeDrop(t *testing.T) {
 		t.Fatalf("expected standardized MISSING_TARGET_URL envelope, got %+v", errBody)
 	}
 
+	// 1b. Invalid target_url returns 400 INVALID_ARGUMENT (not 502 ARTEX_DISPATCH_FAILED) even when bridged or fallback_local=true.
+	for _, badTarget := range []string{"javascript:alert(1)", "file:///etc/passwd", "not-a-url", "https://api.example.com\n## injected"} {
+		invPayload, _ := json.Marshal(map[string]any{"target_url": badTarget, "fallback_local": true})
+		invReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/launch", bytes.NewReader(invPayload))
+		invReq.Header.Set("Content-Type", "application/json")
+		invReq.Header.Set("Authorization", "Bearer admin-secret")
+		invResp, invErr := http.DefaultClient.Do(invReq)
+		if invErr != nil || invResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 INVALID_ARGUMENT for bad target %q, got %v (err=%v)", badTarget, invResp, invErr)
+		}
+		var invBody map[string]any
+		_ = json.NewDecoder(invResp.Body).Decode(&invBody)
+		_ = invResp.Body.Close()
+		if invBody["code"] != "INVALID_ARGUMENT" {
+			t.Fatalf("expected INVALID_ARGUMENT code for %q, got %+v", badTarget, invBody)
+		}
+	}
+
 	// 2. Launch via aliases (target + goal + budget + workers) succeeds and binds ARTEX task.
 	okLaunchReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/launch", strings.NewReader(`{"target":"https://api.example.com","goal":"check idor","budget":50,"workers":6}`))
 	okLaunchReq.Header.Set("Content-Type", "application/json")

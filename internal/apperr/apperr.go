@@ -124,6 +124,14 @@ func ClassifyBridgeError(err error, duringDispatch bool) Detail {
 		}
 	}
 	lower := strings.ToLower(msg)
+	if strings.Contains(lower, "target_url must be a valid") || strings.Contains(lower, "target_url is required") {
+		return Detail{
+			Code:      CodeInvalidArgument,
+			Message:   msg,
+			Retryable: false,
+			Hint:      "Provide an http:// or https:// target URL with a non-empty host.",
+		}
+	}
 	if strings.Contains(lower, "status 401") || strings.Contains(lower, "status 403") {
 		code := CodeARTEXUnreachable
 		prefix := "ARTEX bridge authentication failed: "

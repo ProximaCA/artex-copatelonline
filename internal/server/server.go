@@ -375,6 +375,12 @@ func (e *Engine) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeMissingTargetURL, "target_url is required", "Provide target_url (aliases target or url are also accepted).", false))
 		return
 	}
+	cleanTarget, err := mcp.ValidateTargetURL(req.TargetURL)
+	if err != nil {
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "Provide an http:// or https:// target URL with a non-empty host.", false))
+		return
+	}
+	req.TargetURL = cleanTarget
 	if req.BudgetUSD < 0 || req.TokenBudget < 0 || req.MaxWorkers < 0 {
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, "budget_usd, token_budget, and max_workers must be non-negative", "Provide non-negative numeric values.", false))
 		return

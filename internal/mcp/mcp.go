@@ -110,7 +110,6 @@ type stdioReadResult struct {
 // Both newline-delimited JSON-RPC (standard MCP stdio) and Content-Length framed messages are supported.
 func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error {
 	br := bufio.NewReaderSize(r, 64*1024)
-	var writeMu sync.Mutex
 
 	nextReq := make(chan struct{}, 1)
 	readCh := make(chan stdioReadResult, 1)
@@ -149,14 +148,12 @@ func (s *Server) ServeStdio(ctx context.Context, r io.Reader, w io.Writer) error
 			continue
 		}
 
-		writeMu.Lock()
 		var err error
 		if item.framedLSP {
 			_, err = fmt.Fprintf(w, "Content-Length: %d\r\n\r\n%s", len(respBytes), respBytes)
 		} else {
 			_, err = w.Write(append(respBytes, '\n'))
 		}
-		writeMu.Unlock()
 		if err != nil {
 			return err
 		}

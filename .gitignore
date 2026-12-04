@@ -11,6 +11,7 @@ checksums.txt
 
 # Local runtime output
 /data/
+/.copatel/
 *.jsonl
 *.salt
 *.tmp

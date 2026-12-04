@@ -369,29 +369,67 @@ func runHive(args []string, stdout, stderr io.Writer) error {
 	if strings.TrimSpace(*target) == "" && strings.TrimSpace(*project) == "" {
 		return errors.New("hive requires --target or --project")
 	}
-	if strings.TrimSpace(*projectsDir) == "" {
-		return errors.New("hive requires a non-empty --projects-dir")
+
+	_, envExplicit := os.LookupEnv("COPATEL_PROJECTS_DIR")
+	flagExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "projects-dir" {
+			flagExplicit = true
+		}
+	})
+
+	var (
+		pm  hive.ProjectMemory
+		err error
+	)
+	if flagExplicit || envExplicit {
+		if strings.TrimSpace(*projectsDir) == "" {
+			return errors.New("hive requires a non-empty --projects-dir")
+		}
+		if info, statErr := os.Stat(*projectsDir); statErr != nil || !info.IsDir() {
+			return fmt.Errorf("project memory not found in %s", *projectsDir)
+		}
+		var store *hive.Store
+		store, err = hive.NewStore(*projectsDir)
+		if err != nil {
+			return err
+		}
+		pm, err = store.LoadExisting(*target, *project)
+		if err != nil {
+			return err
+		}
+	} else {
+		found := false
+		for _, candDir := range []string{"data/projects", ".copatel/projects"} {
+			info, statErr := os.Stat(candDir)
+			if statErr != nil || !info.IsDir() {
+				continue
+			}
+			store, sErr := hive.NewStore(candDir)
+			if sErr != nil {
+				return sErr
+			}
+			loaded, lErr := store.LoadExisting(*target, *project)
+			if lErr == nil {
+				pm = loaded
+				found = true
+				break
+			}
+			if !errors.Is(lErr, hive.ErrProjectNotFound) {
+				return lErr
+			}
+		}
+		if !found {
+			return hive.ErrProjectNotFound
+		}
 	}
-	if info, statErr := os.Stat(*projectsDir); statErr != nil || !info.IsDir() {
-		return fmt.Errorf("project memory not found in %s", *projectsDir)
-	}
-	store, err := hive.NewStore(*projectsDir)
-	if err != nil {
-		return err
-	}
-	pm, err := store.LoadExisting(*target, *project)
-	if err != nil {
-		return err
-	}
+
 	if *asJSON {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
 		return enc.Encode(pm)
 	}
-	mode := pm.TaskMode
-	if mode == "" {
-		mode = hive.ModeSecurity
-	}
+	mode := pm.EffectiveMode()
 	_, _ = fmt.Fprintf(stdout, "Project:         %s (mode=%s)\n", pm.ProjectSlug, mode)
 	_, _ = fmt.Fprintf(stdout, "Target:          %s\n", pm.TargetURL)
 	_, _ = fmt.Fprintf(stdout, "Known Paths:     %d\n", pm.Stats.TotalRoutes)

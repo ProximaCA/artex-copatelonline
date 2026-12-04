@@ -3,6 +3,7 @@
 .env*
 /assets
 /data
+/.copatel
 /dist
 *.jsonl
 *.salt

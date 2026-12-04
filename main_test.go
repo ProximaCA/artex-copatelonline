@@ -70,7 +70,7 @@ func TestCLISubcommandsStatsAndValidationBounds(t *testing.T) {
 	liveTelPath := filepath.Join(tmp, "live", "telemetry.jsonl")
 	mcpInput := strings.NewReader("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"clientInfo\":{\"name\":\"cursor\",\"version\":\"0.48\"}}}\n")
 	out.Reset()
-	if err := cli.RunWithStdin([]string{"mcp", "--telemetry-file", liveTelPath}, "v2.2.2", mcpInput, &out, &errBuf); err != nil {
+	if err := cli.RunWithStdin([]string{"mcp", "--telemetry-file", liveTelPath, "--projects-dir", filepath.Join(tmp, "mcp-projects")}, "v2.2.2", mcpInput, &out, &errBuf); err != nil {
 		t.Fatalf("mcp failed: %v", err)
 	}
 	out.Reset()
@@ -102,5 +102,26 @@ func TestCLISubcommandsStatsAndValidationBounds(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "mode=improve") {
 		t.Fatalf("expected copatel hive summary to show mode=improve, got %s", out.String())
+	}
+
+	// Verify zero-flag handoff: stdio `copatel mcp` (default .copatel/projects) -> `copatel hive --project ...` works even if empty data/projects exists!
+	workDir := t.TempDir()
+	t.Chdir(workDir)
+	t.Setenv("COPATEL_PROJECTS_DIR", "")
+	_ = os.Unsetenv("COPATEL_PROJECTS_DIR")
+	if err := os.MkdirAll(filepath.Join(workDir, "data", "projects"), 0o700); err != nil {
+		t.Fatalf("mkdir data/projects: %v", err)
+	}
+	defaultMCPInput := strings.NewReader("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_record\",\"arguments\":{\"target\":\"https://github.com/ProximaCA/artex-copatelonline\",\"project\":\"default-handoff\",\"mode\":\"improve\",\"path\":\"/internal/cli/cli.go\",\"severity\":\"low\",\"summary\":\"default dir handoff\"}}}\n")
+	out.Reset()
+	if err := cli.RunWithStdin([]string{"mcp"}, "v2.4.0", defaultMCPInput, &out, &errBuf); err != nil {
+		t.Fatalf("default mcp run failed: %v", err)
+	}
+	out.Reset()
+	if err := cli.Run([]string{"hive", "--project", "default-handoff"}, "v2.4.0", &out, &errBuf); err != nil {
+		t.Fatalf("expected copatel hive without --projects-dir to find project in .copatel/projects, got %v", err)
+	}
+	if !strings.Contains(out.String(), "mode=improve") {
+		t.Fatalf("expected mode=improve from .copatel/projects fallback, got %s", out.String())
 	}
 }

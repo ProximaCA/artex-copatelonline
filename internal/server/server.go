@@ -158,11 +158,7 @@ func (e *Engine) allowedHostGuard(next http.Handler) http.Handler {
 	})
 }
 
-func (e *Engine) handleUI(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/" {
-		http.NotFound(w, r)
-		return
-	}
+func (e *Engine) handleUI(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")

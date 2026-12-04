@@ -33,6 +33,11 @@ func TestServerUIPlanMCPTelemetryAndAdminAuth(t *testing.T) {
 		}
 		_ = resp.Body.Close()
 	}
+	notFoundResp, err := http.Get(ts.URL + "/nonexistent-path")
+	if err != nil || notFoundResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on unknown route via GET /{$}, got %v", notFoundResp)
+	}
+	_ = notFoundResp.Body.Close()
 
 	// 2. /stats and /api/v1/stats enforce AdminToken via Authorization: Bearer (and reject ?key= query leaks).
 	unauth, err := http.Get(ts.URL + "/api/v1/stats")

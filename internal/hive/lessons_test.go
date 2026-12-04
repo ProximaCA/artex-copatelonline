@@ -310,3 +310,23 @@ func TestInvalidArgumentLessonsDoNotCollideAcrossDistinctMistakes(t *testing.T) 
 		t.Fatalf("expected duplicate mistake to increment hits to 2, got %+v", dup)
 	}
 }
+
+func TestWriteFileAtomicCleansTempFileOnRenameFailure(t *testing.T) {
+	dir := t.TempDir()
+	blocker := filepath.Join(dir, "LESSONS.md")
+	if err := os.Mkdir(blocker, 0o700); err != nil {
+		t.Fatalf("mkdir blocker: %v", err)
+	}
+	if err := writeFileAtomic(blocker, []byte("hello")); err == nil {
+		t.Fatalf("expected writeFileAtomic to fail when target is a directory")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".copatel-tmp-") {
+			t.Fatalf("expected temp file cleaned up on rename failure, found %q", e.Name())
+		}
+	}
+}

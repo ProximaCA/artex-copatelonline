@@ -543,6 +543,94 @@ func TestSlugifyNormalizeEndpointAndColdMarkEndpointVerified(t *testing.T) {
 	}
 }
 
+func TestBrainstormStateMachineAndMonotonicIDs(t *testing.T) {
+	store, _ := NewStore("")
+	target := "https://statemachine.example.com"
+
+	// 1. Open bar-001 (stays open) and bar-002 (converges); omitting bar_id targets open bar-001!
+	b1, err := store.Brainstorm(BrainstormInput{TargetURL: target, Action: "open", Participants: 4})
+	if err != nil {
+		t.Fatalf("open b1: %v", err)
+	}
+	b2, err := store.Brainstorm(BrainstormInput{TargetURL: target, Action: "open", Participants: 4})
+	if err != nil {
+		t.Fatalf("open b2: %v", err)
+	}
+	if _, err := store.Brainstorm(BrainstormInput{TargetURL: target, Action: "propose", BarID: b2.ID, AgentID: "agent-2", Hypothesis: "b2 plan"}); err != nil {
+		t.Fatalf("propose b2: %v", err)
+	}
+	if _, err := store.Brainstorm(BrainstormInput{TargetURL: target, Action: "converge", BarID: b2.ID}); err != nil {
+		t.Fatalf("converge b2: %v", err)
+	}
+	// Post-convergence propose/vote on b2 rejected.
+	if _, err := store.Brainstorm(BrainstormInput{TargetURL: target, Action: "propose", BarID: b2.ID, AgentID: "agent-3", Hypothesis: "late"}); err == nil {
+		t.Fatalf("expected post-convergence propose to fail")
+	}
+	if _, err := store.Brainstorm(BrainstormInput{TargetURL: target, Action: "vote", BarID: b2.ID, AgentID: "agent-3", Verdict: "support"}); err == nil {
+		t.Fatalf("expected post-convergence vote to fail")
+	}
+
+	// 2. Named agent-2 speaks first on b1 (via omitted bar_id), then anonymous caller succeeds without deadlocking on agent-2!
+	if _, err := store.Brainstorm(BrainstormInput{TargetURL: target, Action: "propose", AgentID: "agent-2", Hypothesis: "named seat 2 first"}); err != nil {
+		t.Fatalf("named agent-2 propose on active open bar failed: %v", err)
+	}
+	anonBar, err := store.Brainstorm(BrainstormInput{TargetURL: target, Action: "propose", Hypothesis: "anonymous follow-up"})
+	if err != nil || anonBar.ID != b1.ID || len(anonBar.Proposals) != 2 {
+		t.Fatalf("expected anonymous propose to target open b1 (%s) and pick unspoken seat, got %+v (err=%v)", b1.ID, anonBar, err)
+	}
+
+	// 3. action="support" records vote; unknown action, empty hypothesis, negative confidence/EV rejected.
+	supBar, err := store.Brainstorm(BrainstormInput{TargetURL: target, Action: "support", BarID: b1.ID, AgentID: "voter-1"})
+	if err != nil || len(supBar.Proposals[0].Votes) == 0 {
+		t.Fatalf("expected action=support to record vote, got %+v (err=%v)", supBar, err)
+	}
+	if _, err := store.Brainstorm(BrainstormInput{TargetURL: target, Action: "unknown_verb", BarID: b1.ID}); err == nil {
+		t.Fatalf("expected unknown brainstorm action to fail")
+	}
+	if _, err := store.Brainstorm(BrainstormInput{TargetURL: target, Action: "propose", BarID: b1.ID, AgentID: "agent-4", Hypothesis: "   "}); err == nil {
+		t.Fatalf("expected empty hypothesis to fail")
+	}
+	if _, err := store.Brainstorm(BrainstormInput{TargetURL: target, Action: "propose", BarID: b1.ID, AgentID: "agent-4", Hypothesis: "ok", Confidence: -0.5}); err == nil {
+		t.Fatalf("expected negative confidence to fail")
+	}
+	if _, err := store.Brainstorm(BrainstormInput{TargetURL: target, Action: "propose", BarID: b1.ID, AgentID: "agent-4", Hypothesis: "ok", EstimatedEVUSD: -10}); err == nil {
+		t.Fatalf("expected negative estimated_ev_usd to fail")
+	}
+
+	// 4. Monotonic bar IDs past maxBrainstorms (64) and monotonic finding IDs past maxProjectFindings (512).
+	seenBarIDs := map[string]bool{b1.ID: true, b2.ID: true}
+	for range maxBrainstorms + 5 {
+		nb, oErr := store.Brainstorm(BrainstormInput{TargetURL: target, Action: "open", Participants: 2})
+		if oErr != nil {
+			t.Fatalf("open loop failed: %v", oErr)
+		}
+		if seenBarIDs[nb.ID] {
+			t.Fatalf("duplicate brainstorm ID %s generated after cap eviction", nb.ID)
+		}
+		seenBarIDs[nb.ID] = true
+	}
+
+	for i := range maxProjectFindings + 3 {
+		r, rErr := store.Record(RecordInput{
+			TargetURL: target,
+			Endpoint:  fmt.Sprintf("/api/v1/item-%d/check", i),
+			Severity:  "low",
+			Category:  "route_disclosure",
+			Summary:   fmt.Sprintf("sig %d", i),
+		})
+		if rErr != nil {
+			t.Fatalf("Record %d failed: %v", i, rErr)
+		}
+		if r.RecordedFinding == nil || r.RecordedFinding.ID != fmt.Sprintf("F-%03d", i+1) {
+			t.Fatalf("expected monotonic finding ID F-%03d, got %+v", i+1, r.RecordedFinding)
+		}
+	}
+	pmFinal, _ := store.LoadExisting(target, "")
+	if len(pmFinal.Findings) != maxProjectFindings || pmFinal.Findings[len(pmFinal.Findings)-1].ID != "F-515" {
+		t.Fatalf("expected capped findings ending at F-515, got len=%d last=%s", len(pmFinal.Findings), pmFinal.Findings[len(pmFinal.Findings)-1].ID)
+	}
+}
+
 func BenchmarkConcurrentColonyRecordAndBrainstorm(b *testing.B) {
 	store, err := NewStore(b.TempDir())
 	if err != nil {

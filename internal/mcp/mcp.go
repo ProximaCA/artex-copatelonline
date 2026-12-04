@@ -1206,7 +1206,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			return errToolDetail(apperr.New(apperr.CodeMissingTargetURL, "target_url, project, or session_id is required", "Provide target_url, project, or session_id for the brainstorm board.", false))
 		}
 		ev := req.EstimatedEVUSD
-		if ev == 0 && req.EV > 0 {
+		if ev == 0 && req.EV != 0 {
 			ev = req.EV
 		}
 		bar, err := s.cfg.Hive.Brainstorm(hive.BrainstormInput{

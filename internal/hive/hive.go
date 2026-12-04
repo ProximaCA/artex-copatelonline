@@ -668,8 +668,9 @@ func (s *Store) Record(in RecordInput) (RecordResult, error) {
 				res.NewChains = append(res.NewChains, synthesizeChains(pm, nowUTC)...)
 			}
 		} else {
+			sigID := nextFindingID(pm)
 			sig := FindingSignal{
-				ID:         fmt.Sprintf("F-%03d", len(pm.Findings)+1),
+				ID:         sigID,
 				Severity:   cleanSev,
 				Category:   cat,
 				Layer:      layer,
@@ -681,10 +682,12 @@ func (s *Store) Record(in RecordInput) (RecordResult, error) {
 				CreatedUTC: nowUTC,
 			}
 			markPriorMediumsExpandedIfRelated(pm, sig)
-			if len(pm.Findings) < maxProjectFindings {
-				pm.Findings = append(pm.Findings, sig)
+			if len(pm.Findings) >= maxProjectFindings {
+				evictOldestFinding(pm)
 			}
-			res.RecordedFinding = &sig
+			pm.Findings = append(pm.Findings, sig)
+			cp := sig
+			res.RecordedFinding = &cp
 			dirty = true
 
 			if cleanEndpoint != "" {
@@ -849,6 +852,11 @@ func (s *Store) Brainstorm(in BrainstormInput) (BarSession, error) {
 	if action == "" {
 		action = "status"
 	}
+	switch action {
+	case "open", "propose", "vote", "support", "endorse", "challenge", "converge", "status":
+	default:
+		return BarSession{}, fmt.Errorf("invalid brainstorm action %q (expected open, propose, vote, converge, or status)", in.Action)
+	}
 
 	var (
 		pm  *ProjectMemory
@@ -882,8 +890,9 @@ func (s *Store) Brainstorm(in BrainstormInput) (BarSession, error) {
 		if topic == "" {
 			topic = "Synthesize accumulated low/medium clues into a unified critical verification plan"
 		}
+		barID := nextBrainstormID(pm)
 		bar := BarSession{
-			ID:           fmt.Sprintf("bar-%03d", len(pm.Brainstorms)+1),
+			ID:           barID,
 			Topic:        topic,
 			SharedTask:   in.SharedTask,
 			Participants: participants,
@@ -910,13 +919,35 @@ func (s *Store) Brainstorm(in BrainstormInput) (BarSession, error) {
 		if err != nil {
 			return BarSession{}, err
 		}
+		if bar.Status == "converged" {
+			return BarSession{}, fmt.Errorf("brainstorm session %s is already converged", bar.ID)
+		}
+		if len(bar.Proposals) >= maxProposalsPerBar {
+			return BarSession{}, fmt.Errorf("brainstorm session %s reached proposal limit (%d)", bar.ID, maxProposalsPerBar)
+		}
+		cleanHyp := sanitizeSingleLine(in.Hypothesis, maxTextBytes)
+		if cleanHyp == "" {
+			return BarSession{}, errors.New("hypothesis is required for brainstorm propose")
+		}
+		if math.IsNaN(in.Confidence) || math.IsInf(in.Confidence, 0) || in.Confidence < 0 || in.Confidence > 1.0 {
+			return BarSession{}, errors.New("confidence must be between 0 and 1")
+		}
+		conf := in.Confidence
+		if conf == 0 {
+			conf = 0.65
+		}
+		if math.IsNaN(in.EstimatedEVUSD) || math.IsInf(in.EstimatedEVUSD, 0) || in.EstimatedEVUSD < 0 {
+			return BarSession{}, errors.New("estimated_ev_usd must be non-negative")
+		}
+		ev := in.EstimatedEVUSD
+
 		if in.AdvanceRound {
 			bar.Round++
 			bar.CurrentSeat = 1
 		}
 		agentID := sanitizeSingleLine(in.AgentID, 64)
 		if agentID == "" {
-			agentID = fmt.Sprintf("agent-%d", bar.CurrentSeat)
+			agentID = selectNextAnonymousSeat(bar)
 		}
 		for _, p := range bar.Proposals {
 			if p.Round == bar.Round && strings.EqualFold(p.AgentID, agentID) {
@@ -931,48 +962,24 @@ func (s *Store) Brainstorm(in BrainstormInput) (BarSession, error) {
 		if role == "" {
 			role = RoleForager
 		}
-		conf := in.Confidence
-		if math.IsNaN(conf) || math.IsInf(conf, 0) || conf <= 0 {
-			conf = 0.65
-		}
-		if conf > 1.0 {
-			conf = 1.0
-		}
-		ev := in.EstimatedEVUSD
-		if math.IsNaN(ev) || math.IsInf(ev, 0) || ev < 0 {
-			ev = 0
-		}
 		validRefs := filterExistingFindingIDs(pm, in.FindingIDs)
 		prop := BarProposal{
-			ID:             fmt.Sprintf("P-%02d", len(bar.Proposals)+1),
+			ID:             nextProposalID(bar),
 			Round:          bar.Round,
 			Seat:           seat,
 			AgentID:        agentID,
 			Role:           role,
-			Hypothesis:     sanitizeSingleLine(in.Hypothesis, maxTextBytes),
+			Hypothesis:     cleanHyp,
 			FindingIDs:     validRefs,
 			Confidence:     round3(conf),
 			EstimatedEVUSD: ev,
 			CreatedUTC:     nowUTC,
 		}
 		prop.PheromoneScore = computePheromone(prop, pm)
-		if len(bar.Proposals) < maxProposalsPerBar {
-			bar.Proposals = append(bar.Proposals, prop)
-		}
+		bar.Proposals = append(bar.Proposals, prop)
 
-		// Advance speaking turn round-robin without interrupting remaining seats.
-		spokenInRound := 0
-		for _, p := range bar.Proposals {
-			if p.Round == bar.Round {
-				spokenInRound++
-			}
-		}
-		if spokenInRound >= bar.Participants {
-			bar.Round++
-			bar.CurrentSeat = 1
-		} else {
-			bar.CurrentSeat = (bar.CurrentSeat % bar.Participants) + 1
-		}
+		// Advance speaking turn round-robin to the next unspoken seat without interrupting remaining seats.
+		advanceSpeakingSeat(bar)
 		bar.UpdatedUTC = nowUTC
 		sortProposalsByPheromone(bar.Proposals)
 		if err := s.appendBrainstormEventLocked(pm, action, bar); err != nil {
@@ -983,10 +990,13 @@ func (s *Store) Brainstorm(in BrainstormInput) (BarSession, error) {
 		}
 		return cloneBarSession(bar), nil
 
-	case "vote", "endorse", "challenge":
+	case "vote", "support", "endorse", "challenge":
 		bar, err := findBarMutable(pm, in.BarID)
 		if err != nil {
 			return BarSession{}, err
+		}
+		if bar.Status == "converged" {
+			return BarSession{}, fmt.Errorf("brainstorm session %s is already converged", bar.ID)
 		}
 		propIdx := -1
 		targetProp := strings.TrimSpace(in.ProposalID)
@@ -1045,6 +1055,9 @@ func (s *Store) Brainstorm(in BrainstormInput) (BarSession, error) {
 		if err != nil {
 			return BarSession{}, err
 		}
+		if bar.Status == "converged" && bar.Consensus != nil {
+			return cloneBarSession(bar), nil
+		}
 		sortProposalsByPheromone(bar.Proposals)
 		bar.Consensus = buildConsensus(bar, pm, nowUTC)
 		bar.Status = "converged"
@@ -1058,7 +1071,7 @@ func (s *Store) Brainstorm(in BrainstormInput) (BarSession, error) {
 		}
 		return cloneBarSession(bar), nil
 
-	default:
+	default: // "status"
 		bar, err := findBarMutable(pm, in.BarID)
 		if err != nil {
 			return BarSession{}, err
@@ -1376,7 +1389,7 @@ func synthesizeChains(pm *ProjectMemory, nowUTC string) []ChainCandidate {
 			}
 		}
 		cand := ChainCandidate{
-			ID:             fmt.Sprintf("CHAIN-%03d", len(pm.Chains)+1),
+			ID:             nextChainID(pm),
 			Title:          title,
 			Rule:           rule,
 			TargetSeverity: "critical",
@@ -1601,7 +1614,7 @@ func deriveSiblingLeads(pm *ProjectMemory, endpoint, sourceFindingID, nowUTC str
 			}
 		}
 		lead := OpenLead{
-			ID:            fmt.Sprintf("LEAD-%03d", len(pm.OpenLeads)+1),
+			ID:            nextLeadID(pm),
 			Kind:          kind,
 			ResourceScope: scope,
 			SuggestedPath: suggested,
@@ -1792,6 +1805,11 @@ func findBarMutable(pm *ProjectMemory, barID string) (*BarSession, error) {
 	}
 	cleanID := strings.TrimSpace(barID)
 	if cleanID == "" {
+		for i := len(pm.Brainstorms) - 1; i >= 0; i-- {
+			if pm.Brainstorms[i].Status == "open" {
+				return &pm.Brainstorms[i], nil
+			}
+		}
 		return &pm.Brainstorms[len(pm.Brainstorms)-1], nil
 	}
 	for i := range pm.Brainstorms {
@@ -1800,6 +1818,142 @@ func findBarMutable(pm *ProjectMemory, barID string) (*BarSession, error) {
 		}
 	}
 	return nil, ErrBrainstormNotFound
+}
+
+func selectNextAnonymousSeat(bar *BarSession) string {
+	n := max(1, bar.Participants)
+	start := bar.CurrentSeat
+	if start < 1 || start > n {
+		start = 1
+	}
+	for offset := range n {
+		candSeat := ((start - 1 + offset) % n) + 1
+		candID := fmt.Sprintf("agent-%d", candSeat)
+		alreadySpoke := false
+		for _, p := range bar.Proposals {
+			if p.Round == bar.Round && strings.EqualFold(p.AgentID, candID) {
+				alreadySpoke = true
+				break
+			}
+		}
+		if !alreadySpoke {
+			bar.CurrentSeat = candSeat
+			return candID
+		}
+	}
+	bar.Round++
+	bar.CurrentSeat = 1
+	return "agent-1"
+}
+
+func advanceSpeakingSeat(bar *BarSession) {
+	n := max(1, bar.Participants)
+	spokenInRound := 0
+	for _, p := range bar.Proposals {
+		if p.Round == bar.Round {
+			spokenInRound++
+		}
+	}
+	if spokenInRound >= n {
+		bar.Round++
+		bar.CurrentSeat = 1
+		return
+	}
+	for offset := 1; offset <= n; offset++ {
+		candSeat := ((bar.CurrentSeat - 1 + offset) % n) + 1
+		candID := fmt.Sprintf("agent-%d", candSeat)
+		spoke := false
+		for _, p := range bar.Proposals {
+			if p.Round == bar.Round && strings.EqualFold(p.AgentID, candID) {
+				spoke = true
+				break
+			}
+		}
+		if !spoke {
+			bar.CurrentSeat = candSeat
+			return
+		}
+	}
+	bar.CurrentSeat = (bar.CurrentSeat % n) + 1
+}
+
+func parseIDNumber(id, prefix string) int {
+	if !strings.HasPrefix(id, prefix) {
+		return 0
+	}
+	suffix := id[len(prefix):]
+	if suffix == "" {
+		return 0
+	}
+	n := 0
+	for i := range len(suffix) {
+		c := suffix[i]
+		if c < '0' || c > '9' {
+			return 0
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n
+}
+
+func nextFindingID(pm *ProjectMemory) string {
+	maxNum := 0
+	for _, f := range pm.Findings {
+		maxNum = max(maxNum, parseIDNumber(f.ID, "F-"))
+	}
+	return fmt.Sprintf("F-%03d", maxNum+1)
+}
+
+func nextBrainstormID(pm *ProjectMemory) string {
+	maxNum := 0
+	for _, b := range pm.Brainstorms {
+		maxNum = max(maxNum, parseIDNumber(b.ID, "bar-"))
+	}
+	return fmt.Sprintf("bar-%03d", maxNum+1)
+}
+
+func nextProposalID(bar *BarSession) string {
+	maxNum := 0
+	for _, p := range bar.Proposals {
+		maxNum = max(maxNum, parseIDNumber(p.ID, "P-"))
+	}
+	return fmt.Sprintf("P-%02d", maxNum+1)
+}
+
+func nextLeadID(pm *ProjectMemory) string {
+	maxNum := 0
+	for _, l := range pm.OpenLeads {
+		maxNum = max(maxNum, parseIDNumber(l.ID, "LEAD-"))
+	}
+	return fmt.Sprintf("LEAD-%03d", maxNum+1)
+}
+
+func nextChainID(pm *ProjectMemory) string {
+	maxNum := 0
+	for _, c := range pm.Chains {
+		maxNum = max(maxNum, parseIDNumber(c.ID, "CHAIN-"))
+	}
+	return fmt.Sprintf("CHAIN-%03d", maxNum+1)
+}
+
+func evictOldestFinding(pm *ProjectMemory) {
+	if len(pm.Findings) == 0 {
+		return
+	}
+	evictIdx := 0
+	for i, f := range pm.Findings {
+		if f.Severity == "low" || f.Severity == "info" {
+			evictIdx = i
+			break
+		}
+	}
+	evictedID := pm.Findings[evictIdx].ID
+	pm.Findings = slices.Delete(pm.Findings, evictIdx, evictIdx+1)
+	for i := range pm.OpenLeads {
+		if strings.EqualFold(pm.OpenLeads[i].SourceFinding, evictedID) {
+			pm.OpenLeads[i].SourceFinding = ""
+		}
+	}
 }
 
 func computePheromone(prop BarProposal, pm *ProjectMemory) float64 {
@@ -1894,7 +2048,7 @@ func buildConsensus(bar *BarSession, pm *ProjectMemory, nowUTC string) *Consensu
 		}
 		if !alreadyTracked && len(sorted) >= 2 {
 			pm.Chains = append(pm.Chains, ChainCandidate{
-				ID:             fmt.Sprintf("CHAIN-%03d", len(pm.Chains)+1),
+				ID:             nextChainID(pm),
 				Title:          "Colony Bar Consensus Chain (" + winID + ")",
 				Rule:           "colony_consensus",
 				TargetSeverity: "critical",

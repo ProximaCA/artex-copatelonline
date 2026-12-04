@@ -38,14 +38,16 @@ jobs:
 
       - name: deslop-please
         run: |
+          set -euo pipefail
           VER="v0.2.0"
           ART="deslop-please-x86_64-unknown-linux-musl-${VER}.tar.gz"
-          curl -fsSLO "https://github.com/deterministic-machines/deslop-please/releases/download/${VER}/${ART}"
-          curl -fsSLO "https://github.com/deterministic-machines/deslop-please/releases/download/${VER}/${ART}.sha256"
-          sha256sum -c "${ART}.sha256"
-          tar -xzf "${ART}" -C /tmp
-          /tmp/deslop-please --lang go
-          rm -f "${ART}" "${ART}.sha256" /tmp/deslop-please
+          EXPECTED_SHA256="af80470b3d7cccb7218e066f8d505d72492d00fc1736c5843955badbeef2ac0d"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL -o "${tmp}/${ART}" "https://github.com/deterministic-machines/deslop-please/releases/download/${VER}/${ART}"
+          printf '%s  %s\n' "${EXPECTED_SHA256}" "${tmp}/${ART}" | sha256sum -c -
+          tar -xzf "${tmp}/${ART}" -C "${tmp}"
+          "${tmp}/deslop-please" --lang go
 
       - name: build
         run: go build ./...

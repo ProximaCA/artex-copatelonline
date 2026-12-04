@@ -186,3 +186,27 @@ func TestCLISubcommandsStatsAndValidationBounds(t *testing.T) {
 		t.Fatalf("expected explicit --action list not to create _global dir")
 	}
 }
+
+func TestCIDeslopStepPinsChecksumAndUsesIsolatedTempDir(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join(".github", "workflows", "ci.yml"))
+	if err != nil {
+		t.Fatalf("read ci.yml: %v", err)
+	}
+	ci := string(raw)
+	if strings.Contains(ci, ".sha256") {
+		t.Fatalf("expected ci.yml not to fetch unpinned remote .sha256 file")
+	}
+	if strings.Contains(ci, "-C /tmp") || strings.Contains(ci, "/tmp/deslop-please") {
+		t.Fatalf("expected ci.yml not to extract deslop-please into shared /tmp")
+	}
+	for _, want := range []string{
+		`EXPECTED_SHA256="af80470b3d7cccb7218e066f8d505d72492d00fc1736c5843955badbeef2ac0d"`,
+		`mktemp -d`,
+		`trap 'rm -rf "$tmp"' EXIT`,
+		`sha256sum -c -`,
+	} {
+		if !strings.Contains(ci, want) {
+			t.Fatalf("expected ci.yml to contain %q", want)
+		}
+	}
+}

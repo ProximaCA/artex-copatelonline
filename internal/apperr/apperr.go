@@ -57,6 +57,9 @@ const CodeProjectNotFound = "PROJECT_NOT_FOUND"
 // CodeAlreadySpokeInRound indicates that an agent attempted to speak twice in the same brainstorm round.
 const CodeAlreadySpokeInRound = "ALREADY_SPOKE_IN_ROUND"
 
+// CodeInternalError indicates an internal server-side storage or runtime failure.
+const CodeInternalError = "INTERNAL_ERROR"
+
 // Detail represents a standardized, machine-readable operational error for agents and clients.
 type Detail struct {
 	Code      string `json:"code"`

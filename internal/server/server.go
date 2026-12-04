@@ -914,7 +914,7 @@ func (e *Engine) handleLessonsList(w http.ResponseWriter, r *http.Request) {
 	}
 	lessons, err := e.hive.ListLessons()
 	if err != nil {
-		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
+		writeDetailError(w, http.StatusInternalServerError, apperr.New(apperr.CodeInternalError, err.Error(), "Check server global lessons storage.", false))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -940,6 +940,10 @@ func (e *Engine) handleLessonsRecord(w http.ResponseWriter, r *http.Request) {
 	in.AutoCaptured = false
 	saved, err := e.hive.RecordLesson(in)
 	if err != nil {
+		if errors.Is(err, hive.ErrLessonStorage) {
+			writeDetailError(w, http.StatusInternalServerError, apperr.New(apperr.CodeInternalError, err.Error(), "Check server global lessons storage.", false))
+			return
+		}
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "Provide mistake and correct_usage fields.", false))
 		return
 	}

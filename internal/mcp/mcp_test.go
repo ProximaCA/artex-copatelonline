@@ -616,4 +616,27 @@ func TestAutoCaptureSkipsLessonRecordErrorsAndCollapsesUnknownTools(t *testing.T
 	if err != nil || len(lessons) != 1 || lessons[0].Tool != "unknown_tool" || lessons[0].Hits != 5 {
 		t.Fatalf("expected 1 collapsed unknown_tool lesson with hits=5, got %+v (err=%v)", lessons, err)
 	}
+
+	// Corrupt lessons.json over MCP must return INTERNAL_ERROR without leaking host baseDir.
+	corruptDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(corruptDir, "_global"), 0o700); err != nil {
+		t.Fatalf("mkdir corrupt _global: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptDir, "_global", "lessons.json"), []byte("{bad"), 0o600); err != nil {
+		t.Fatalf("write corrupt lessons.json: %v", err)
+	}
+	corruptStore, err := hive.NewStore(corruptDir)
+	if err != nil {
+		t.Fatalf("NewStore corrupt: %v", err)
+	}
+	corruptSrv := New(Config{Version: "v2.7.0", Hive: corruptStore})
+	rawReq := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"copatel_lesson_record","arguments":{"action":"list"}}}`
+	respBytes, ok := corruptSrv.dispatchBytes(context.Background(), []byte(rawReq), nil)
+	if !ok {
+		t.Fatalf("expected JSON-RPC reply on corrupt lessons.json")
+	}
+	respStr := string(respBytes)
+	if !strings.Contains(respStr, apperr.CodeInternalError) || strings.Contains(respStr, corruptDir) {
+		t.Fatalf("expected INTERNAL_ERROR without host path %q, got %s", corruptDir, respStr)
+	}
 }

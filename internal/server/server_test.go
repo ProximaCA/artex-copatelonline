@@ -640,3 +640,84 @@ func TestProjectMemoryAuthFailClosedAndNoPathDisclosure(t *testing.T) {
 		t.Fatalf("expected LSN-001 without projDir leak, got %s", string(lessonsBytes))
 	}
 }
+
+func TestLessonsStorageErrorsReturnHTTP500WithoutHostPathDisclosure(t *testing.T) {
+	// 1. Corrupt _global/lessons.json -> 500 INTERNAL_ERROR without leaking baseDir.
+	corruptDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(corruptDir, "_global"), 0o700); err != nil {
+		t.Fatalf("mkdir _global: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptDir, "_global", "lessons.json"), []byte("{not-json"), 0o600); err != nil {
+		t.Fatalf("write corrupt lessons.json: %v", err)
+	}
+	corruptStore, err := hive.NewStore(corruptDir)
+	if err != nil {
+		t.Fatalf("NewStore corrupt: %v", err)
+	}
+	corruptEng := NewWithOptions(Options{
+		Version:    "v2.7.0",
+		AdminToken: "tok-500",
+		Hive:       corruptStore,
+		Registry:   validator.NewRegistry(),
+	})
+	corruptTS := httptest.NewServer(corruptEng.Handler())
+	defer corruptTS.Close()
+
+	getReq, _ := http.NewRequest(http.MethodGet, corruptTS.URL+"/api/v1/lessons", nil)
+	getReq.Header.Set("Authorization", "Bearer tok-500")
+	getResp, err := http.DefaultClient.Do(getReq)
+	if err != nil {
+		t.Fatalf("GET /api/v1/lessons: %v", err)
+	}
+	getBody, _ := io.ReadAll(getResp.Body)
+	_ = getResp.Body.Close()
+	if getResp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on corrupt lessons.json, got %d (%s)", getResp.StatusCode, string(getBody))
+	}
+	if !strings.Contains(string(getBody), "INTERNAL_ERROR") || strings.Contains(string(getBody), corruptDir) {
+		t.Fatalf("expected INTERNAL_ERROR without host path %q, got %s", corruptDir, string(getBody))
+	}
+
+	// 2. Persist failure (directory blocking LESSONS.md) -> 500 INTERNAL_ERROR without host path leak; validation error -> 400.
+	blockDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(blockDir, "_global", "LESSONS.md"), 0o700); err != nil {
+		t.Fatalf("mkdir blocker: %v", err)
+	}
+	blockStore, err := hive.NewStore(blockDir)
+	if err != nil {
+		t.Fatalf("NewStore block: %v", err)
+	}
+	blockEng := NewWithOptions(Options{
+		Version:    "v2.7.0",
+		AdminToken: "tok-500",
+		Hive:       blockStore,
+		Registry:   validator.NewRegistry(),
+	})
+	blockTS := httptest.NewServer(blockEng.Handler())
+	defer blockTS.Close()
+
+	badValReq, _ := http.NewRequest(http.MethodPost, blockTS.URL+"/api/v1/lessons", strings.NewReader(`{}`))
+	badValReq.Header.Set("Content-Type", "application/json")
+	badValReq.Header.Set("Authorization", "Bearer tok-500")
+	badValResp, err := http.DefaultClient.Do(badValReq)
+	if err != nil || badValResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on empty lesson input, got %v (err=%v)", badValResp, err)
+	}
+	_ = badValResp.Body.Close()
+
+	persistReq, _ := http.NewRequest(http.MethodPost, blockTS.URL+"/api/v1/lessons", strings.NewReader(`{"mistake":"bad call","fix":"good call"}`))
+	persistReq.Header.Set("Content-Type", "application/json")
+	persistReq.Header.Set("Authorization", "Bearer tok-500")
+	persistResp, err := http.DefaultClient.Do(persistReq)
+	if err != nil {
+		t.Fatalf("POST /api/v1/lessons: %v", err)
+	}
+	persistBody, _ := io.ReadAll(persistResp.Body)
+	_ = persistResp.Body.Close()
+	if persistResp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("expected 500 on persist failure, got %d (%s)", persistResp.StatusCode, string(persistBody))
+	}
+	if !strings.Contains(string(persistBody), "INTERNAL_ERROR") || strings.Contains(string(persistBody), blockDir) {
+		t.Fatalf("expected INTERNAL_ERROR without host path %q, got %s", blockDir, string(persistBody))
+	}
+}

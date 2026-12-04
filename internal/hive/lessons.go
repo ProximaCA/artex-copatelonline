@@ -18,6 +18,9 @@ const (
 	maxLessonTextBytes   = 320
 )
 
+// ErrLessonStorage indicates a server-side global lessons storage read, parse, or persistence failure.
+var ErrLessonStorage = errors.New("global lessons storage error")
+
 // AgentLesson stores a deduplicated, privacy-scrubbed cheat-sheet hint shared across all newly spawned agents.
 type AgentLesson struct {
 	ID           string `json:"id"`
@@ -267,11 +270,11 @@ func (s *Store) loadLessonsReadOnlyLocked() error {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("read global lessons %s: %w", path, err)
+		return safeLessonStorageErr("read", "_global/lessons.json", err)
 	}
 	var loaded []AgentLesson
 	if err := json.Unmarshal(raw, &loaded); err != nil {
-		return fmt.Errorf("corrupt global lessons %s: %w", path, err)
+		return safeLessonStorageErr("corrupt", "_global/lessons.json", err)
 	}
 	if len(loaded) > maxGlobalLessons {
 		loaded = loaded[len(loaded)-maxGlobalLessons:]
@@ -291,7 +294,7 @@ func (s *Store) persistLessonsLocked() error {
 		dirExisted = true
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("mkdir global lessons folder: %w", err)
+		return safeLessonStorageErr("mkdir", "_global", err)
 	}
 
 	jsonPath := filepath.Join(dir, "lessons.json")
@@ -301,13 +304,13 @@ func (s *Store) persistLessonsLocked() error {
 
 	rawJSON, err := json.MarshalIndent(s.lessons, "", "  ")
 	if err != nil {
-		return fmt.Errorf("marshal global lessons: %w", err)
+		return safeLessonStorageErr("marshal", "_global/lessons.json", err)
 	}
 	if err := writeFileAtomic(jsonPath, rawJSON); err != nil {
 		if !dirExisted {
 			_ = os.Remove(dir)
 		}
-		return fmt.Errorf("write global lessons.json: %w", err)
+		return safeLessonStorageErr("write", "_global/lessons.json", err)
 	}
 	if err := writeFileAtomic(mdPath, []byte(renderLessonsMarkdown(s.lessons))); err != nil {
 		if hadPrevJSON {
@@ -318,9 +321,21 @@ func (s *Store) persistLessonsLocked() error {
 				_ = os.Remove(dir)
 			}
 		}
-		return fmt.Errorf("write global LESSONS.md: %w", err)
+		return safeLessonStorageErr("write", "_global/LESSONS.md", err)
 	}
 	return nil
+}
+
+func safeLessonStorageErr(op, logicalPath string, err error) error {
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) && pathErr.Err != nil {
+		return fmt.Errorf("%w: %s %s: %s", ErrLessonStorage, op, logicalPath, pathErr.Err.Error())
+	}
+	var linkErr *os.LinkError
+	if errors.As(err, &linkErr) && linkErr.Err != nil {
+		return fmt.Errorf("%w: %s %s: %s", ErrLessonStorage, op, logicalPath, linkErr.Err.Error())
+	}
+	return fmt.Errorf("%w: %s %s: %s", ErrLessonStorage, op, logicalPath, redactSensitiveText(err.Error(), 240))
 }
 
 func renderLessonsMarkdown(lessons []AgentLesson) string {

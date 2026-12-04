@@ -1404,7 +1404,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		case "list":
 			lessons, err := s.cfg.Hive.ListLessons()
 			if err != nil {
-				return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
+				return errToolDetail(apperr.New(apperr.CodeInternalError, err.Error(), "Check global lessons storage.", false))
 			}
 			return okTool(map[string]any{
 				"lessons":    lessons,
@@ -1414,6 +1414,9 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			in.AutoCaptured = false
 			saved, err := s.cfg.Hive.RecordLesson(in)
 			if err != nil {
+				if errors.Is(err, hive.ErrLessonStorage) {
+					return errToolDetail(apperr.New(apperr.CodeInternalError, err.Error(), "Check global lessons storage.", false))
+				}
 				return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "Provide mistake (or error) and correct_usage (or fix/hint).", false))
 			}
 			return okTool(map[string]any{

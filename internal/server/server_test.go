@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/bridge"
+	"github.com/ProximaCA/artex-copatelonline/internal/hive"
 	"github.com/ProximaCA/artex-copatelonline/internal/telemetry"
 	"github.com/ProximaCA/artex-copatelonline/internal/validator"
 )
@@ -385,5 +386,82 @@ func TestRESTAliasesStandardizedErrorsAndBridgeDrop(t *testing.T) {
 	_ = stResp.Body.Close()
 	if snap.ARTEXBridge == nil || !snap.ARTEXBridge.Degraded || snap.ARTEXBridge.Status != "degraded_offline" {
 		t.Fatalf("expected degraded_offline artex_bridge after ARTEX disconnect, got %+v", snap.ARTEXBridge)
+	}
+}
+
+func TestProjectMemoryAuthFailClosedAndNoPathDisclosure(t *testing.T) {
+	projDir := t.TempDir()
+	hvNoAdmin, err := hive.NewStore(projDir)
+	if err != nil {
+		t.Fatalf("hive.NewStore: %v", err)
+	}
+	noAdminEng := NewWithOptions(Options{
+		AdminToken: "",
+		Hive:       hvNoAdmin,
+	})
+	noAdminTS := httptest.NewServer(noAdminEng.Handler())
+	defer noAdminTS.Close()
+
+	// 1. Standalone /api/v1/launch without AdminToken succeeds, omitting project_brief.
+	launchResp, err := http.Post(noAdminTS.URL+"/api/v1/launch", "application/json", strings.NewReader(`{"target_url":"https://corp.example.com","budget_usd":20}`))
+	if err != nil || launchResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 on standalone /api/v1/launch without AdminToken, got %v (err=%v)", launchResp, err)
+	}
+	var launchOut bridge.LaunchResult
+	_ = json.NewDecoder(launchResp.Body).Decode(&launchOut)
+	_ = launchResp.Body.Close()
+	if launchOut.ProjectBrief != nil {
+		t.Fatalf("expected ProjectBrief=nil when AdminToken is unset, got %+v", launchOut.ProjectBrief)
+	}
+
+	// 2. All /api/v1/projects/* REST endpoints and HTTP /mcp Hive tools fail closed (401 / UNAUTHORIZED) when AdminToken == "".
+	getResp, err := http.Get(noAdminTS.URL + "/api/v1/projects/corp-example-com")
+	if err != nil || getResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 fail-closed on GET /api/v1/projects/{slug} when AdminToken is unset, got %v", getResp)
+	}
+	_ = getResp.Body.Close()
+
+	for _, ep := range []string{"/api/v1/projects/record", "/api/v1/projects/finish-check", "/api/v1/projects/brainstorm"} {
+		pResp, pErr := http.Post(noAdminTS.URL+ep, "application/json", strings.NewReader(`{"target_url":"https://corp.example.com"}`))
+		if pErr != nil || pResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("expected 401 fail-closed on POST %s when AdminToken is unset, got %v", ep, pResp)
+		}
+		_ = pResp.Body.Close()
+	}
+
+	mcpHiveCall := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"copatel_project_context","arguments":{"target_url":"https://corp.example.com"}}}`
+	mcpResp, err := http.Post(noAdminTS.URL+"/mcp", "application/json", strings.NewReader(mcpHiveCall))
+	if err != nil || mcpResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /mcp failed: %v", err)
+	}
+	mcpRaw, _ := io.ReadAll(mcpResp.Body)
+	_ = mcpResp.Body.Close()
+	if !strings.Contains(string(mcpRaw), `"UNAUTHORIZED"`) {
+		t.Fatalf("expected UNAUTHORIZED over HTTP /mcp when AdminToken is unset, got %s", string(mcpRaw))
+	}
+
+	// 3. Authenticated responses never serialize server filesystem paths (project_dir).
+	hvAuth, err := hive.NewStore(projDir)
+	if err != nil {
+		t.Fatalf("hive.NewStore auth: %v", err)
+	}
+	authEng := NewWithOptions(Options{
+		AdminToken: "proj-secret",
+		Hive:       hvAuth,
+	})
+	authTS := httptest.NewServer(authEng.Handler())
+	defer authTS.Close()
+
+	recReq, _ := http.NewRequest(http.MethodPost, authTS.URL+"/api/v1/projects/record", strings.NewReader(`{"target_url":"https://corp.example.com","endpoint":"/api/v1/me","severity":"low","summary":"test"}`))
+	recReq.Header.Set("Content-Type", "application/json")
+	recReq.Header.Set("Authorization", "Bearer proj-secret")
+	recResp, err := http.DefaultClient.Do(recReq)
+	if err != nil || recResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on authenticated POST /api/v1/projects/record, got %v", recResp)
+	}
+	recBody, _ := io.ReadAll(recResp.Body)
+	_ = recResp.Body.Close()
+	if strings.Contains(string(recBody), "project_dir") || strings.Contains(string(recBody), projDir) {
+		t.Fatalf("expected project_dir path omitted from JSON response, got %s", string(recBody))
 	}
 }

@@ -176,7 +176,7 @@ type ProjectStats struct {
 type ProjectMemory struct {
 	ProjectSlug string           `json:"project_slug"`
 	TargetURL   string           `json:"target_url"`
-	ProjectDir  string           `json:"project_dir,omitempty"`
+	ProjectDir  string           `json:"-"`
 	CreatedUTC  string           `json:"created_utc"`
 	UpdatedUTC  string           `json:"updated_utc"`
 	KnownRoutes []string         `json:"known_routes,omitempty"`
@@ -190,7 +190,7 @@ type ProjectMemory struct {
 // ProjectBrief is a compact onboarding summary attached automatically to copatel_session_start responses.
 type ProjectBrief struct {
 	ProjectSlug        string        `json:"project_slug"`
-	ProjectDir         string        `json:"project_dir,omitempty"`
+	ProjectDir         string        `json:"-"`
 	Stats              ProjectStats  `json:"stats"`
 	KnownRoutes        []string      `json:"known_routes,omitempty"`
 	TopPendingChains   []string      `json:"top_pending_chains,omitempty"`
@@ -224,7 +224,7 @@ type RecordInput struct {
 // RecordResult reports the updated state and newly synthesized leads/chains after recording a signal.
 type RecordResult struct {
 	ProjectSlug     string           `json:"project_slug"`
-	ProjectDir      string           `json:"project_dir,omitempty"`
+	ProjectDir      string           `json:"-"`
 	RecordedFinding *FindingSignal   `json:"recorded_finding,omitempty"`
 	ResolvedItemID  string           `json:"resolved_item_id,omitempty"`
 	NewLeads        []OpenLead       `json:"new_leads,omitempty"`

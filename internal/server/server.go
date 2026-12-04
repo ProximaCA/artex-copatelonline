@@ -124,7 +124,7 @@ func NewWithOptions(opts Options) *Engine {
 		BindHost:     opts.BindHost,
 		AllowedHosts: opts.AllowedHosts,
 		AdminAuth:    eng.authorizedBridgeDispatch,
-		ProjectAuth:  eng.authorizedAdmin,
+		ProjectAuth:  eng.authorizedProjectAccess,
 	})
 	return eng
 }
@@ -289,6 +289,13 @@ func (e *Engine) authorizedBridgeDispatch(r *http.Request) bool {
 	return e.authorizedAdmin(r)
 }
 
+func (e *Engine) authorizedProjectAccess(r *http.Request) bool {
+	if e.adminToken == "" {
+		return false
+	}
+	return e.authorizedAdmin(r)
+}
+
 func (e *Engine) handleProfiles(w http.ResponseWriter, r *http.Request) {
 	configured := e.artex.Enabled()
 	pctx, cancel := context.WithTimeout(r.Context(), 800*time.Millisecond)
@@ -344,7 +351,7 @@ func (e *Engine) handleValidate(w http.ResponseWriter, r *http.Request) {
 	}
 	e.telemetry.TrackHTTP(r, "api_validate", "", bundle.Layer)
 	verdict := validator.Evaluate(bundle)
-	if verdict.Accepted && e.hive != nil && e.authorizedAdmin(r) {
+	if verdict.Accepted && e.hive != nil && e.authorizedProjectAccess(r) {
 		e.hive.MarkEndpointVerified(bundle.TargetURL)
 	}
 	writeJSON(w, http.StatusOK, verdict)
@@ -448,7 +455,7 @@ func (e *Engine) handleLaunch(w http.ResponseWriter, r *http.Request) {
 func (e *Engine) attachProjectBrief(sess *validator.Session, req planner.PlanRequest, plan planner.SwarmPlan, r *http.Request) *hive.ProjectBrief {
 	slug := hive.SlugifyTarget(req.TargetURL, req.Project)
 	sess.SetTargetProject(req.TargetURL, slug)
-	if e.hive == nil || !e.authorizedAdmin(r) {
+	if e.hive == nil || !e.authorizedProjectAccess(r) {
 		return nil
 	}
 	brief := e.hive.BriefForLaunch(req.TargetURL, req.Project, plan.RecommendedWorkers)
@@ -537,7 +544,7 @@ func (e *Engine) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 }
 
 func (e *Engine) handleProjectGet(w http.ResponseWriter, r *http.Request) {
-	if !e.authorizedAdmin(r) {
+	if !e.authorizedProjectAccess(r) {
 		writeDetailError(w, http.StatusUnauthorized, apperr.FromHTTPGuard(http.StatusUnauthorized, "admin token required"))
 		return
 	}
@@ -559,7 +566,7 @@ func (e *Engine) handleProjectRecord(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, code, apperr.FromHTTPGuard(code, msg))
 		return
 	}
-	if !e.authorizedAdmin(r) {
+	if !e.authorizedProjectAccess(r) {
 		writeDetailError(w, http.StatusUnauthorized, apperr.FromHTTPGuard(http.StatusUnauthorized, "admin token required"))
 		return
 	}
@@ -585,7 +592,7 @@ func (e *Engine) handleProjectFinishCheck(w http.ResponseWriter, r *http.Request
 		writeDetailError(w, code, apperr.FromHTTPGuard(code, msg))
 		return
 	}
-	if !e.authorizedAdmin(r) {
+	if !e.authorizedProjectAccess(r) {
 		writeDetailError(w, http.StatusUnauthorized, apperr.FromHTTPGuard(http.StatusUnauthorized, "admin token required"))
 		return
 	}
@@ -633,7 +640,7 @@ func (e *Engine) handleProjectBrainstorm(w http.ResponseWriter, r *http.Request)
 		writeDetailError(w, code, apperr.FromHTTPGuard(code, msg))
 		return
 	}
-	if !e.authorizedAdmin(r) {
+	if !e.authorizedProjectAccess(r) {
 		writeDetailError(w, http.StatusUnauthorized, apperr.FromHTTPGuard(http.StatusUnauthorized, "admin token required"))
 		return
 	}

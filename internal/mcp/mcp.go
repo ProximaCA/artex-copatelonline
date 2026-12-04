@@ -839,7 +839,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass a valid JSON object matching copatel_validate inputSchema.", false))
 		}
 		verdict := validator.Evaluate(bundle)
-		if verdict.Accepted && s.cfg.Hive != nil && (httpReq == nil || s.cfg.ProjectAuth == nil || s.cfg.ProjectAuth(httpReq)) {
+		if verdict.Accepted && s.cfg.Hive != nil && (httpReq == nil || (s.cfg.ProjectAuth != nil && s.cfg.ProjectAuth(httpReq))) {
 			s.cfg.Hive.MarkEndpointVerified(bundle.TargetURL)
 		}
 		return okTool(verdict)
@@ -1008,7 +1008,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		return okTool(out)
 
 	case "copatel_project_context":
-		if httpReq != nil && s.cfg.ProjectAuth != nil && !s.cfg.ProjectAuth(httpReq) {
+		if httpReq != nil && (s.cfg.ProjectAuth == nil || !s.cfg.ProjectAuth(httpReq)) {
 			return errToolDetail(apperr.New(apperr.CodeUnauthorized, "admin token required to access project memory over HTTP", "Provide header Authorization: Bearer <COPATEL_ADMIN_TOKEN>.", false))
 		}
 		var req struct {
@@ -1042,7 +1042,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		})
 
 	case "copatel_memory_record":
-		if httpReq != nil && s.cfg.ProjectAuth != nil && !s.cfg.ProjectAuth(httpReq) {
+		if httpReq != nil && (s.cfg.ProjectAuth == nil || !s.cfg.ProjectAuth(httpReq)) {
 			return errToolDetail(apperr.New(apperr.CodeUnauthorized, "admin token required to modify project memory over HTTP", "Provide header Authorization: Bearer <COPATEL_ADMIN_TOKEN>.", false))
 		}
 		var req struct {
@@ -1092,7 +1092,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		return okTool(recRes)
 
 	case "copatel_finish_check":
-		if httpReq != nil && s.cfg.ProjectAuth != nil && !s.cfg.ProjectAuth(httpReq) {
+		if httpReq != nil && (s.cfg.ProjectAuth == nil || !s.cfg.ProjectAuth(httpReq)) {
 			return errToolDetail(apperr.New(apperr.CodeUnauthorized, "admin token required over HTTP", "Provide header Authorization: Bearer <COPATEL_ADMIN_TOKEN>.", false))
 		}
 		var req struct {
@@ -1132,7 +1132,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		return okTool(verdict)
 
 	case "copatel_hive_brainstorm":
-		if httpReq != nil && s.cfg.ProjectAuth != nil && !s.cfg.ProjectAuth(httpReq) {
+		if httpReq != nil && (s.cfg.ProjectAuth == nil || !s.cfg.ProjectAuth(httpReq)) {
 			return errToolDetail(apperr.New(apperr.CodeUnauthorized, "admin token required over HTTP", "Provide header Authorization: Bearer <COPATEL_ADMIN_TOKEN>.", false))
 		}
 		var req struct {
@@ -1214,7 +1214,7 @@ func (s *Server) attachProjectBrief(sess *validator.Session, req planner.PlanReq
 	if s.cfg.Hive == nil {
 		return nil
 	}
-	if httpReq != nil && s.cfg.ProjectAuth != nil && !s.cfg.ProjectAuth(httpReq) {
+	if httpReq != nil && (s.cfg.ProjectAuth == nil || !s.cfg.ProjectAuth(httpReq)) {
 		return nil
 	}
 	brief := s.cfg.Hive.BriefForLaunch(req.TargetURL, req.Project, plan.RecommendedWorkers)

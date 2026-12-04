@@ -237,7 +237,7 @@ func (e *Engine) handleStatsUI(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if !e.authorizedAdmin(r) {
-		writeError(w, http.StatusUnauthorized, "admin token required (?key= or Authorization: Bearer)")
+		writeError(w, http.StatusUnauthorized, "admin token required (Authorization: Bearer)")
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -247,7 +247,7 @@ func (e *Engine) handleStatsUI(w http.ResponseWriter, r *http.Request) {
 func (e *Engine) handleStatsJSON(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	if !e.authorizedAdmin(r) {
-		writeError(w, http.StatusUnauthorized, "admin token required (?key= or Authorization: Bearer)")
+		writeError(w, http.StatusUnauthorized, "admin token required (Authorization: Bearer)")
 		return
 	}
 	writeJSON(w, http.StatusOK, e.telemetry.Snapshot())
@@ -257,12 +257,18 @@ func (e *Engine) authorizedAdmin(r *http.Request) bool {
 	if e.adminToken == "" {
 		return true
 	}
-	candidate := strings.TrimSpace(r.URL.Query().Get("key"))
+	var candidate string
+	auth := strings.TrimSpace(r.Header.Get("Authorization"))
+	if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+		candidate = strings.TrimSpace(auth[7:])
+	}
 	if candidate == "" {
-		auth := strings.TrimSpace(r.Header.Get("Authorization"))
-		if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
-			candidate = strings.TrimSpace(auth[7:])
+		if c, err := r.Cookie("copatel_admin"); err == nil {
+			candidate = strings.TrimSpace(c.Value)
 		}
+	}
+	if candidate == "" {
+		return false
 	}
 	expectedDigest := sha256.Sum256([]byte(e.adminToken))
 	candidateDigest := sha256.Sum256([]byte(candidate))

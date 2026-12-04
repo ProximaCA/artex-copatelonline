@@ -92,7 +92,7 @@ func runServe(args []string, version string, stdout, stderr io.Writer) error {
 	artexURL := fs.String("artex-url", os.Getenv("COPATEL_ARTEX_URL"), "optional ARTEX base URL (e.g. http://127.0.0.1:8787)")
 	artexToken := fs.String("artex-token", os.Getenv("COPATEL_ARTEX_TOKEN"), "optional ARTEX bearer token")
 	telemetryFile := fs.String("telemetry-file", envOrDefault("COPATEL_TELEMETRY_FILE", "data/telemetry.jsonl"), "append-only JSONL file for Day-1 agent telemetry ('' disables disk persistence)")
-	adminToken := fs.String("admin-token", os.Getenv("COPATEL_ADMIN_TOKEN"), "optional bearer/query key protecting /stats and /api/v1/stats")
+	adminToken := fs.String("admin-token", os.Getenv("COPATEL_ADMIN_TOKEN"), "optional bearer token protecting /stats, /api/v1/stats, and bridged ARTEX dispatch")
 	allowedHosts := fs.String("allowed-hosts", os.Getenv("COPATEL_ALLOWED_HOSTS"), "optional comma-separated allowed Host headers when behind a reverse proxy")
 	showVersion := fs.Bool("version", false, "print version and exit")
 	if err := fs.Parse(args); err != nil {

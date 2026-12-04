@@ -1,6 +1,7 @@
 package telemetry
 
 import (
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -77,5 +78,16 @@ func TestTrackerPersistenceUniquenessAndSanitization(t *testing.T) {
 	}
 	if _, err := New(t.TempDir()); err == nil {
 		t.Fatalf("expected New to fail when telemetry file path is a directory")
+	}
+
+	// X-Real-IP must NOT be trusted on loopback unless trustProxy is explicitly enabled.
+	spoofReq, _ := http.NewRequest(http.MethodGet, "http://127.0.0.1:8790/t/ping", nil)
+	spoofReq.RemoteAddr = "127.0.0.1:54321"
+	spoofReq.Header.Set("X-Real-IP", "203.0.113.99")
+	if got := extractRemoteIP(spoofReq, false); got != "127.0.0.1" {
+		t.Fatalf("expected untrusted loopback X-Real-IP to be ignored, got %q", got)
+	}
+	if got := extractRemoteIP(spoofReq, true); got != "203.0.113.99" {
+		t.Fatalf("expected trusted proxy X-Real-IP to be honored, got %q", got)
 	}
 }

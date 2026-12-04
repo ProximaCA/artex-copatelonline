@@ -51,7 +51,7 @@ claude mcp add copatel -- copatel mcp
 Or connect `copatel` to a running ARTEX instance over its REST API:
 
 ```sh
-copatel serve --port 8790 --artex-url http://127.0.0.1:8787 --artex-token "$ARTEX_JWT"
+copatel serve --port 8790 --artex-url http://127.0.0.1:8787 --artex-token "$ARTEX_JWT" --admin-token "$COPATEL_ADMIN_TOKEN"
 ```
 
 ## Recipes
@@ -92,7 +92,8 @@ copatel [serve|mcp|plan|validate|skill|stats|version] [flags]
     -artex-url string       optional ARTEX base URL (env COPATEL_ARTEX_URL)
     -artex-token string     optional ARTEX bearer token (env COPATEL_ARTEX_TOKEN)
     -telemetry-file string  JSONL path for Day-1 agent telemetry (default "data/telemetry.jsonl")
-    -admin-token string     optional token protecting /stats & /api/v1/stats (env COPATEL_ADMIN_TOKEN)
+    -admin-token string     bearer token protecting /stats, /api/v1/stats & bridged ARTEX dispatch (env COPATEL_ADMIN_TOKEN)
+    -allowed-hosts string   comma-separated allowed Host headers behind a reverse proxy (env COPATEL_ALLOWED_HOSTS; set COPATEL_TRUST_PROXY=1 to honor X-Real-IP)
 
   mcp
     -artex-url string       optional ARTEX base URL (env COPATEL_ARTEX_URL)

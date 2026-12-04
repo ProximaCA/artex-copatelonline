@@ -34,16 +34,24 @@ func TestServerUIPlanMCPTelemetryAndAdminAuth(t *testing.T) {
 		_ = resp.Body.Close()
 	}
 
-	// 2. /stats and /api/v1/stats enforce AdminToken.
+	// 2. /stats and /api/v1/stats enforce AdminToken via Authorization: Bearer (and reject ?key= query leaks).
 	unauth, err := http.Get(ts.URL + "/api/v1/stats")
 	if err != nil || unauth.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 on /api/v1/stats without token, got %v", unauth)
 	}
 	_ = unauth.Body.Close()
 
-	authStats, err := http.Get(ts.URL + "/api/v1/stats?key=secret-admin-key")
+	queryLeak, err := http.Get(ts.URL + "/api/v1/stats?key=secret-admin-key")
+	if err != nil || queryLeak.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when passing admin token via ?key= query string, got %v", queryLeak)
+	}
+	_ = queryLeak.Body.Close()
+
+	statsReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/stats", nil)
+	statsReq.Header.Set("Authorization", "Bearer secret-admin-key")
+	authStats, err := http.DefaultClient.Do(statsReq)
 	if err != nil || authStats.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 on /api/v1/stats with key, got %v", authStats)
+		t.Fatalf("expected 200 on /api/v1/stats with Authorization: Bearer, got %v", authStats)
 	}
 	var snap telemetry.Summary
 	_ = json.NewDecoder(authStats.Body).Decode(&snap)

@@ -483,8 +483,7 @@ func extractRemoteIP(r *http.Request, trustProxy bool) string {
 	if err != nil || host == "" {
 		host = strings.TrimSpace(r.RemoteAddr)
 	}
-	parsedRemote := net.ParseIP(host)
-	if trustProxy || (parsedRemote != nil && parsedRemote.IsLoopback()) {
+	if trustProxy {
 		if realIP := strings.TrimSpace(r.Header.Get("X-Real-IP")); realIP != "" {
 			if ip := net.ParseIP(realIP); ip != nil {
 				return ip.String()

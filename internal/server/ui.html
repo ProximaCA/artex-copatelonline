@@ -248,13 +248,25 @@
       refreshPlan();
     })();
 
+    let adminToken = "";
+    try {
+      const hashParams = new URLSearchParams((window.location.hash || "").replace(/^#/, ""));
+      if (hashParams.get("key")) {
+        sessionStorage.setItem("copatel_admin_token", hashParams.get("key"));
+        history.replaceState(null, "", window.location.pathname);
+      }
+      adminToken = sessionStorage.getItem("copatel_admin_token") || "";
+    } catch (_) {}
+
     document.getElementById("digForm").addEventListener("submit", async (e) => {
       e.preventDefault();
       try {
         const body = { ...payload(), name: document.getElementById("taskName").value.trim() };
-        const res = await fetch("/api/v1/launch" + (window.location.search || ""), {
+        const headers = { "Content-Type": "application/json" };
+        if (adminToken) headers["Authorization"] = "Bearer " + adminToken;
+        const res = await fetch("/api/v1/launch", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers,
           body: JSON.stringify(body)
         });
         const raw = await res.text();

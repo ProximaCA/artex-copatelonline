@@ -599,7 +599,13 @@ func (s *Server) handleMethod(ctx context.Context, method string, params json.Ra
 		if res.IsError && s.cfg.Hive != nil && s.canAccessProject(httpReq) {
 			if env, ok := res.StructuredContent.(map[string]any); ok {
 				if detail, ok := env["error"].(apperr.Detail); ok {
-					s.cfg.Hive.RecordAutoLesson(canonical, detail.Code, detail.Message, detail.Hint)
+					lessonTool := canonical
+					lessonMsg := detail.Message
+					if detail.Code == apperr.CodeUnknownTool {
+						lessonTool = "unknown_tool"
+						lessonMsg = "called unrecognized MCP tool name"
+					}
+					s.cfg.Hive.RecordAutoLesson(lessonTool, detail.Code, lessonMsg, detail.Hint)
 				}
 			}
 		}

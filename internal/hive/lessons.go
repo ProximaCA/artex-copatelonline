@@ -233,15 +233,21 @@ func (s *Store) TopCheatsheetLines(limit int) []string {
 	}
 	out := make([]string, 0, len(lessons))
 	for _, l := range lessons {
-		tag := l.Scope
-		if l.Tool != "" && l.ErrorCode != "" {
-			tag = fmt.Sprintf("%s · %s", l.Tool, l.ErrorCode)
-		} else if l.Tool != "" {
-			tag = l.Tool
-		} else if l.ErrorCode != "" {
-			tag = l.ErrorCode
+		tool := sanitizeLessonIdentifier(l.Tool, 64)
+		errCode := strings.ToUpper(sanitizeLessonIdentifier(l.ErrorCode, 48))
+		tag := sanitizeLessonIdentifier(l.Scope, 32)
+		if tool != "" && errCode != "" {
+			tag = fmt.Sprintf("%s · %s", tool, errCode)
+		} else if tool != "" {
+			tag = tool
+		} else if errCode != "" {
+			tag = errCode
 		}
-		out = append(out, fmt.Sprintf("[%s · %dx] %s", tag, l.Hits, l.CorrectUsage))
+		if tag == "" {
+			tag = "tool_call"
+		}
+		usage := sanitizeLessonText(l.CorrectUsage, maxLessonTextBytes)
+		out = append(out, fmt.Sprintf("[%s · %dx] %s", tag, l.Hits, usage))
 	}
 	return out
 }
@@ -324,17 +330,21 @@ func renderLessonsMarkdown(lessons []AgentLesson) string {
 	b.WriteString("# Copatel Global Agent Cheat-Sheet (`_global/LESSONS.md`)\n\n")
 	b.WriteString("Shared, privacy-scrubbed tool-call, retry, and network gotchas learned by prior agents. Follow these rules on first call to save tokens and avoid repeat errors.\n\n")
 	for _, l := range sorted {
-		tag := sanitizeMarkdownInline(l.Scope, 32)
-		if l.Tool != "" {
-			tag += " / " + sanitizeMarkdownInline(l.Tool, 64)
+		scope := sanitizeLessonIdentifier(l.Scope, 32)
+		if scope == "" {
+			scope = "tool_call"
 		}
-		if l.ErrorCode != "" {
-			tag += " / " + sanitizeMarkdownInline(l.ErrorCode, 48)
+		tag := sanitizeMarkdownInline(scope, 32)
+		if tool := sanitizeLessonIdentifier(l.Tool, 64); tool != "" {
+			tag += " / " + sanitizeMarkdownInline(tool, 64)
+		}
+		if errCode := strings.ToUpper(sanitizeLessonIdentifier(l.ErrorCode, 48)); errCode != "" {
+			tag += " / " + sanitizeMarkdownInline(errCode, 48)
 		}
 		fmt.Fprintf(&b, "- **%s** (`%s`, hits=%d): avoid _%s_ -> **%s**\n",
-			sanitizeMarkdownInline(l.ID, 16), tag, l.Hits,
-			sanitizeMarkdownInline(l.Mistake, 220),
-			sanitizeMarkdownInline(l.CorrectUsage, 260))
+			sanitizeMarkdownInline(sanitizeLessonIdentifier(l.ID, 16), 16), tag, l.Hits,
+			sanitizeMarkdownInline(redactSensitiveText(l.Mistake, 220), 220),
+			sanitizeMarkdownInline(redactSensitiveText(l.CorrectUsage, 260), 260))
 	}
 	return b.String()
 }
@@ -396,7 +406,11 @@ func canonicalLessonFix(tool, errCode string) string {
 }
 
 func sanitizeLessonIdentifier(raw string, maxBytes int) string {
-	clean := sanitizeSingleLine(raw, maxBytes)
+	redacted := redactSensitiveText(raw, max(maxBytes, 512))
+	if strings.Contains(redacted, "[redacted-") {
+		return ""
+	}
+	clean := sanitizeSingleLine(redacted, maxBytes)
 	if clean == "" {
 		return ""
 	}

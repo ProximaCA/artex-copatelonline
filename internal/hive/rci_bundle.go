@@ -28,11 +28,15 @@ func (s *Store) ExportRCIBundle(targetURL, explicitProject string) (RCIBundle, e
 				var extra strings.Builder
 				extra.WriteString("\n### Recurring Agent Friction (Global Cheat-Sheet)\n")
 				for _, l := range recurring {
+					label := fallbackStr(sanitizeLessonIdentifier(l.Tool, 48), sanitizeLessonIdentifier(l.Scope, 48))
+					if label == "" {
+						label = "tool_call"
+					}
 					fmt.Fprintf(&extra, "- `%s` (%s, hits=%d): %s\n",
-						sanitizeMarkdownInline(l.ID, 16),
-						sanitizeMarkdownInline(fallbackStr(l.Tool, l.Scope), 48),
+						sanitizeMarkdownInline(sanitizeLessonIdentifier(l.ID, 16), 16),
+						sanitizeMarkdownInline(label, 48),
 						l.Hits,
-						sanitizeMarkdownInline(l.CorrectUsage, 200))
+						sanitizeMarkdownInline(redactSensitiveText(l.CorrectUsage, 200), 200))
 				}
 				bundle.MarkdownBody += extra.String()
 			}

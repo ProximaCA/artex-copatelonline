@@ -548,4 +548,22 @@ func TestAliasesStandardizedErrorsAndDegradedSessionStatus(t *testing.T) {
 	if !strings.Contains(string(freshRaw), `"global_cheatsheet"`) || !strings.Contains(string(freshRaw), "fallback_local=true") {
 		t.Fatalf("expected newly spawned agent session_start brief to contain global_cheatsheet, got %s", string(freshRaw))
 	}
+
+	// Unknown MCP tool names carrying hostnames/IPs/tokens must normalize to unknown_tool without leaking.
+	for _, badTool := range []string{"secret.internal.corp", "10.20.30.40", "sk_live_secret9999"} {
+		res := callTool(hiveMCP, badTool, `{}`)
+		if !res.IsError {
+			t.Fatalf("expected unknown tool %q to error", badTool)
+		}
+	}
+	afterUnknown := callTool(hiveMCP, "cheatsheet", `{"action":"list"}`)
+	afterUnknownRaw, _ := json.Marshal(afterUnknown.StructuredContent)
+	for _, leak := range []string{"secret.internal.corp", "10.20.30.40", "sk_live_secret9999"} {
+		if strings.Contains(string(afterUnknownRaw), leak) {
+			t.Fatalf("expected unknown tool name %q not leaked into global lessons, got %s", leak, string(afterUnknownRaw))
+		}
+	}
+	if !strings.Contains(string(afterUnknownRaw), `"tool":"unknown_tool"`) {
+		t.Fatalf("expected normalized unknown_tool entry, got %s", string(afterUnknownRaw))
+	}
 }

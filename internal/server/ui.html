@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Копатель Online · Copatel Matrix Orchestrator</title>
+  <style>
+    :root {
+      --bg: #0b0d10;
+      --panel: #12161c;
+      --border: #232a35;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #3fb950;
+      --accent-dim: rgba(63, 185, 80, 0.14);
+      --cyan: #58a6ff;
+      --warn: #d29922;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      font-size: 14px;
+      line-height: 1.45;
+    }
+    .wrap { max-width: 980px; margin: 0 auto; padding: 24px 16px 48px; }
+    .hdr { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; border-bottom: 1px solid var(--border); padding-bottom: 14px; margin-bottom: 18px; }
+    .title { font-size: 18px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+    .badge { font-family: var(--mono); font-size: 12px; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--accent); background: var(--accent-dim); color: var(--accent); }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 14px; }
+    .card h2 { margin: 0 0 10px; font-size: 13px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+    .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
+    .grid3 { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
+    .grid4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px; }
+    label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+    input[type="text"], input[type="number"], textarea, select {
+      width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 7px; padding: 8px 10px; font-size: 13px; font-family: inherit; outline: none;
+    }
+    input:focus, textarea:focus, select:focus { border-color: var(--cyan); }
+    textarea { min-height: 62px; resize: vertical; }
+    .layer-box { display: flex; align-items: flex-start; gap: 8px; padding: 9px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); cursor: pointer; }
+    .layer-box strong { display: block; font-size: 13px; color: var(--text); }
+    .layer-box span { font-size: 11px; color: var(--muted); }
+    .presets { display: flex; flex-wrap: wrap; gap: 6px; }
+    button {
+      background: var(--border); color: var(--text); border: 1px solid var(--border);
+      border-radius: 7px; padding: 6px 12px; font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    button:hover { border-color: var(--muted); }
+    button.primary { background: var(--accent); color: #061108; border-color: var(--accent); padding: 9px 18px; font-size: 13px; }
+    .kpi { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 10px; }
+    .kpi .k { font-size: 11px; color: var(--muted); }
+    .kpi .v { font-family: var(--mono); font-size: 15px; font-weight: 700; margin-top: 3px; color: var(--cyan); }
+    .status { font-family: var(--mono); font-size: 12px; color: var(--accent); margin-top: 8px; white-space: pre-wrap; }
+    .foot { display: flex; justify-content: space-between; align-items: center; margin-top: 12px; font-size: 12px; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hdr">
+      <div>
+        <div class="title">⛏ Копатель Online <span id="regimeBadge" class="badge">abundance</span></div>
+        <div style="font-size:12px;color:var(--muted);margin-top:2px;">Адаптивный оркестратор роя, расчёт Токены ↔ USD и независимый HTTP-валидатор · by lucipure</div>
+      </div>
+      <div class="presets">
+        <button type="button" onclick="setPreset(12, 8)">$12 · Scarcity</button>
+        <button type="button" onclick="setPreset(100, 10)">$100 · Balanced</button>
+        <button type="button" onclick="setPreset(1000, 12)">$1,000 · Полный рой</button>
+      </div>
+    </div>
+
+    <form id="digForm" novalidate>
+      <div class="card">
+        <h2>1. Таргет и задача</h2>
+        <div class="grid2">
+          <div>
+            <label for="targetUrl">Цель (URL / домен) *</label>
+            <input id="targetUrl" type="text" placeholder="https://target.example.com" required />
+          </div>
+          <div>
+            <label for="taskName">Имя сессии (опционально)</label>
+            <input id="taskName" type="text" placeholder="Авто по домену" />
+          </div>
+        </div>
+        <div style="margin-top:10px;">
+          <label for="desc">Описание / фокус исследования</label>
+          <textarea id="desc" placeholder="Проверить авторизацию API, IDOR и межслойные цепочки L1 → L2 → L4 с доказательной HTTP-валидацией"></textarea>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>2. Уровни матрицы и взаимосвязи</h2>
+        <div class="grid2" id="layersGrid">
+          <label class="layer-box"><input type="checkbox" value="L1_WEB" checked /><div><strong>L1 · Сайт и Web UI</strong><span>XSS, CSRF, клиентские маршруты и шаблоны</span></div></label>
+          <label class="layer-box"><input type="checkbox" value="L2_BACKEND" checked /><div><strong>L2 · Бэкенд и API</strong><span>IDOR, фаззинг запросов, авторизация и логика</span></div></label>
+          <label class="layer-box"><input type="checkbox" value="L3_INFRA" checked /><div><strong>L3 · Инфраструктура и порты</strong><span>Сервисы, версии/CVE, SSRF и периметр</span></div></label>
+          <label class="layer-box"><input type="checkbox" value="L4_SUPPLY_ACCESS" checked /><div><strong>L4 · Доступы и секреты</strong><span>Токены, ключи, IAM и хранилища секретов</span></div></label>
+        </div>
+        <div class="grid2" style="margin-top:10px;">
+          <label class="layer-box"><input id="enableChains" type="checkbox" checked /><div><strong>Межслойные цепочки (Wave 2)</strong><span>Резервировать бюджет под L1 → L2 → L4</span></div></label>
+          <label class="layer-box"><input id="earlyStop" type="checkbox" checked /><div><strong>Marginal-EV Early Stop + HTTP Proof</strong><span>Не сжигать остаток бюджета впустую · 0% FP</span></div></label>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>3. Бюджет (Токены ↔ USD) и модели роя</h2>
+        <div class="grid3">
+          <div>
+            <label for="usdInput">Бюджет ($ USD)</label>
+            <input id="usdInput" type="number" min="0" step="any" value="1000" />
+          </div>
+          <div>
+            <label for="tokInput">Бюджет (токены через API)</label>
+            <input id="tokInput" type="number" min="0" step="1" value="" />
+          </div>
+          <div>
+            <label for="maxWorkers">Макс. лимит рой-агентов</label>
+            <input id="maxWorkers" type="number" min="1" max="64" value="12" />
+          </div>
+        </div>
+        <div class="grid2" style="margin-top:10px;">
+          <div>
+            <label for="flagshipSel">Модель оркестратора и цепей (M3 / Critical)</label>
+            <select id="flagshipSel"><option value="auto">Авто · флагман из пула</option></select>
+          </div>
+          <div>
+            <label for="routineSel">Модель рой-агентов (рутина M1 / M2)</label>
+            <select id="routineSel"><option value="auto">Авто · быстрая модель из пула</option></select>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>4. Решение оркестратора (Live API)</h2>
+        <div class="grid4">
+          <div class="kpi"><div class="k">Активных воркеров</div><div class="v" id="kWorkers">—</div></div>
+          <div class="kpi"><div class="k">Квота Wave 1</div><div class="v" id="kW1">—</div></div>
+          <div class="kpi"><div class="k">Резерв Wave 2</div><div class="v" id="kW2">—</div></div>
+          <div class="kpi"><div class="k">Тариф пула / 1M</div><div class="v" id="kRate">—</div></div>
+        </div>
+        <div id="launchOut" class="status"></div>
+        <div class="foot">
+          <span id="bridgeInfo">Режим: загрузка…</span>
+          <button type="submit" class="primary">Запустить Копатель</button>
+        </div>
+      </div>
+    </form>
+  </div>
+
+  <script>
+    let mode = "usd";
+    const usdEl = document.getElementById("usdInput");
+    const tokEl = document.getElementById("tokInput");
+    const maxWEl = document.getElementById("maxWorkers");
+    const flagEl = document.getElementById("flagshipSel");
+    const routEl = document.getElementById("routineSel");
+
+    function selectedLayers() {
+      return [...document.querySelectorAll("#layersGrid input:checked")].map(x => x.value);
+    }
+
+    function payload() {
+      return {
+        target_url: document.getElementById("targetUrl").value.trim(),
+        description: document.getElementById("desc").value.trim(),
+        layers: selectedLayers(),
+        enable_chains: document.getElementById("enableChains").checked,
+        early_stop_ev: document.getElementById("earlyStop").checked,
+        budget_mode: mode,
+        budget_usd: parseFloat(usdEl.value) || 0,
+        token_budget: Math.round(parseFloat(tokEl.value) || 0),
+        max_workers: parseInt(maxWEl.value, 10) || 8,
+        flagship_profile_id: flagEl.value,
+        routine_profile_id: routEl.value
+      };
+    }
+
+    async function refreshPlan() {
+      const res = await fetch("/api/v1/plan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload())
+      });
+      if (!res.ok) return;
+      const data = await res.json();
+      const p = data.plan;
+      document.getElementById("regimeBadge").textContent = p.regime;
+      if (mode === "usd") tokEl.value = p.token_budget;
+      else usdEl.value = p.total_budget_usd;
+      document.getElementById("kWorkers").textContent = p.recommended_workers + " из " + p.max_workers_cap;
+      document.getElementById("kW1").textContent = "$" + p.wave1_cap_usd.toFixed(2) + " (" + Math.round(p.wave1_share * 100) + "%)";
+      document.getElementById("kW2").textContent = "$" + p.wave2_reserve_usd.toFixed(2) + " · " + p.parallel_wave2_workers + "x";
+      document.getElementById("kRate").textContent = "$" + p.blended_swarm_per_m.toFixed(2) + "/1M";
+    }
+
+    function setPreset(usd, workers) {
+      mode = "usd";
+      usdEl.value = usd;
+      maxWEl.value = workers;
+      refreshPlan();
+    }
+
+    usdEl.addEventListener("input", () => { mode = "usd"; refreshPlan(); });
+    tokEl.addEventListener("input", () => { mode = "tokens"; refreshPlan(); });
+    [maxWEl, flagEl, routEl, document.getElementById("enableChains"), document.getElementById("earlyStop")].forEach(el => el.addEventListener("change", refreshPlan));
+    document.querySelectorAll("#layersGrid input").forEach(el => el.addEventListener("change", refreshPlan));
+
+    fetch("/api/v1/profiles").then(r => r.json()).then(d => {
+      document.getElementById("bridgeInfo").textContent = d.artex_connected ? "Мост ARTEX подключён" : "Автономный режим (встроенный каталог моделей)";
+      (d.profiles || []).forEach(p => {
+        const o1 = new Option(p.name + " (" + p.model + ")", p.id);
+        const o2 = new Option(p.name + " (" + p.model + ")", p.id);
+        flagEl.add(o1);
+        routEl.add(o2);
+      });
+      refreshPlan();
+    });
+
+    document.getElementById("digForm").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const body = { ...payload(), name: document.getElementById("taskName").value.trim() };
+      const res = await fetch("/api/v1/launch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      });
+      const out = await res.json();
+      if (!res.ok) {
+        document.getElementById("launchOut").textContent = "Ошибка: " + (out.error || res.status);
+        return;
+      }
+      document.getElementById("launchOut").textContent =
+        "✓ Сессия запущена: " + out.session_id +
+        (out.dispatched_to_artex ? " · ARTEX Task #" + out.task_id : " · локальный Guard-контроллер") +
+        " · воркеров: " + out.plan.recommended_workers + " · бюджет: $" + out.plan.total_budget_usd.toFixed(2);
+    });
+  </script>
+</body>
+</html>

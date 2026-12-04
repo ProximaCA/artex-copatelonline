@@ -1,0 +1,74 @@
+package planner
+
+import (
+	"math"
+	"testing"
+)
+
+func TestComputeThreeRegimesAndBidirectionalTokens(t *testing.T) {
+	scarcity := Compute(PlanRequest{
+		TargetURL:    "https://app.example.com",
+		Layers:       []string{LayerWeb, LayerBackend, LayerSupplyAccess},
+		EnableChains: true,
+		EarlyStopEV:  true,
+		BudgetMode:   "usd",
+		BudgetUSD:    12.0,
+		MaxWorkers:   10,
+	}, nil)
+
+	if scarcity.Regime != RegimeScarcity {
+		t.Fatalf("expected scarcity regime, got %q", scarcity.Regime)
+	}
+	if scarcity.Wave1CapUSD != 2.40 || scarcity.Wave2ReserveUSD != 9.60 {
+		t.Fatalf("unexpected scarcity wave split: %+v", scarcity)
+	}
+	if scarcity.Wave1MaxItemCostUSD != 0.75 {
+		t.Fatalf("expected root cost cap 0.75, got %v", scarcity.Wave1MaxItemCostUSD)
+	}
+	if scarcity.RecommendedWorkers > scarcity.MaxWorkersCap || scarcity.RecommendedWorkers != 3 {
+		t.Fatalf("expected 3 recommended workers for 3 layers, got %d", scarcity.RecommendedWorkers)
+	}
+
+	abundance := Compute(PlanRequest{
+		TargetURL:    "https://corp.example.com",
+		Layers:       []string{LayerWeb, LayerBackend, LayerInfra, LayerSupplyAccess},
+		EnableChains: true,
+		EarlyStopEV:  true,
+		BudgetMode:   "usd",
+		BudgetUSD:    1000.0,
+		MaxWorkers:   12,
+	}, nil)
+
+	if abundance.Regime != RegimeAbundance {
+		t.Fatalf("expected abundance regime, got %q", abundance.Regime)
+	}
+	if abundance.RecommendedWorkers != 12 || abundance.ParallelWave2Workers != 6 {
+		t.Fatalf("expected 12 workers and 6 parallel wave-2 workers, got %+v", abundance)
+	}
+	if abundance.TokenBudget <= 0 {
+		t.Fatalf("expected positive token budget, got %d", abundance.TokenBudget)
+	}
+
+	// Round-trip Token -> USD using the exact token count from abundance.
+	roundTrip := Compute(PlanRequest{
+		TargetURL:    "https://corp.example.com",
+		EnableChains: true,
+		EarlyStopEV:  true,
+		BudgetMode:   "tokens",
+		TokenBudget:  abundance.TokenBudget,
+		MaxWorkers:   12,
+	}, nil)
+	if math.Abs(roundTrip.TotalBudgetUSD-1000.0) > 0.05 {
+		t.Fatalf("expected round-trip USD ~1000.0, got %.4f", roundTrip.TotalBudgetUSD)
+	}
+
+	// Extreme float (1e308 / NaN / +Inf) must clamp safely without producing +Inf or negative int64 overflow.
+	extreme := Compute(PlanRequest{
+		BudgetMode: "usd",
+		BudgetUSD:  1e308,
+		MaxWorkers: 100,
+	}, []ModelProfile{{ID: "x", Model: "pro", InputPerMillion: math.NaN(), OutPerMillion: math.Inf(1)}})
+	if math.IsInf(extreme.TotalBudgetUSD, 0) || math.IsNaN(extreme.TotalBudgetUSD) || extreme.TokenBudget <= 0 {
+		t.Fatalf("expected clamped finite plan on extreme float, got %+v", extreme)
+	}
+}

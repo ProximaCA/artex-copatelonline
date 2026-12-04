@@ -1,0 +1,341 @@
+// Package planner computes adaptive multi-agent swarm budgets, worker caps, and bidirectional token-to-USD conversions.
+package planner
+
+import (
+	"math"
+	"slices"
+	"strings"
+)
+
+// RegimeScarcity represents tight budgets ($15 or below) where Wave 1 only scans cheap root surfaces.
+const RegimeScarcity = "scarcity"
+
+// RegimeBalanced represents medium budgets (above $15 up to $100) with a 33%/67% wave split.
+const RegimeBalanced = "balanced"
+
+// RegimeAbundance represents high budgets (above $100) with full worker fan-out and marginal-EV early stopping.
+const RegimeAbundance = "abundance"
+
+// LayerWeb identifies client-facing web surface tasks.
+const LayerWeb = "L1_WEB"
+
+// LayerBackend identifies API, business logic, and request fuzzing tasks.
+const LayerBackend = "L2_BACKEND"
+
+// LayerInfra identifies network ports, services, SSRF, and known CVE checks.
+const LayerInfra = "L3_INFRA"
+
+// LayerSupplyAccess identifies secrets, IAM bindings, storage, and supply-chain paths.
+const LayerSupplyAccess = "L4_SUPPLY_ACCESS"
+
+const (
+	maxBudgetUSD   = 1_000_000.0
+	maxTokenBudget = int64(1_000_000_000_000)
+	maxRatePerM    = 10_000.0
+)
+
+// ModelProfile describes an LLM endpoint and its per-million token rates in USD.
+type ModelProfile struct {
+	ID              string  `json:"id"`
+	Name            string  `json:"name"`
+	Model           string  `json:"model"`
+	InputPerMillion float64 `json:"input_per_million"`
+	OutPerMillion   float64 `json:"output_per_million"`
+	FromCatalog     bool    `json:"from_catalog"`
+}
+
+// PlanRequest defines user inputs for computing a swarm execution plan.
+type PlanRequest struct {
+	TargetURL         string   `json:"target_url"`
+	Description       string   `json:"description,omitempty"`
+	Layers            []string `json:"layers"`
+	EnableChains      bool     `json:"enable_chains"`
+	EarlyStopEV       bool     `json:"early_stop_ev"`
+	BudgetMode        string   `json:"budget_mode"`
+	BudgetUSD         float64  `json:"budget_usd"`
+	TokenBudget       int64    `json:"token_budget"`
+	MaxWorkers        int      `json:"max_workers"`
+	RoutineProfileID  string   `json:"routine_profile_id,omitempty"`
+	FlagshipProfileID string   `json:"flagship_profile_id,omitempty"`
+}
+
+// SwarmPlan holds the orchestrator's resolved concurrency, wave quotas, and routing parameters.
+type SwarmPlan struct {
+	Regime               string   `json:"regime"`
+	TotalBudgetUSD       float64  `json:"total_budget_usd"`
+	TokenBudget          int64    `json:"token_budget"`
+	RecommendedWorkers   int      `json:"recommended_workers"`
+	MaxWorkersCap        int      `json:"max_workers_cap"`
+	Wave1Share           float64  `json:"wave1_share"`
+	Wave1CapUSD          float64  `json:"wave1_cap_usd"`
+	Wave2ReserveUSD      float64  `json:"wave2_reserve_usd"`
+	Wave1MaxItemCostUSD  float64  `json:"wave1_max_item_cost_usd"`
+	ParallelWave2Workers int      `json:"parallel_wave2_workers"`
+	MarginalEVFloorUSD   float64  `json:"marginal_ev_floor_usd"`
+	ActiveLayers         []string `json:"active_layers"`
+	EnableChains         bool     `json:"enable_chains"`
+	EarlyStopEV          bool     `json:"early_stop_ev"`
+	RoutineModel         string   `json:"routine_model"`
+	FlagshipModel        string   `json:"flagship_model"`
+	RoutineBlendedPerM   float64  `json:"routine_blended_per_m"`
+	FlagshipBlendedPerM  float64  `json:"flagship_blended_per_m"`
+	BlendedSwarmPerM     float64  `json:"blended_swarm_per_m"`
+}
+
+// DefaultCatalog returns built-in reference model profiles for standalone operation.
+func DefaultCatalog() []ModelProfile {
+	return []ModelProfile{
+		{ID: "flash_lite", Name: "Gemini Flash-Lite (Routine)", Model: "gemini-2.5-flash-lite", InputPerMillion: 0.10, OutPerMillion: 0.40, FromCatalog: true},
+		{ID: "flash", Name: "Gemini Flash (Balanced)", Model: "gemini-2.5-flash", InputPerMillion: 0.30, OutPerMillion: 2.50, FromCatalog: true},
+		{ID: "pro", Name: "Gemini Pro (Flagship M3)", Model: "gemini-2.5-pro", InputPerMillion: 1.25, OutPerMillion: 10.00, FromCatalog: true},
+		{ID: "sonnet", Name: "Claude Sonnet (Flagship M3)", Model: "claude-sonnet-4", InputPerMillion: 3.00, OutPerMillion: 15.00, FromCatalog: true},
+		{ID: "haiku", Name: "Claude Haiku (Routine)", Model: "claude-haiku-3.5", InputPerMillion: 0.80, OutPerMillion: 4.00, FromCatalog: true},
+		{ID: "opus", Name: "Claude Opus (Deep Chain)", Model: "claude-opus-4", InputPerMillion: 15.00, OutPerMillion: 75.00, FromCatalog: true},
+	}
+}
+
+// CatalogFallbackRates estimates input and output rates per 1M tokens from a model identifier.
+func CatalogFallbackRates(model string) (inPerM, outPerM float64) {
+	m := strings.ToLower(strings.TrimSpace(model))
+	switch {
+	case strings.Contains(m, "opus"):
+		return 15.0, 75.0
+	case strings.Contains(m, "sonnet"):
+		return 3.0, 15.0
+	case strings.Contains(m, "haiku"):
+		return 0.80, 4.00
+	case strings.Contains(m, "flash-lite") || strings.Contains(m, "flash_lite") || strings.Contains(m, "nano"):
+		return 0.10, 0.40
+	case strings.Contains(m, "flash") || strings.Contains(m, "mini"):
+		return 0.30, 2.50
+	case strings.Contains(m, "pro") || strings.Contains(m, "gpt-4") || strings.Contains(m, "gpt-5") || strings.Contains(m, "o3"):
+		return 1.25, 10.00
+	default:
+		return 0.50, 2.00
+	}
+}
+
+// BlendedRatePerMillion computes a finite 75%-input / 25%-output blended token cost per 1M tokens.
+func BlendedRatePerMillion(p ModelProfile) float64 {
+	inRate := sanitizePositive(p.InputPerMillion, maxRatePerM)
+	outRate := sanitizePositive(p.OutPerMillion, maxRatePerM)
+	if inRate <= 0 && outRate <= 0 {
+		inRate, outRate = CatalogFallbackRates(p.Model + " " + p.Name)
+	} else if inRate <= 0 {
+		inRate = outRate * 0.25
+	} else if outRate <= 0 {
+		outRate = inRate * 4.0
+	}
+	return round4(math.Min(maxRatePerM, math.Max(0.01, 0.75*inRate+0.25*outRate)))
+}
+
+// AutoPickProfiles selects the cheapest fast routine profile and strongest flagship profile from a pool.
+func AutoPickProfiles(pool []ModelProfile) (routine, flagship ModelProfile) {
+	catalog := pool
+	if len(catalog) == 0 {
+		catalog = DefaultCatalog()
+	}
+	routine = catalog[0]
+	flagship = catalog[0]
+	bestRoutineCost := math.MaxFloat64
+	bestFlagshipScore := -1.0
+
+	for _, p := range catalog {
+		blend := BlendedRatePerMillion(p)
+		if blend < bestRoutineCost {
+			bestRoutineCost = blend
+			routine = p
+		}
+		score := blend
+		lower := strings.ToLower(p.Model + " " + p.Name)
+		if strings.Contains(lower, "pro") || strings.Contains(lower, "sonnet") || strings.Contains(lower, "opus") || strings.Contains(lower, "o3") {
+			score += 100.0
+		}
+		if score > bestFlagshipScore {
+			bestFlagshipScore = score
+			flagship = p
+		}
+	}
+	return routine, flagship
+}
+
+// NormalizeLayers filters and deduplicates stack layers, falling back to all four layers when empty.
+func NormalizeLayers(layers []string) []string {
+	valid := []string{LayerWeb, LayerBackend, LayerInfra, LayerSupplyAccess}
+	var out []string
+	for _, raw := range layers {
+		norm := strings.ToUpper(strings.TrimSpace(raw))
+		if slices.Contains(valid, norm) && !slices.Contains(out, norm) {
+			out = append(out, norm)
+		}
+	}
+	if len(out) == 0 {
+		return valid
+	}
+	return out
+}
+
+// Compute builds a complete SwarmPlan and synchronizes USD and token budgets across model profiles.
+func Compute(req PlanRequest, pool []ModelProfile) SwarmPlan {
+	if len(pool) == 0 {
+		pool = DefaultCatalog()
+	}
+	autoR, autoF := AutoPickProfiles(pool)
+	rProf := findProfile(pool, req.RoutineProfileID, autoR)
+	fProf := findProfile(pool, req.FlagshipProfileID, autoF)
+
+	rBlend := BlendedRatePerMillion(rProf)
+	fBlend := BlendedRatePerMillion(fProf)
+	swarmPerM := math.Max(0.01, round4(0.70*rBlend+0.30*fBlend))
+
+	usd := sanitizePositive(req.BudgetUSD, maxBudgetUSD)
+	tokens := req.TokenBudget
+	if tokens < 0 {
+		tokens = 0
+	}
+	if tokens > maxTokenBudget {
+		tokens = maxTokenBudget
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(req.BudgetMode))
+	switch {
+	case mode == "tokens" && tokens > 0:
+		usd = math.Min(maxBudgetUSD, round4((float64(tokens)/1_000_000.0)*swarmPerM))
+	case usd > 0:
+		tokens = safeTokensFromUSD(usd, swarmPerM)
+	case tokens > 0:
+		usd = math.Min(maxBudgetUSD, round4((float64(tokens)/1_000_000.0)*swarmPerM))
+	default:
+		usd = 12.0
+		tokens = safeTokensFromUSD(usd, swarmPerM)
+	}
+
+	maxW := req.MaxWorkers
+	if maxW <= 0 {
+		maxW = 8
+	}
+	if maxW > 64 {
+		maxW = 64
+	}
+	layers := NormalizeLayers(req.Layers)
+
+	var (
+		regime     string
+		recWorkers int
+		w1Share    float64
+		w1MaxItem  float64
+		w2Parallel int
+		evFloor    float64
+	)
+
+	switch {
+	case usd <= 15.0:
+		regime = RegimeScarcity
+		recWorkers = minInt(maxW, maxInt(2, len(layers)))
+		w1Share = 0.20
+		w1MaxItem = 0.75
+		w2Parallel = 1
+		evFloor = 5000.0
+	case usd <= 100.0:
+		regime = RegimeBalanced
+		recWorkers = minInt(maxW, maxInt(4, len(layers)+1))
+		w1Share = 0.33
+		w1MaxItem = 3.50
+		w2Parallel = minInt(recWorkers, 2)
+		evFloor = 1000.0
+	default:
+		regime = RegimeAbundance
+		recWorkers = minInt(maxW, maxInt(8, len(layers)*3))
+		w1Share = 0.45
+		w1MaxItem = round2(usd * 0.15)
+		w2Parallel = minInt(recWorkers, maxInt(2, recWorkers/2))
+		evFloor = 250.0
+	}
+
+	if !req.EnableChains {
+		w1Share = 0.85
+		w2Parallel = 1
+	}
+
+	totalUSD := round2(usd)
+	w1Cap := round2(totalUSD * w1Share)
+	w2Reserve := round2(math.Max(0, totalUSD-w1Cap))
+
+	return SwarmPlan{
+		Regime:               regime,
+		TotalBudgetUSD:       totalUSD,
+		TokenBudget:          tokens,
+		RecommendedWorkers:   recWorkers,
+		MaxWorkersCap:        maxW,
+		Wave1Share:           w1Share,
+		Wave1CapUSD:          w1Cap,
+		Wave2ReserveUSD:      w2Reserve,
+		Wave1MaxItemCostUSD:  w1MaxItem,
+		ParallelWave2Workers: w2Parallel,
+		MarginalEVFloorUSD:   evFloor,
+		ActiveLayers:         layers,
+		EnableChains:         req.EnableChains,
+		EarlyStopEV:          req.EarlyStopEV,
+		RoutineModel:         rProf.Model,
+		FlagshipModel:        fProf.Model,
+		RoutineBlendedPerM:   rBlend,
+		FlagshipBlendedPerM:  fBlend,
+		BlendedSwarmPerM:     swarmPerM,
+	}
+}
+
+func sanitizePositive(v, ceiling float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return 0
+	}
+	if v > ceiling {
+		return ceiling
+	}
+	return v
+}
+
+func safeTokensFromUSD(usd, swarmPerM float64) int64 {
+	raw := (usd / math.Max(0.01, swarmPerM)) * 1_000_000.0
+	if math.IsNaN(raw) || math.IsInf(raw, 0) || raw <= 0 {
+		return 0
+	}
+	if raw >= float64(maxTokenBudget) {
+		return maxTokenBudget
+	}
+	return int64(math.Round(raw))
+}
+
+func findProfile(pool []ModelProfile, id string, fallback ModelProfile) ModelProfile {
+	clean := strings.TrimSpace(id)
+	if clean == "" || clean == "0" || strings.EqualFold(clean, "auto") {
+		return fallback
+	}
+	for _, p := range pool {
+		if p.ID == clean || strings.EqualFold(p.Model, clean) || strings.EqualFold(p.Name, clean) {
+			return p
+		}
+	}
+	return fallback
+}
+
+func minInt(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func round2(v float64) float64 {
+	return math.Round(v*100.0) / 100.0
+}
+
+func round4(v float64) float64 {
+	return math.Round(v*10000.0) / 10000.0
+}

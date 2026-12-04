@@ -1,0 +1,124 @@
+package validator
+
+import (
+	"math"
+	"sync"
+	"testing"
+
+	"github.com/ProximaCA/artex-copatelonline/internal/planner"
+)
+
+func TestEvaluateRejectsNoiseAndAcceptsConcreteProof(t *testing.T) {
+	noise := Evaluate(EvidenceBundle{
+		TargetURL:    "https://static.example.com/index.html",
+		Layer:        planner.LayerWeb,
+		Method:       MethodConfigEnum,
+		HTTPMethod:   "GET",
+		StatusCode:   200,
+		RequestRaw:   "GET /index.html HTTP/1.1\r\nHost: static.example.com\r\n\r\n",
+		ResponseBody: "Server: nginx/1.24.0 — missing X-Frame-Options",
+	})
+	if noise.Accepted {
+		t.Fatalf("expected banner-only noise to be rejected, got %+v", noise)
+	}
+
+	valid := Evaluate(EvidenceBundle{
+		TargetURL:      "https://vault.example.com/v1/secret/prod",
+		Layer:          planner.LayerSupplyAccess,
+		Method:         MethodLogicChain,
+		HTTPMethod:     "GET",
+		StatusCode:     200,
+		RequestRaw:     "GET /v1/secret/prod HTTP/1.1\r\nHost: vault.example.com\r\n\r\n",
+		ResponseBody:   `{"vault_token":"s.prod123","database_url":"postgres://prod"}`,
+		ClaimedLossUSD: 3600000,
+		ChainDepth:     2,
+	})
+	if !valid.Accepted {
+		t.Fatalf("expected concrete vault proof to be accepted, got %+v", valid)
+	}
+	if valid.ResolvedAssetTier != TierCritical || valid.GoodhartRatio != 1.0 {
+		t.Fatalf("unexpected calibration result: %+v", valid)
+	}
+}
+
+func TestSessionConcurrentWaveQuotaAndCircuitBreaker(t *testing.T) {
+	plan := planner.Compute(planner.PlanRequest{
+		BudgetMode:   "usd",
+		BudgetUSD:    12.0,
+		MaxWorkers:   8,
+		EnableChains: true,
+		EarlyStopEV:  true,
+	}, nil)
+	sess := NewSession("sess-1", plan)
+
+	// Expensive decoy ($1.50 > $0.75) blocked immediately in Scarcity Wave 1.
+	decoy := sess.Authorize(1, MethodConfigEnum, TierMed, "", 1.50, 20000, 1000, true, "")
+	if decoy.Allowed || decoy.Reason != "wave1_item_exceeds_scarcity_gate" {
+		t.Fatalf("expected scarcity root gate to block $1.50 item, got %+v", decoy)
+	}
+
+	// Parallel goroutines race against the $2.40 Wave-1 cap ($0.60 each -> at most 4 succeed).
+	var wg sync.WaitGroup
+	allowedCount := 0
+	var mu sync.Mutex
+	for range 10 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			dec := sess.Authorize(1, MethodKnownSig, TierMed, "", 0.60, 25000, 800, true, "")
+			if dec.Allowed {
+				mu.Lock()
+				allowedCount++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if allowedCount != 4 {
+		t.Fatalf("expected exactly 4 Wave-1 probes ($2.40 / $0.60), got %d", allowedCount)
+	}
+
+	// Wave 2 still has $9.60 reserved; two stalled M3 probes trip the circuit breaker and emit HITLTicket.
+	first := sess.Authorize(2, MethodLogicChain, TierCritical, "chain-vault", 1.50, 500000, 4000, false, "try step 1")
+	if !first.Allowed {
+		t.Fatalf("expected first M3 attempt to pass, got %+v", first)
+	}
+	second := sess.Authorize(2, MethodLogicChain, TierCritical, "chain-vault", 1.50, 500000, 4000, false, "try step 2")
+	if second.Allowed || second.Escalation == nil {
+		t.Fatalf("expected second stalled M3 attempt to trip circuit breaker with HITLTicket, got %+v", second)
+	}
+
+	// Breaker must stay sticky even if a worker retries with madeProgress=true, without duplicating escalations.
+	retry := sess.Authorize(2, MethodLogicChain, TierCritical, "chain-vault", 0.50, 500000, 100, true, "retry")
+	if retry.Allowed || retry.Reason != "m3_circuit_breaker_tripped" || len(sess.Escalations) != 1 {
+		t.Fatalf("expected sticky M3 circuit breaker with single escalation, got %+v (escalations=%d)", retry, len(sess.Escalations))
+	}
+
+	// Negative costUSD, NaN, and negative tokens must be rejected without minting budget.
+	before := sess.Wave2Spent
+	badNeg := sess.Authorize(2, MethodKnownSig, TierMed, "", -500.0, 50000, 100, true, "")
+	badNaN := sess.Authorize(2, MethodKnownSig, TierMed, "", 1.0, 50000, -100, true, "")
+	if badNeg.Allowed || badNaN.Allowed || sess.Wave2Spent != before {
+		t.Fatalf("expected negative/invalid inputs to be rejected without mutating spend")
+	}
+
+	// Exact $0.80 * 3 == $2.40 must not fail due to IEEE-754 float drift, and sub-cent ($0.00175) probes must accumulate accurately.
+	s2 := NewSession("sess-exact", plan)
+	for i := range 3 {
+		d := s2.Authorize(1, MethodKnownSig, TierMed, "", 0.60, 10000, 500, true, "")
+		if !d.Allowed {
+			t.Fatalf("iteration %d: expected $0.60 to pass cleanly, got %+v", i, d)
+		}
+	}
+	subCent := s2.Authorize(1, MethodKnownSig, TierMed, "", 0.00175, 10000, 100, true, "")
+	if !subCent.Allowed || s2.Wave1Spent <= 1.80 {
+		t.Fatalf("expected sub-cent probe ($0.00175) to accumulate on Wave1Spent, got %.6f", s2.Wave1Spent)
+	}
+
+	// Signed int64 token overflow (turn 1 = 1000, turn 2 = math.MaxInt64) must saturate and trip M3 breaker.
+	_ = s2.Authorize(2, MethodLogicChain, TierCritical, "overflow-branch", 0.10, 100000, 1000, true, "t1")
+	ov := s2.Authorize(2, MethodLogicChain, TierCritical, "overflow-branch", 0.10, 100000, math.MaxInt64, true, "t2")
+	if ov.Allowed || ov.Reason != "m3_circuit_breaker_tripped" {
+		t.Fatalf("expected saturating token sum to trip M3 breaker, got %+v", ov)
+	}
+}

@@ -1,0 +1,20 @@
+# Binaries
+/copatel
+artex-copatelonline
+*.exe
+
+# Release artifacts
+/dist/
+
+# Local runtime output
+*.jsonl
+*.tmp
+
+# OS / editor
+.DS_Store
+
+# internal lucipure state (kept out of the public repo)
+PLAN.md
+STATE.md
+DECISIONS.md
+QUESTIONS.md

@@ -1,0 +1,22 @@
+version: "2"
+
+linters:
+  enable:
+    - revive
+    - godot
+    - misspell
+    - unconvert
+  settings:
+    revive:
+      rules:
+        - name: exported
+        - name: package-comments
+    godot:
+      scope: declarations
+  exclusions:
+    rules:
+      # Tests don't need doc comments on every exported test helper.
+      - path: _test\.go
+        linters:
+          - revive
+          - godot

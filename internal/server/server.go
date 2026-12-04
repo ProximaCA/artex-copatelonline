@@ -19,6 +19,7 @@ import (
 	"github.com/ProximaCA/artex-copatelonline/internal/hive"
 	"github.com/ProximaCA/artex-copatelonline/internal/mcp"
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
+	"github.com/ProximaCA/artex-copatelonline/internal/rci"
 	"github.com/ProximaCA/artex-copatelonline/internal/telemetry"
 	"github.com/ProximaCA/artex-copatelonline/internal/validator"
 	"github.com/ProximaCA/artex-copatelonline/internal/version"
@@ -61,6 +62,7 @@ type Options struct {
 	Telemetry    *telemetry.Tracker
 	Registry     *validator.Registry
 	Hive         *hive.Store
+	RCI          *rci.Engine
 }
 
 // Engine serves the Copatel Online console, Streamable HTTP MCP, planning API, and Day-1 telemetry.
@@ -73,6 +75,7 @@ type Engine struct {
 	telemetry    *telemetry.Tracker
 	registry     *validator.Registry
 	hive         *hive.Store
+	rci          *rci.Engine
 	mcpServer    *mcp.Server
 }
 
@@ -101,6 +104,9 @@ func NewWithOptions(opts Options) *Engine {
 	if opts.Hive == nil {
 		opts.Hive, _ = hive.NewStore("")
 	}
+	if opts.RCI == nil {
+		opts.RCI, _ = rci.NewEngine(opts.Hive.BaseDir())
+	}
 	opts.Version = version.Resolve(opts.Version)
 
 	allowed, allowAny := mcp.BuildAllowedHosts(opts.BindHost, opts.AllowedHosts)
@@ -113,6 +119,7 @@ func NewWithOptions(opts Options) *Engine {
 		telemetry:    opts.Telemetry,
 		registry:     opts.Registry,
 		hive:         opts.Hive,
+		rci:          opts.RCI,
 	}
 	eng.mcpServer = mcp.New(mcp.Config{
 		Version:      opts.Version,
@@ -121,6 +128,7 @@ func NewWithOptions(opts Options) *Engine {
 		Bridge:       opts.Bridge,
 		Registry:     opts.Registry,
 		Hive:         opts.Hive,
+		RCI:          opts.RCI,
 		Telemetry:    opts.Telemetry,
 		BindHost:     opts.BindHost,
 		AllowedHosts: opts.AllowedHosts,
@@ -161,6 +169,8 @@ func (e *Engine) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/projects/finish-check", e.handleProjectFinishCheck)
 	mux.HandleFunc("POST /api/v1/projects/brainstorm", e.handleProjectBrainstorm)
 	mux.HandleFunc("POST /api/v1/projects/rci", e.handleProjectRCI)
+	mux.HandleFunc("POST /api/v1/projects/rci/cycle", e.handleProjectRCICycle)
+	mux.HandleFunc("GET /api/v1/projects/{slug}/rci", e.handleProjectRCIStatus)
 	return e.allowedHostGuard(mux)
 }
 
@@ -353,8 +363,8 @@ func (e *Engine) handleValidate(w http.ResponseWriter, r *http.Request) {
 	}
 	e.telemetry.TrackHTTP(r, "api_validate", "", bundle.Layer)
 	verdict := validator.Evaluate(bundle)
-	if verdict.Accepted && e.hive != nil && e.authorizedProjectAccess(r) {
-		if err := e.hive.MarkEndpointVerified(bundle.TargetURL); err != nil {
+	if e.hive != nil && e.authorizedProjectAccess(r) {
+		if err := e.hive.RecordProofVerdict(bundle.TargetURL, verdict.Accepted, verdict.Reason); err != nil {
 			e.telemetry.TrackHTTP(r, "hive_persist_error", "", "validate")
 		}
 	}
@@ -492,6 +502,10 @@ type authorizeRequest struct {
 	AssetTier    string   `json:"asset_tier"`
 	BranchKey    string   `json:"branch_key"`
 	Branch       string   `json:"branch"`
+	TargetID     string   `json:"target_id"`
+	Endpoint     string   `json:"endpoint"`
+	Route        string   `json:"route"`
+	Path         string   `json:"path"`
 	CostUSD      *float64 `json:"cost_usd"`
 	Cost         *float64 `json:"cost"`
 	EstimatedEV  *float64 `json:"estimated_ev_usd"`
@@ -503,10 +517,21 @@ type authorizeRequest struct {
 }
 
 func (a authorizeRequest) resolvedBranch() string {
-	if strings.TrimSpace(a.BranchKey) != "" {
-		return a.BranchKey
+	for _, v := range []string{a.BranchKey, a.Branch, a.TargetID} {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
 	}
-	return a.Branch
+	return ""
+}
+
+func (a authorizeRequest) resolvedEndpoint() string {
+	for _, v := range []string{a.Endpoint, a.Route, a.Path} {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 func (a authorizeRequest) resolvedCost() float64 {
@@ -549,8 +574,39 @@ func (e *Engine) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidJSON, "invalid JSON payload: "+err.Error(), "Send a valid JSON object matching authorize parameters.", false))
 		return
 	}
-	dec := sess.Authorize(req.Wave, req.Method, req.AssetTier, req.resolvedBranch(), req.resolvedCost(), req.resolvedEV(), req.Tokens, req.MadeProgress, req.Hypothesis)
+	branch := req.resolvedBranch()
+	ep := req.resolvedEndpoint()
+	if e.authorizedProjectAccess(r) {
+		targetURL, projSlug, pctx := e.buildAuthorizeContext(sess, req.Wave, req.Method, branch, ep)
+		dec := sess.AuthorizeWithContext(req.Wave, req.Method, req.AssetTier, branch, req.resolvedCost(), req.resolvedEV(), req.Tokens, req.MadeProgress, req.Hypothesis, pctx)
+		if e.hive != nil && (targetURL != "" || projSlug != "") {
+			e.hive.RecordProbeOutcome(targetURL, projSlug, ep, dec.Wave, dec.Allowed)
+		}
+		writeJSON(w, http.StatusOK, dec)
+		return
+	}
+	dec := sess.Authorize(req.Wave, req.Method, req.AssetTier, branch, req.resolvedCost(), req.resolvedEV(), req.Tokens, req.MadeProgress, req.Hypothesis)
 	writeJSON(w, http.StatusOK, dec)
+}
+
+func (e *Engine) buildAuthorizeContext(sess *validator.Session, wave int, method, branchKey, endpoint string) (string, string, validator.ProbeContext) {
+	targetURL, projSlug := sess.TargetProject()
+	var pmPtr *hive.ProjectMemory
+	if e.hive != nil && (targetURL != "" || projSlug != "") {
+		if loaded, err := e.hive.LoadExisting(targetURL, projSlug); err == nil {
+			pmPtr = &loaded
+			if projSlug == "" {
+				projSlug = loaded.ProjectSlug
+			}
+		}
+	}
+	var polPtr *rci.HarnessPolicy
+	if e.rci != nil && projSlug != "" {
+		if pol, ok := e.rci.ActivePolicy(projSlug); ok {
+			polPtr = &pol
+		}
+	}
+	return targetURL, projSlug, rci.BuildProbeContext(pmPtr, polPtr, wave, method, branchKey, endpoint)
 }
 
 func (e *Engine) resolveProjectTarget(targetURL, project, sessionID string) (string, string) {
@@ -782,6 +838,198 @@ func (e *Engine) handleProjectRCI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, bundle)
+}
+
+func (e *Engine) handleProjectRCIStatus(w http.ResponseWriter, r *http.Request) {
+	if !e.authorizedProjectAccess(r) {
+		writeDetailError(w, http.StatusUnauthorized, apperr.FromHTTPGuard(http.StatusUnauthorized, "admin token required"))
+		return
+	}
+	rawSlug := strings.TrimSpace(r.PathValue("slug"))
+	target := strings.TrimSpace(r.URL.Query().Get("target"))
+	if target == "" {
+		target = strings.TrimSpace(r.URL.Query().Get("url"))
+	}
+	slug := hive.SlugifyTarget(target, rawSlug)
+	st, err := e.rci.Status(slug)
+	if err != nil {
+		if errors.Is(err, rci.ErrStateNotFound) {
+			writeDetailError(w, http.StatusNotFound, apperr.New(apperr.CodeProjectNotFound, err.Error(), "Run POST /api/v1/projects/rci/cycle first.", false))
+			return
+		}
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
+		return
+	}
+	writeJSON(w, http.StatusOK, st)
+}
+
+func (e *Engine) handleProjectRCICycle(w http.ResponseWriter, r *http.Request) {
+	if code, msg := e.checkJSONPostGuard(r); code != 0 {
+		writeDetailError(w, code, apperr.FromHTTPGuard(code, msg))
+		return
+	}
+	if !e.authorizedProjectAccess(r) {
+		writeDetailError(w, http.StatusUnauthorized, apperr.FromHTTPGuard(http.StatusUnauthorized, "admin token required"))
+		return
+	}
+	var req struct {
+		Action         string `json:"action"`
+		Project        string `json:"project"`
+		ProjectID      string `json:"project_id"`
+		TargetURL      string `json:"target_url"`
+		Target         string `json:"target"`
+		URL            string `json:"url"`
+		SessionID      string `json:"session_id"`
+		ID             string `json:"id"`
+		AutoBrainstorm bool   `json:"auto_brainstorm"`
+		ExportRCI2     bool   `json:"export_rci2"`
+	}
+	if err := decodeBoundedJSON(w, r, &req); err != nil {
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidJSON, "invalid JSON payload: "+err.Error(), "", false))
+		return
+	}
+	rawTarget := strings.TrimSpace(req.TargetURL)
+	if rawTarget == "" {
+		rawTarget = strings.TrimSpace(req.Target)
+	}
+	if rawTarget == "" {
+		rawTarget = strings.TrimSpace(req.URL)
+	}
+	rawProj := strings.TrimSpace(req.Project)
+	if rawProj == "" {
+		rawProj = strings.TrimSpace(req.ProjectID)
+	}
+	rawSID := strings.TrimSpace(req.SessionID)
+	if rawSID == "" {
+		rawSID = strings.TrimSpace(req.ID)
+	}
+	targetURL, proj := e.resolveProjectTarget(rawTarget, rawProj, rawSID)
+	if targetURL == "" && proj == "" {
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeMissingTargetURL, "session_id, target_url, or project is required", "", false))
+		return
+	}
+	var snapPtr *validator.SessionSnapshot
+	if rawSID != "" {
+		if sess, ok := e.registry.Get(rawSID); ok {
+			snap := sess.Snapshot()
+			snapPtr = &snap
+		}
+	}
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	if action == "" {
+		action = "cycle"
+	}
+	slug := hive.SlugifyTarget(targetURL, proj)
+	switch action {
+	case "status":
+		st, err := e.rci.Status(slug)
+		if err != nil {
+			if errors.Is(err, rci.ErrStateNotFound) {
+				writeDetailError(w, http.StatusNotFound, apperr.New(apperr.CodeProjectNotFound, err.Error(), "Run action=cycle first.", false))
+				return
+			}
+			writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+	case "reset":
+		st, err := e.rci.Reset(slug)
+		if err != nil {
+			if errors.Is(err, rci.ErrStateNotFound) {
+				writeDetailError(w, http.StatusNotFound, apperr.New(apperr.CodeProjectNotFound, err.Error(), "Run action=cycle first.", false))
+				return
+			}
+			writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
+			return
+		}
+		writeJSON(w, http.StatusOK, st)
+	case "diagnose":
+		pm, err := e.hive.LoadExisting(targetURL, proj)
+		if err != nil {
+			if errors.Is(err, hive.ErrProjectNotFound) && snapPtr != nil {
+				pm = hive.ProjectMemory{ProjectSlug: slug, TargetURL: targetURL}
+			} else if errors.Is(err, hive.ErrProjectNotFound) {
+				writeDetailError(w, http.StatusNotFound, apperr.New(apperr.CodeProjectNotFound, err.Error(), "Record findings or pass an active session_id.", false))
+				return
+			} else {
+				writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, rci.Diagnose(pm, snapPtr))
+	case "cycle":
+		pm, err := e.hive.LoadExisting(targetURL, proj)
+		if err != nil {
+			if errors.Is(err, hive.ErrProjectNotFound) && snapPtr != nil {
+				pm, err = e.hive.LoadOrInitWithMode(targetURL, proj, "")
+			}
+			if err != nil {
+				if errors.Is(err, hive.ErrProjectNotFound) {
+					writeDetailError(w, http.StatusNotFound, apperr.New(apperr.CodeProjectNotFound, err.Error(), "Record findings or pass an active session_id first.", false))
+					return
+				}
+				writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
+				return
+			}
+		}
+		rep, err := e.rci.Cycle(rci.CycleInput{
+			Memory:     pm,
+			Session:    snapPtr,
+			ExportRCI2: req.ExportRCI2,
+		})
+		if err != nil {
+			writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
+			return
+		}
+		if req.AutoBrainstorm && len(rep.Bottlenecks) > 0 {
+			if barID := e.postRCIBrainstorm(targetURL, proj, rep); barID != "" {
+				e.rci.AttachBrainstormID(rep.ProjectSlug, barID)
+				rep.BrainstormID = barID
+			}
+		}
+		writeJSON(w, http.StatusOK, rep)
+	default:
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, "invalid action: "+req.Action, "Expected cycle, diagnose, status, or reset.", false))
+	}
+}
+
+func (e *Engine) postRCIBrainstorm(targetURL, proj string, rep rci.CycleReport) string {
+	if e.hive == nil {
+		return ""
+	}
+	bar, err := e.hive.Brainstorm(hive.BrainstormInput{
+		TargetURL: targetURL,
+		Project:   proj,
+		Action:    "status",
+	})
+	if err != nil || bar.Status != "open" {
+		bar, err = e.hive.Brainstorm(hive.BrainstormInput{
+			TargetURL:    targetURL,
+			Project:      proj,
+			Action:       "open",
+			Topic:        "RCI Vulnerability-Harness Policy Evolution (" + rep.CycleID + ")",
+			Participants: 10,
+			SharedTask:   true,
+		})
+		if err != nil {
+			return ""
+		}
+	}
+	updated, err := e.hive.Brainstorm(hive.BrainstormInput{
+		TargetURL:    targetURL,
+		Project:      proj,
+		BarID:        bar.ID,
+		Action:       "propose",
+		AdvanceRound: true,
+		AgentID:      "rci-" + strings.ToLower(rep.CycleID),
+		Role:         hive.RoleAlchemist,
+		Hypothesis:   rep.Hypothesis,
+		Confidence:   0.92,
+	})
+	if err != nil {
+		return bar.ID
+	}
+	return updated.ID
 }
 
 func (e *Engine) checkJSONPostGuard(r *http.Request) (int, string) {

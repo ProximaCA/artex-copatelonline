@@ -472,4 +472,27 @@ func TestAliasesStandardizedErrorsAndDegradedSessionStatus(t *testing.T) {
 	if esLaunch.ProjectBrief == nil || esLaunch.ProjectBrief.TaskMode != hive.ModeImprove {
 		t.Fatalf("expected explicit task_mode=improve on session_start to return TaskMode=improve on initialized empty project, got %+v", esLaunch.ProjectBrief)
 	}
+
+	// 6. RCI Vulnerability-Harness Engine (copatel_rci_cycle / rci_cycle alias) + closed-loop Authorize modulation.
+	rciDiag := callTool(hiveMCP, "rci_diagnose", fmt.Sprintf(`{"id":%q,"action":"diagnose"}`, s1Launch.SessionID))
+	if rciDiag.IsError {
+		t.Fatalf("rci_diagnose failed: %+v", rciDiag)
+	}
+	rciCycle := callTool(hiveMCP, "rci_cycle", fmt.Sprintf(`{"id":%q,"auto_brainstorm":true}`, s1Launch.SessionID))
+	if rciCycle.IsError {
+		t.Fatalf("rci_cycle failed: %+v", rciCycle)
+	}
+	rciRaw, _ := json.Marshal(rciCycle.StructuredContent)
+	if !strings.Contains(string(rciRaw), `"cycle_id":"RCI-001"`) || !strings.Contains(string(rciRaw), `"brainstorm_id"`) {
+		t.Fatalf("expected RCI-001 with attached brainstorm_id, got %s", string(rciRaw))
+	}
+	// Open sibling lead (/api/v2/orders/export) bypasses Balanced $1,000 EV floor via closed-loop RCI+Hive ProbeContext!
+	authLead := callTool(hiveMCP, "authorize_probe", fmt.Sprintf(`{"id":%q,"wave":1,"method":"M2_CONFIG_ENUM","endpoint":"/api/v2/orders/export","cost":0.20,"ev":800}`, s1Launch.SessionID))
+	if authLead.IsError {
+		t.Fatalf("authorize_probe failed: %+v", authLead)
+	}
+	authLeadRaw, _ := json.Marshal(authLead.StructuredContent)
+	if !strings.Contains(string(authLeadRaw), `"allowed":true`) || !strings.Contains(string(authLeadRaw), `"matched_item_id"`) {
+		t.Fatalf("expected open sibling lead to authorize below Scarcity EV floor via RCI feedback, got %s", string(authLeadRaw))
+	}
 }

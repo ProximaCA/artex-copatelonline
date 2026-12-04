@@ -50,4 +50,6 @@ jobs:
           fi
 
       - name: rci-benchmark-smoke
-        run: go test -run=^$ -bench=BenchmarkConcurrentColony -benchmem -benchtime=200ms ./internal/hive
+        run: |
+          go test -run=^$ -bench=BenchmarkConcurrentColony -benchmem -benchtime=200ms ./internal/hive
+          go test -run=^$ -bench=BenchmarkRCICycleParallel -benchmem -benchtime=200ms ./internal/rci

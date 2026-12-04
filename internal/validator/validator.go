@@ -2,6 +2,7 @@
 package validator
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -41,6 +42,13 @@ const (
 	microEpsilon       = 1e-9
 )
 
+// ControlSample captures an unauthenticated or cross-principal baseline HTTP response for differential proof verification.
+type ControlSample struct {
+	StatusCode   int    `json:"status_code"`
+	ResponseBody string `json:"response_body"`
+	PrincipalID  string `json:"principal_id,omitempty"`
+}
+
 // EvidenceBundle carries raw HTTP request/response artifacts attached to a candidate finding.
 type EvidenceBundle struct {
 	TargetURL      string            `json:"target_url"`
@@ -52,6 +60,7 @@ type EvidenceBundle struct {
 	RequestRaw     string            `json:"request_raw"`
 	ResponseBody   string            `json:"response_body"`
 	ResponseHeader map[string]string `json:"response_headers,omitempty"`
+	Baseline       *ControlSample    `json:"baseline,omitempty"`
 	ClaimedLossUSD float64           `json:"claimed_loss_usd,omitempty"`
 	ChainDepth     int               `json:"chain_depth,omitempty"`
 }
@@ -124,6 +133,18 @@ type HITLTicket struct {
 	Hypotheses []string `json:"hypotheses,omitempty"`
 }
 
+// ProbeContext carries optional ProjectMemory and RCI HarnessPolicy modulations into Session.AuthorizeWithContext.
+type ProbeContext struct {
+	EVMultiplier       float64 `json:"ev_multiplier,omitempty"`
+	BypassEVFloor      bool    `json:"bypass_ev_floor,omitempty"`
+	Wave1ItemGateScale float64 `json:"wave1_item_gate_scale,omitempty"`
+	ForceWave2Promote  bool    `json:"force_wave2_promote,omitempty"`
+	ExtraM3Turns       int     `json:"extra_m3_turns,omitempty"`
+	ExtraM3Tokens      int64   `json:"extra_m3_tokens,omitempty"`
+	CooldownBlocked    bool    `json:"cooldown_blocked,omitempty"`
+	MatchedItemID      string  `json:"matched_item_id,omitempty"`
+}
+
 // ProbeDecision reports whether a worker is allowed to spend budget on a candidate action.
 type ProbeDecision struct {
 	Allowed         bool        `json:"allowed"`
@@ -132,6 +153,8 @@ type ProbeDecision struct {
 	RemainingWave1  float64     `json:"remaining_wave1_usd"`
 	RemainingTotal  float64     `json:"remaining_total_usd"`
 	RecommendedPool string      `json:"recommended_pool"`
+	EffectiveEVUSD  float64     `json:"effective_ev_usd,omitempty"`
+	MatchedItemID   string      `json:"matched_item_id,omitempty"`
 	Escalation      *HITLTicket `json:"escalation,omitempty"`
 }
 
@@ -160,6 +183,12 @@ var weakBannerOnlyMarkers = []string{
 	"missing x-frame-options",
 	"strict-transport-security",
 }
+
+var (
+	awsSTSKeyRe = regexp.MustCompile(`(?i)"AccessKeyId"\s*:\s*"((?:ASIA|AKIA)[A-Z0-9]{12,})"`)
+	awsSTSSecRe = regexp.MustCompile(`(?i)"SecretAccessKey"\s*:\s*"[^"\s]{16,}"`)
+	jwtTokenRe  = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)
+)
 
 // Evaluate verifies raw HTTP evidence and computes asset-calibrated Expected Value (EV).
 func Evaluate(ev EvidenceBundle) Verdict {
@@ -217,8 +246,21 @@ func Evaluate(ev EvidenceBundle) Verdict {
 			signals = append(signals, kClean)
 		}
 	}
+	for _, sig := range verifyStructuredProofs(ev, targetClean, methodClean, reqClean, reqLower, bodyRaw) {
+		if !slices.Contains(signals, sig) {
+			signals = append(signals, sig)
+		}
+	}
 
 	if len(signals) == 0 {
+		if isGraphQLIntrospectionOnly(bodyRaw) {
+			return Verdict{
+				Accepted:              false,
+				Reason:                "graphql introspection-only response lacks data exposure proof",
+				ResolvedAssetTier:     tier,
+				CriticalityConfidence: confidence,
+			}
+		}
 		for _, weak := range weakBannerOnlyMarkers {
 			if strings.Contains(bodyLower, weak) {
 				return Verdict{
@@ -243,6 +285,11 @@ func Evaluate(ev EvidenceBundle) Verdict {
 			ResolvedAssetTier:     tier,
 			CriticalityConfidence: confidence,
 		}
+	}
+
+	if strings.TrimSpace(ev.AssetTier) == "" && hasCrownJewelSignal(signals) {
+		tier = TierCritical
+		confidence = "high"
 	}
 
 	baseLoss := layerBaseLoss(ev.Layer)
@@ -299,9 +346,9 @@ func resolveCriticality(targetURL, explicitTier string) (tier, confidence string
 	}
 
 	hostTokens := tokenizeAlphaNum(parsed.Hostname())
-	pathTokens := tokenizeAlphaNum(parsed.Path)
+	pathTokens := append(tokenizeAlphaNum(parsed.Path), tokenizeAlphaNum(parsed.RawQuery)...)
 
-	criticalTokens := []string{"vault", "auth", "oauth", "sso", "iam", "pay", "payments", "billing", "admin"}
+	criticalTokens := []string{"vault", "auth", "oauth", "sso", "iam", "pay", "payments", "billing", "admin", "kms", "secrets", "secret", "sts", "multisig", "metadata", "k8s", "kube"}
 	medTokens := []string{"api", "internal", "graphql"}
 	lowTokens := []string{"static", "blog", "docs", "cdn"}
 
@@ -336,6 +383,14 @@ func hasAnyToken(tokens, candidates []string) bool {
 	return false
 }
 
+func hasCrownJewelSignal(signals []string) bool {
+	crown := []string{
+		"aws_sts_credentials", "gcp_metadata_token", "k8s_secret_disclosure",
+		"aws_secret_access_key", "vault_token", "begin rsa private key", "jwt_admin_claim",
+	}
+	return hasAnyToken(signals, crown)
+}
+
 func isErrorOnlyJSON(body string) bool {
 	if !strings.HasPrefix(body, "{") {
 		return false
@@ -364,6 +419,325 @@ func isValidNonErrorJSONObject(body string) bool {
 	}
 	var obj map[string]any
 	return json.Unmarshal([]byte(body), &obj) == nil && len(obj) > 0
+}
+
+func verifyStructuredProofs(ev EvidenceBundle, targetClean, methodClean, reqClean, reqLower, bodyRaw string) []string {
+	var out []string
+	bodyLower := strings.ToLower(bodyRaw)
+
+	// 1. AWS IMDSv2 / STS temporary credential disclosure.
+	if m := awsSTSKeyRe.FindStringSubmatch(bodyRaw); len(m) == 2 && awsSTSSecRe.MatchString(bodyRaw) {
+		if !strings.Contains(reqLower, strings.ToLower(m[1])) {
+			out = append(out, "aws_sts_credentials")
+		}
+	}
+
+	// 2. GCP / Azure cloud metadata service proofs.
+	if strings.EqualFold(headerValueCI(ev.ResponseHeader, "metadata-flavor"), "google") {
+		for _, marker := range []string{`"access_token"`, "service-accounts", "project-id", "kube-env"} {
+			if strings.Contains(bodyLower, strings.ToLower(marker)) && !strings.Contains(reqLower, strings.ToLower(marker)) {
+				out = append(out, "gcp_metadata_token")
+				break
+			}
+		}
+	}
+	if strings.Contains(bodyLower, `"azenvironment"`) && strings.Contains(bodyLower, `"subscriptionid"`) &&
+		!strings.Contains(reqLower, "azenvironment") {
+		out = append(out, "azure_imds_metadata")
+	}
+
+	// 3. Kubernetes Secret / SecretList disclosure.
+	if isK8sSecretPayload(bodyRaw, reqLower) {
+		out = append(out, "k8s_secret_disclosure")
+	}
+
+	// 4. Credentialed untrusted CORS origin reflection.
+	if isCredentialedCORSReflection(ev.ResponseHeader, reqClean, targetClean) {
+		out = append(out, "cors_credentialed_reflection")
+	}
+
+	// 5. Server-minted privileged JWT claims in body or response headers.
+	if hasServerMintedAdminJWT(ev.ResponseHeader, reqClean, bodyRaw) {
+		out = append(out, "jwt_admin_claim")
+	}
+
+	// 6. Differential BOLA/IDOR & unauthorized state-mutation baseline verification.
+	if ev.Baseline != nil {
+		baseStatus := ev.Baseline.StatusCode
+		upperVerb := strings.ToUpper(methodClean)
+		if baseStatus == 401 || baseStatus == 403 {
+			if ev.StatusCode == 204 && (upperVerb == "DELETE" || upperVerb == "PUT" || upperVerb == "PATCH" || upperVerb == "POST") {
+				out = append(out, "differential_authz_bypass")
+			} else if (ev.StatusCode == 200 || ev.StatusCode == 201) && isSubstantiveResourceJSON(bodyRaw) {
+				out = append(out, "differential_authz_bypass")
+			}
+		} else if baseStatus == 200 && ev.StatusCode == 200 && strings.TrimSpace(ev.Baseline.PrincipalID) != "" {
+			if hasCrossTenantDifferentialLeak(bodyRaw, strings.TrimSpace(ev.Baseline.ResponseBody), reqLower) {
+				out = append(out, "differential_bola_disclosure")
+			}
+		}
+	}
+
+	return out
+}
+
+func headerValueCI(headers map[string]string, targetKey string) string {
+	for k, v := range headers {
+		if strings.EqualFold(strings.TrimSpace(k), targetKey) {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func isK8sSecretPayload(bodyRaw, reqLower string) bool {
+	if !strings.HasPrefix(bodyRaw, "{") || strings.Contains(reqLower, `"secretlist"`) {
+		return false
+	}
+	var obj map[string]any
+	if json.Unmarshal([]byte(bodyRaw), &obj) != nil {
+		return false
+	}
+	kind, _ := obj["kind"].(string)
+	apiVer, _ := obj["apiVersion"].(string)
+	if apiVer == "" {
+		return false
+	}
+	switch kind {
+	case "Secret":
+		dataMap, ok := obj["data"].(map[string]any)
+		return ok && len(dataMap) > 0
+	case "SecretList":
+		items, ok := obj["items"].([]any)
+		if !ok || len(items) == 0 {
+			return false
+		}
+		for _, it := range items {
+			if m, isMap := it.(map[string]any); isMap {
+				if d, hasD := m["data"].(map[string]any); hasD && len(d) > 0 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isCredentialedCORSReflection(headers map[string]string, reqClean, targetClean string) bool {
+	if !strings.EqualFold(headerValueCI(headers, "access-control-allow-credentials"), "true") {
+		return false
+	}
+	acao := headerValueCI(headers, "access-control-allow-origin")
+	if acao == "" || acao == "*" {
+		return false
+	}
+	reqOrigin := extractRequestHeader(reqClean, "origin")
+	if reqOrigin == "" || !strings.EqualFold(reqOrigin, acao) {
+		return false
+	}
+	if strings.EqualFold(acao, "null") {
+		return true
+	}
+	origURL, err := url.Parse(acao)
+	if err != nil || origURL.Hostname() == "" {
+		return false
+	}
+	targetRaw := targetClean
+	if !strings.Contains(targetRaw, "://") {
+		targetRaw = "https://" + targetRaw
+	}
+	targetParsed, err := url.Parse(targetRaw)
+	if err != nil || targetParsed.Hostname() == "" {
+		return false
+	}
+	return !strings.EqualFold(origURL.Hostname(), targetParsed.Hostname())
+}
+
+func extractRequestHeader(reqRaw, headerName string) string {
+	prefix := strings.ToLower(headerName) + ":"
+	for _, line := range strings.Split(reqRaw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if len(trimmed) >= len(prefix) && strings.EqualFold(trimmed[:len(prefix)], prefix) {
+			return strings.TrimSpace(trimmed[len(prefix):])
+		}
+	}
+	return ""
+}
+
+func hasServerMintedAdminJWT(headers map[string]string, reqClean, bodyRaw string) bool {
+	candidates := jwtTokenRe.FindAllString(bodyRaw, 8)
+	for _, k := range []string{"set-cookie", "x-auth-token", "authorization"} {
+		if hv := headerValueCI(headers, k); hv != "" {
+			candidates = append(candidates, jwtTokenRe.FindAllString(hv, 4)...)
+		}
+	}
+	for _, tok := range candidates {
+		if strings.Contains(reqClean, tok) {
+			continue
+		}
+		parts := strings.Split(tok, ".")
+		if len(parts) != 3 {
+			continue
+		}
+		payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
+		if err != nil {
+			continue
+		}
+		var claims map[string]any
+		if json.Unmarshal(payloadBytes, &claims) != nil {
+			continue
+		}
+		if hasElevatedJWTClaims(claims) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasElevatedJWTClaims(claims map[string]any) bool {
+	if b, ok := claims["is_admin"].(bool); ok && b {
+		return true
+	}
+	if b, ok := claims["admin"].(bool); ok && b {
+		return true
+	}
+	if role, ok := claims["role"].(string); ok {
+		switch strings.ToLower(strings.TrimSpace(role)) {
+		case "admin", "superuser", "owner", "root":
+			return true
+		}
+	}
+	for _, key := range []string{"scope", "scopes", "permissions", "groups", "roles"} {
+		val, exists := claims[key]
+		if !exists {
+			continue
+		}
+		switch typed := val.(type) {
+		case string:
+			toks := tokenizeAlphaNum(typed)
+			if hasAnyToken(toks, []string{"admin", "superuser", "root"}) {
+				return true
+			}
+		case []any:
+			for _, elem := range typed {
+				if s, ok := elem.(string); ok && hasAnyToken(tokenizeAlphaNum(s), []string{"admin", "superuser", "root"}) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isGraphQLIntrospectionOnly(bodyRaw string) bool {
+	if !strings.HasPrefix(bodyRaw, "{") {
+		return false
+	}
+	var obj map[string]any
+	if json.Unmarshal([]byte(bodyRaw), &obj) != nil {
+		return false
+	}
+	dataMap, ok := obj["data"].(map[string]any)
+	if !ok || len(dataMap) == 0 {
+		return false
+	}
+	sawIntrospection := false
+	for k := range dataMap {
+		if k == "__schema" || k == "__type" {
+			sawIntrospection = true
+			continue
+		}
+		return false
+	}
+	return sawIntrospection
+}
+
+func isSubstantiveResourceJSON(bodyRaw string) bool {
+	if !isValidNonErrorJSONObject(bodyRaw) || isGraphQLIntrospectionOnly(bodyRaw) {
+		return false
+	}
+	var obj map[string]any
+	if json.Unmarshal([]byte(bodyRaw), &obj) != nil || len(obj) == 0 {
+		return false
+	}
+	benignOnly := map[string]bool{
+		"status": true, "ok": true, "healthy": true, "health": true,
+		"version": true, "ping": true, "pong": true, "message": true, "timestamp": true,
+	}
+	for k, v := range obj {
+		if benignOnly[strings.ToLower(strings.TrimSpace(k))] {
+			continue
+		}
+		if v != nil && v != "" && v != false {
+			return true
+		}
+	}
+	return false
+}
+
+func hasCrossTenantDifferentialLeak(bodyRaw, baseRaw, reqLower string) bool {
+	if !isSubstantiveResourceJSON(bodyRaw) || !isValidNonErrorJSONObject(baseRaw) || bodyRaw == baseRaw {
+		return false
+	}
+	var probeObj, baseObj map[string]any
+	if json.Unmarshal([]byte(bodyRaw), &probeObj) != nil || json.Unmarshal([]byte(baseRaw), &baseObj) != nil {
+		return false
+	}
+	probeFlat := flattenJSONScalars(probeObj)
+	baseFlat := flattenJSONScalars(baseObj)
+	sensitiveKeys := []string{
+		"email", "ssn", "iban", "balance", "secret", "api_key", "apikey",
+		"private_key", "account_id", "account_number", "tenant_id", "owner_id",
+		"card", "salary", "tax_id", "phone", "token",
+	}
+	diffSensitive := 0
+	for k, pv := range probeFlat {
+		if pv == "" || strings.Contains(reqLower, strings.ToLower(pv)) {
+			continue
+		}
+		if bv, ok := baseFlat[k]; ok && bv == pv {
+			continue
+		}
+		if hasAnyToken(tokenizeAlphaNum(k), sensitiveKeys) {
+			diffSensitive++
+		}
+	}
+	return diffSensitive > 0
+}
+
+func flattenJSONScalars(obj map[string]any) map[string]string {
+	out := make(map[string]string)
+	var walk func(prefix string, v any, depth int)
+	walk = func(prefix string, v any, depth int) {
+		if depth > 4 || v == nil {
+			return
+		}
+		switch typed := v.(type) {
+		case string:
+			out[prefix] = strings.TrimSpace(typed)
+		case float64:
+			out[prefix] = fmt.Sprintf("%v", typed)
+		case bool:
+			out[prefix] = fmt.Sprintf("%v", typed)
+		case map[string]any:
+			for mk, mv := range typed {
+				next := mk
+				if prefix != "" {
+					next = prefix + "." + mk
+				}
+				walk(next, mv, depth+1)
+			}
+		case []any:
+			for idx, elem := range typed {
+				if idx >= 8 {
+					break
+				}
+				walk(fmt.Sprintf("%s[%d]", prefix, idx), elem, depth+1)
+			}
+		}
+	}
+	walk("", obj, 0)
+	return out
 }
 
 func layerBaseLoss(layer string) float64 {
@@ -534,6 +908,11 @@ func cloneHITLTicket(t HITLTicket) HITLTicket {
 
 // Authorize checks whether a proposed worker step may execute under Wave 1/2 caps, EV floor, and M3 circuit limits.
 func (s *Session) Authorize(wave int, method, assetTier, branchKey string, costUSD, estimatedEV float64, tokens int64, madeProgress bool, hypothesis string) ProbeDecision {
+	return s.AuthorizeWithContext(wave, method, assetTier, branchKey, costUSD, estimatedEV, tokens, madeProgress, hypothesis, ProbeContext{})
+}
+
+// AuthorizeWithContext evaluates a proposed worker probe while incorporating optional ProjectMemory and RCI HarnessPolicy signals.
+func (s *Session) AuthorizeWithContext(wave int, method, assetTier, branchKey string, costUSD, estimatedEV float64, tokens int64, madeProgress bool, hypothesis string, pctx ProbeContext) ProbeDecision {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -551,6 +930,7 @@ func (s *Session) Authorize(wave int, method, assetTier, branchKey string, costU
 
 	remTotal := roundMicro(math.Max(0, s.Plan.TotalBudgetUSD-(s.Wave1Spent+s.Wave2Spent)))
 	remW1 := roundMicro(math.Min(remTotal, math.Max(0, s.Plan.Wave1CapUSD-s.Wave1Spent)))
+	matchedID := strings.TrimSpace(pctx.MatchedItemID)
 
 	if !isFiniteNonNegative(costUSD) || !isFiniteNonNegative(estimatedEV) || tokens < 0 {
 		return ProbeDecision{
@@ -563,6 +943,12 @@ func (s *Session) Authorize(wave int, method, assetTier, branchKey string, costU
 		}
 	}
 
+	effectiveEV := estimatedEV
+	if isFiniteNonNegative(pctx.EVMultiplier) && pctx.EVMultiplier > 0 {
+		mult := math.Min(5.0, math.Max(0.1, pctx.EVMultiplier))
+		effectiveEV = math.Round(estimatedEV*mult*100.0) / 100.0
+	}
+
 	if !s.Plan.EnableChains && (normWave >= 2 || strings.EqualFold(cleanMethod, MethodLogicChain)) {
 		return ProbeDecision{
 			Allowed:         false,
@@ -571,6 +957,8 @@ func (s *Session) Authorize(wave int, method, assetTier, branchKey string, costU
 			RemainingWave1:  remW1,
 			RemainingTotal:  remTotal,
 			RecommendedPool: route,
+			EffectiveEVUSD:  effectiveEV,
+			MatchedItemID:   matchedID,
 		}
 	}
 
@@ -582,10 +970,38 @@ func (s *Session) Authorize(wave int, method, assetTier, branchKey string, costU
 			RemainingWave1:  remW1,
 			RemainingTotal:  remTotal,
 			RecommendedPool: route,
+			EffectiveEVUSD:  effectiveEV,
+			MatchedItemID:   matchedID,
 		}
 	}
 
-	if s.Plan.EarlyStopEV && estimatedEV < s.Plan.MarginalEVFloorUSD {
+	if pctx.CooldownBlocked {
+		return ProbeDecision{
+			Allowed:         false,
+			Wave:            normWave,
+			Reason:          "rci_route_cooldown",
+			RemainingWave1:  remW1,
+			RemainingTotal:  remTotal,
+			RecommendedPool: route,
+			EffectiveEVUSD:  effectiveEV,
+			MatchedItemID:   matchedID,
+		}
+	}
+
+	if normWave == 1 && pctx.ForceWave2Promote && s.Plan.EnableChains && !pctx.BypassEVFloor {
+		return ProbeDecision{
+			Allowed:         false,
+			Wave:            1,
+			Reason:          "rci_promote_to_wave2",
+			RemainingWave1:  remW1,
+			RemainingTotal:  remTotal,
+			RecommendedPool: "flagship:" + s.Plan.FlagshipModel,
+			EffectiveEVUSD:  effectiveEV,
+			MatchedItemID:   matchedID,
+		}
+	}
+
+	if s.Plan.EarlyStopEV && !pctx.BypassEVFloor && effectiveEV < s.Plan.MarginalEVFloorUSD {
 		return ProbeDecision{
 			Allowed:         false,
 			Wave:            normWave,
@@ -593,11 +1009,21 @@ func (s *Session) Authorize(wave int, method, assetTier, branchKey string, costU
 			RemainingWave1:  remW1,
 			RemainingTotal:  remTotal,
 			RecommendedPool: route,
+			EffectiveEVUSD:  effectiveEV,
+			MatchedItemID:   matchedID,
 		}
 	}
 
 	if normWave == 1 {
-		if costUSD > s.Plan.Wave1MaxItemCostUSD+microEpsilon {
+		itemGate := s.Plan.Wave1MaxItemCostUSD
+		if isFiniteNonNegative(pctx.Wave1ItemGateScale) && pctx.Wave1ItemGateScale > 0 {
+			scale := math.Min(2.0, math.Max(0.25, pctx.Wave1ItemGateScale))
+			itemGate = roundMicro(itemGate * scale)
+		}
+		if pctx.BypassEVFloor {
+			itemGate = math.Max(itemGate, math.Min(remW1, 2.50))
+		}
+		if costUSD > itemGate+microEpsilon {
 			return ProbeDecision{
 				Allowed:         false,
 				Wave:            1,
@@ -605,6 +1031,8 @@ func (s *Session) Authorize(wave int, method, assetTier, branchKey string, costU
 				RemainingWave1:  remW1,
 				RemainingTotal:  remTotal,
 				RecommendedPool: route,
+				EffectiveEVUSD:  effectiveEV,
+				MatchedItemID:   matchedID,
 			}
 		}
 		if s.Wave1Spent+costUSD > s.Plan.Wave1CapUSD+microEpsilon {
@@ -615,6 +1043,8 @@ func (s *Session) Authorize(wave int, method, assetTier, branchKey string, costU
 				RemainingWave1:  remW1,
 				RemainingTotal:  remTotal,
 				RecommendedPool: route,
+				EffectiveEVUSD:  effectiveEV,
+				MatchedItemID:   matchedID,
 			}
 		}
 	}
@@ -634,6 +1064,8 @@ func (s *Session) Authorize(wave int, method, assetTier, branchKey string, costU
 					RemainingWave1:  remW1,
 					RemainingTotal:  remTotal,
 					RecommendedPool: route,
+					EffectiveEVUSD:  effectiveEV,
+					MatchedItemID:   matchedID,
 				}
 			}
 			st = &branchState{}
@@ -652,6 +1084,8 @@ func (s *Session) Authorize(wave int, method, assetTier, branchKey string, costU
 				RemainingWave1:  remW1,
 				RemainingTotal:  remTotal,
 				RecommendedPool: route,
+				EffectiveEVUSD:  effectiveEV,
+				MatchedItemID:   matchedID,
 				Escalation:      escCopy,
 			}
 		}
@@ -671,7 +1105,25 @@ func (s *Session) Authorize(wave int, method, assetTier, branchKey string, costU
 		if st.turns > 0 && !madeProgress {
 			nextStalled = st.stalled + 1
 		}
-		if nextTurns > 4 || nextTokens > 16000 || nextStalled >= 2 {
+		maxTurns := 4
+		maxTokens := int64(16000)
+		if madeProgress {
+			if pctx.ExtraM3Turns > 0 {
+				extraT := pctx.ExtraM3Turns
+				if extraT > 4 {
+					extraT = 4
+				}
+				maxTurns += extraT
+			}
+			if pctx.ExtraM3Tokens > 0 {
+				extraTok := pctx.ExtraM3Tokens
+				if extraTok > 32000 {
+					extraTok = 32000
+				}
+				maxTokens += extraTok
+			}
+		}
+		if nextTurns > maxTurns || nextTokens > maxTokens || nextStalled >= 2 {
 			st.stalled = nextStalled
 			ticket := HITLTicket{
 				SessionID:  s.ID,
@@ -693,6 +1145,8 @@ func (s *Session) Authorize(wave int, method, assetTier, branchKey string, costU
 				RemainingWave1:  remW1,
 				RemainingTotal:  remTotal,
 				RecommendedPool: route,
+				EffectiveEVUSD:  effectiveEV,
+				MatchedItemID:   matchedID,
 				Escalation:      &retTicket,
 			}
 		}
@@ -709,6 +1163,10 @@ func (s *Session) Authorize(wave int, method, assetTier, branchKey string, costU
 	remTotal = roundMicro(math.Max(0, s.Plan.TotalBudgetUSD-(s.Wave1Spent+s.Wave2Spent)))
 	remW1 = roundMicro(math.Min(remTotal, math.Max(0, s.Plan.Wave1CapUSD-s.Wave1Spent)))
 
+	var outEV float64
+	if pctx.EVMultiplier > 0 && pctx.EVMultiplier != 1.0 {
+		outEV = effectiveEV
+	}
 	return ProbeDecision{
 		Allowed:         true,
 		Wave:            normWave,
@@ -716,6 +1174,8 @@ func (s *Session) Authorize(wave int, method, assetTier, branchKey string, costU
 		RemainingWave1:  remW1,
 		RemainingTotal:  remTotal,
 		RecommendedPool: route,
+		EffectiveEVUSD:  outEV,
+		MatchedItemID:   matchedID,
 	}
 }
 

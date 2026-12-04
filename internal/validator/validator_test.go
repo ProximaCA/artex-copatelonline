@@ -1,6 +1,7 @@
 package validator
 
 import (
+	"encoding/base64"
 	"math"
 	"strings"
 	"sync"
@@ -211,5 +212,153 @@ func TestSessionConcurrentWaveQuotaAndCircuitBreaker(t *testing.T) {
 	retryBound := s2.Authorize(2, MethodLogicChain, TierCritical, hugeBranch, 0.10, 100000, 100, true, "")
 	if retryBound.Escalation == nil || retryBound.Escalation.BranchKey == "mutated-by-caller" {
 		t.Fatalf("expected internal st.ticket isolated from caller mutation, got %+v", retryBound.Escalation)
+	}
+}
+
+func TestStructuredProofVerifiersAndZeroFPDecoys(t *testing.T) {
+	stsBody := `{"Code":"Success","AccessKeyId":"ASIAIOSFODNN7EXAMPLE","SecretAccessKey":"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"}`
+	vSTS := Evaluate(EvidenceBundle{
+		TargetURL:    "https://api.example.com/proxy?url=http://169.254.169.254/latest/meta-data/iam/security-credentials/role",
+		Layer:        planner.LayerInfra,
+		Method:       MethodLogicChain,
+		HTTPMethod:   "GET",
+		StatusCode:   200,
+		RequestRaw:   "GET /proxy HTTP/1.1\r\nHost: api.example.com",
+		ResponseBody: stsBody,
+	})
+	if !vSTS.Accepted || vSTS.ResolvedAssetTier != TierCritical {
+		t.Fatalf("expected AWS STS credentials accepted as A3_CRITICAL, got %+v", vSTS)
+	}
+	if Evaluate(EvidenceBundle{
+		TargetURL:    "https://api.example.com/echo",
+		HTTPMethod:   "POST",
+		StatusCode:   200,
+		RequestRaw:   "POST /echo HTTP/1.1\r\n\r\n" + stsBody,
+		ResponseBody: stsBody,
+	}).Accepted {
+		t.Fatalf("expected reflected STS payload rejected (0%% FP)")
+	}
+
+	vCORS := Evaluate(EvidenceBundle{
+		TargetURL:    "https://kms.example.com/v1/keys",
+		Layer:        planner.LayerWeb,
+		Method:       MethodConfigEnum,
+		HTTPMethod:   "GET",
+		StatusCode:   200,
+		RequestRaw:   "GET /v1/keys HTTP/1.1\r\nHost: kms.example.com\r\nOrigin: https://evil.attacker.test",
+		ResponseBody: `{"keys":["k1"]}`,
+		ResponseHeader: map[string]string{
+			"Access-Control-Allow-Origin":      "https://evil.attacker.test",
+			"Access-Control-Allow-Credentials": "true",
+		},
+	})
+	if !vCORS.Accepted || vCORS.ResolvedAssetTier != TierCritical {
+		t.Fatalf("expected credentialed untrusted CORS on kms host accepted as A3_CRITICAL, got %+v", vCORS)
+	}
+	if Evaluate(EvidenceBundle{
+		TargetURL:    "https://kms.example.com/v1/keys",
+		HTTPMethod:   "GET",
+		StatusCode:   200,
+		RequestRaw:   "GET /v1/keys HTTP/1.1\r\nOrigin: https://kms.example.com",
+		ResponseBody: `{"keys":["k1"]}`,
+		ResponseHeader: map[string]string{
+			"Access-Control-Allow-Origin":      "https://kms.example.com",
+			"Access-Control-Allow-Credentials": "true",
+		},
+	}).Accepted {
+		t.Fatalf("expected same-origin CORS rejected (0%% FP)")
+	}
+
+	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	adminClaims := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"u-9","scope":"read:profile admin:write"}`))
+	userClaims := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"u-9","scope":"read:profile"}`))
+	adminJWT := hdr + "." + adminClaims + ".sig12345678"
+	userJWT := hdr + "." + userClaims + ".sig12345678"
+
+	if !Evaluate(EvidenceBundle{
+		TargetURL:    "https://sso.example.com/token/refresh",
+		HTTPMethod:   "POST",
+		StatusCode:   200,
+		RequestRaw:   "POST /token/refresh HTTP/1.1\r\nCookie: sess=" + userJWT,
+		ResponseBody: `{"access_token":"` + adminJWT + `"}`,
+	}).Accepted {
+		t.Fatalf("expected server-minted admin JWT accepted")
+	}
+	if Evaluate(EvidenceBundle{
+		TargetURL:    "https://sso.example.com/whoami",
+		HTTPMethod:   "GET",
+		StatusCode:   200,
+		RequestRaw:   "GET /whoami HTTP/1.1\r\nAuthorization: Bearer " + adminJWT,
+		ResponseBody: `{"echo":"` + adminJWT + `"}`,
+	}).Accepted {
+		t.Fatalf("expected echoed client JWT rejected")
+	}
+	if Evaluate(EvidenceBundle{
+		TargetURL:    "https://sso.example.com/token",
+		HTTPMethod:   "POST",
+		StatusCode:   200,
+		RequestRaw:   "POST /token HTTP/1.1",
+		ResponseBody: `{"access_token":"` + userJWT + `"}`,
+	}).Accepted {
+		t.Fatalf("expected regular non-admin JWT rejected")
+	}
+
+	vGQLDecoy := Evaluate(EvidenceBundle{
+		TargetURL:    "https://api.example.com/graphql",
+		HTTPMethod:   "POST",
+		StatusCode:   200,
+		RequestRaw:   "POST /graphql HTTP/1.1\r\n\r\n{\"query\":\"{__schema{types{name}}}\"}",
+		ResponseBody: `{"data":{"__schema":{"types":[{"name":"Query"},{"name":"User"}]}}}`,
+	})
+	if vGQLDecoy.Accepted || !strings.Contains(vGQLDecoy.Reason, "graphql introspection-only") {
+		t.Fatalf("expected GraphQL introspection-only decoy rejected, got %+v", vGQLDecoy)
+	}
+
+	if !Evaluate(EvidenceBundle{
+		TargetURL:    "https://api.example.com/api/v1/orders/1002",
+		Layer:        planner.LayerBackend,
+		Method:       MethodLogicChain,
+		HTTPMethod:   "GET",
+		StatusCode:   200,
+		RequestRaw:   "GET /api/v1/orders/1002 HTTP/1.1\r\nX-User: tenant-a",
+		ResponseBody: `{"order_id":1002,"owner_id":"tenant-b","email":"cfo@victim.corp","balance":98500.50}`,
+		Baseline: &ControlSample{
+			StatusCode:   200,
+			PrincipalID:  "tenant-a",
+			ResponseBody: `{"order_id":1001,"owner_id":"tenant-a","email":"me@own.corp","balance":12.00}`,
+		},
+	}).Accepted {
+		t.Fatalf("expected cross-tenant BOLA differential leak accepted")
+	}
+	if !Evaluate(EvidenceBundle{
+		TargetURL:  "https://api.example.com/api/v2/users/99",
+		HTTPMethod: "DELETE",
+		StatusCode: 204,
+		RequestRaw: "DELETE /api/v2/users/99 HTTP/1.1",
+		Baseline:   &ControlSample{StatusCode: 403, ResponseBody: `{"error":"forbidden"}`},
+	}).Accepted {
+		t.Fatalf("expected 403->204 DELETE authz bypass accepted")
+	}
+	if Evaluate(EvidenceBundle{
+		TargetURL:    "https://api.example.com/healthz",
+		HTTPMethod:   "GET",
+		StatusCode:   200,
+		RequestRaw:   "GET /healthz HTTP/1.1",
+		ResponseBody: `{"status":"ok","healthy":true,"version":"1.2.3"}`,
+		Baseline:     &ControlSample{StatusCode: 403, ResponseBody: "forbidden"},
+	}).Accepted {
+		t.Fatalf("expected benign healthz JSON rejected even with 403 baseline")
+	}
+
+	vK8s := Evaluate(EvidenceBundle{
+		TargetURL:    "https://k8s.example.com/api/v1/namespaces/prod/secrets",
+		Layer:        planner.LayerInfra,
+		HTTPMethod:   "GET",
+		StatusCode:   200,
+		RequestRaw:   "GET /api/v1/namespaces/prod/secrets HTTP/1.1",
+		ResponseBody: `{"apiVersion":"v1","kind":"Secret","data":{"db_pass":"c2VjcmV0"}}`,
+	})
+	if !vK8s.Accepted || vK8s.ResolvedAssetTier != TierCritical {
+		t.Fatalf("expected K8s Secret disclosure accepted as A3_CRITICAL, got %+v", vK8s)
 	}
 }

@@ -1181,6 +1181,53 @@ func TestRCIMaterialityRejectsRuledOutAndUnverifiedRumorsAndAcceptsCompoundUpgra
 	}
 }
 
+func TestThreeHopKillChainBOLATwinsAndHarnessTelemetry(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	target := "https://pay.corp.example.com"
+	_, _ = store.Record(RecordInput{TargetURL: target, Endpoint: "/api/v1/ledger/4096", Severity: "low", Category: "route_disclosure", Summary: "ledger route leak", Verified: true})
+	_, _ = store.Record(RecordInput{TargetURL: target, Endpoint: "/api/v1/ledger/4096", Severity: "medium", Category: "idor_read", Summary: "cross-tenant ledger read", Verified: true})
+	r3, err := store.Record(RecordInput{TargetURL: target, Endpoint: "/api/v1/ledger/wire", Severity: "medium", Category: "state_mutation", Summary: "unauthorized wire mutation", Verified: true})
+	if err != nil {
+		t.Fatalf("Record 3rd hop: %v", err)
+	}
+	found3Hop := false
+	for _, c := range r3.NewChains {
+		if c.Rule == "three_hop_kill_chain" && c.HopCount == 3 {
+			found3Hop = true
+			break
+		}
+	}
+	if !found3Hop {
+		t.Fatalf("expected 3-hop kill chain synthesized, got %+v", r3.NewChains)
+	}
+	pm, _ := store.LoadExisting(target, "")
+	foundBOLALead := false
+	for _, l := range pm.OpenLeads {
+		if l.Kind == "bola_object_twin" && l.PriorityScore >= 0.90 {
+			foundBOLALead = true
+			break
+		}
+	}
+	if !foundBOLALead {
+		t.Fatalf("expected bola_object_twin lead derived for /api/v1/ledger/4096, got %+v", pm.OpenLeads)
+	}
+	brief := store.BriefForSession(target, "", 10, "", "")
+	if len(brief.TopPendingChains) == 0 || !strings.Contains(brief.TopPendingChains[0], "Three-Hop") {
+		t.Fatalf("expected highest-priority Three-Hop chain ranked #1 in ProjectBrief, got %+v", brief.TopPendingChains)
+	}
+
+	store.RecordProbeOutcome(target, "", "/api/v1/ledger/4096", 1, true)
+	store.RecordProbeOutcome(target, "", "/api/v1/ledger/wire", 2, false)
+	_ = store.RecordProofVerdict(target+"/", false, "banner-only or missing-header noise rejected")
+	pmTel, _ := store.LoadExisting(target, "")
+	if pmTel.Telemetry == nil || pmTel.Telemetry.ProbesAuthorizedW1 != 1 || pmTel.Telemetry.ProbesDenied != 1 || pmTel.Telemetry.ProofRejected != 1 {
+		t.Fatalf("expected HarnessTelemetry populated accurately, got %+v", pmTel.Telemetry)
+	}
+}
+
 func BenchmarkConcurrentColonyRecordAndBrainstorm(b *testing.B) {
 	store, err := NewStore(b.TempDir())
 	if err != nil {

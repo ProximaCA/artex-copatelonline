@@ -23,6 +23,7 @@ import (
 	"github.com/ProximaCA/artex-copatelonline/internal/hive"
 	"github.com/ProximaCA/artex-copatelonline/internal/mcp"
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
+	"github.com/ProximaCA/artex-copatelonline/internal/rci"
 	"github.com/ProximaCA/artex-copatelonline/internal/server"
 	"github.com/ProximaCA/artex-copatelonline/internal/telemetry"
 	"github.com/ProximaCA/artex-copatelonline/internal/validator"
@@ -72,6 +73,8 @@ func dispatchCLI(args []string, version string, stdin io.Reader, stdout, stderr 
 		return runStats(args[1:], stdout, stderr)
 	case "hive":
 		return runHive(args[1:], stdout, stderr)
+	case "rci":
+		return runRCI(args[1:], stdout, stderr)
 	case "version":
 		_, _ = fmt.Fprintf(stdout, "artex-copatelonline %s\n", version)
 		return nil
@@ -79,12 +82,12 @@ func dispatchCLI(args []string, version string, stdin io.Reader, stdout, stderr 
 		printUsage(stdout, version)
 		return nil
 	default:
-		return fmt.Errorf("unknown subcommand %q (expected serve, mcp, plan, validate, hive, skill, stats, version, or help)", args[0])
+		return fmt.Errorf("unknown subcommand %q (expected serve, mcp, plan, validate, hive, rci, skill, stats, version, or help)", args[0])
 	}
 }
 
 func printUsage(w io.Writer, version string) {
-	_, _ = fmt.Fprintf(w, "copatel %s — adaptive 3D-matrix swarm orchestrator & MCP server\n\nUsage:\n  copatel [serve|mcp|plan|validate|hive|skill|stats|version|help] [flags]\n", version)
+	_, _ = fmt.Fprintf(w, "copatel %s — adaptive 3D-matrix swarm orchestrator & MCP server\n\nUsage:\n  copatel [serve|mcp|plan|validate|hive|rci|skill|stats|version|help] [flags]\n", version)
 }
 
 func runServe(args []string, version string, stdout, stderr io.Writer) error {
@@ -460,6 +463,187 @@ func runHive(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 	return nil
+}
+
+func runRCI(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("rci", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	target := fs.String("target", "", "target URL or repository URL")
+	project := fs.String("project", "", "explicit project slug or key")
+	projectsDir := fs.String("projects-dir", envOrDefault("COPATEL_PROJECTS_DIR", "data/projects"), "directory containing persistent project memory folders")
+	action := fs.String("action", "cycle", "RCI operation: cycle | diagnose | status | reset")
+	autoBrainstorm := fs.Bool("auto-brainstorm", false, "post synthesized RCI hypothesis to colony brainstorm board")
+	exportRCI2 := fs.Bool("export-rci2", false, "attach anonymized RCI² upstream bundle preview")
+	asJSON := fs.Bool("json", false, "output RCI report or state as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*target) == "" && strings.TrimSpace(*project) == "" {
+		return errors.New("rci requires --target or --project")
+	}
+
+	_, envExplicit := os.LookupEnv("COPATEL_PROJECTS_DIR")
+	flagExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "projects-dir" {
+			flagExplicit = true
+		}
+	})
+
+	var (
+		resolvedDir string
+		store       *hive.Store
+		pm          hive.ProjectMemory
+		err         error
+	)
+	if flagExplicit || envExplicit {
+		if strings.TrimSpace(*projectsDir) == "" {
+			return errors.New("rci requires a non-empty --projects-dir")
+		}
+		if info, statErr := os.Stat(*projectsDir); statErr != nil || !info.IsDir() {
+			return fmt.Errorf("project memory not found in %s", *projectsDir)
+		}
+		resolvedDir = *projectsDir
+		store, err = hive.NewStore(resolvedDir)
+		if err != nil {
+			return err
+		}
+		pm, err = store.LoadExisting(*target, *project)
+		if err != nil {
+			return err
+		}
+	} else {
+		found := false
+		for _, candDir := range []string{"data/projects", ".copatel/projects"} {
+			info, statErr := os.Stat(candDir)
+			if statErr != nil || !info.IsDir() {
+				continue
+			}
+			candStore, sErr := hive.NewStore(candDir)
+			if sErr != nil {
+				return sErr
+			}
+			loaded, lErr := candStore.LoadExisting(*target, *project)
+			if lErr == nil {
+				resolvedDir = candDir
+				store = candStore
+				pm = loaded
+				found = true
+				break
+			}
+			if !errors.Is(lErr, hive.ErrProjectNotFound) {
+				return lErr
+			}
+		}
+		if !found {
+			return hive.ErrProjectNotFound
+		}
+	}
+
+	eng, err := rci.NewEngine(resolvedDir)
+	if err != nil {
+		return err
+	}
+	act := strings.ToLower(strings.TrimSpace(*action))
+	if act == "" {
+		act = "cycle"
+	}
+
+	switch act {
+	case "status":
+		st, sErr := eng.Status(pm.ProjectSlug)
+		if sErr != nil {
+			return sErr
+		}
+		if *asJSON {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(st)
+		}
+		_, _ = fmt.Fprintf(stdout, "Project:         %s\n", st.ProjectSlug)
+		_, _ = fmt.Fprintf(stdout, "Total Cycles:    %d (Generation %d)\n", st.TotalCycles, st.ActivePolicy.Generation)
+		_, _ = fmt.Fprintf(stdout, "Chain EV Mult:   %.2fx | Lead EV Mult: %.2fx\n", st.ActivePolicy.ChainEVMultiplier, st.ActivePolicy.LeadEVMultiplier)
+		return nil
+	case "reset":
+		st, rErr := eng.Reset(pm.ProjectSlug)
+		if rErr != nil {
+			return rErr
+		}
+		if *asJSON {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(st)
+		}
+		_, _ = fmt.Fprintf(stdout, "Project %s RCI policy reset to Generation 0.\n", st.ProjectSlug)
+		return nil
+	case "diagnose":
+		diag := rci.Diagnose(pm, nil)
+		if *asJSON {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(diag)
+		}
+		_, _ = fmt.Fprintf(stdout, "Project:         %s\n", diag.ProjectSlug)
+		_, _ = fmt.Fprintf(stdout, "Harness Score:   %d/100 (bottlenecks=%d)\n", diag.HarnessScore, len(diag.Bottlenecks))
+		for _, b := range diag.Bottlenecks {
+			_, _ = fmt.Fprintf(stdout, "  - [%s] %s (%s)\n", b.Severity, b.Code, b.Evidence)
+		}
+		return nil
+	case "cycle":
+		rep, cErr := eng.Cycle(rci.CycleInput{
+			Memory:     pm,
+			ExportRCI2: *exportRCI2,
+		})
+		if cErr != nil {
+			return cErr
+		}
+		if *autoBrainstorm && len(rep.Bottlenecks) > 0 && store != nil {
+			bar, bErr := store.Brainstorm(hive.BrainstormInput{
+				TargetURL: pm.TargetURL,
+				Project:   pm.ProjectSlug,
+				Action:    "status",
+			})
+			if bErr != nil || bar.Status != "open" {
+				bar, bErr = store.Brainstorm(hive.BrainstormInput{
+					TargetURL:    pm.TargetURL,
+					Project:      pm.ProjectSlug,
+					Action:       "open",
+					Topic:        "RCI Vulnerability-Harness Policy Evolution (" + rep.CycleID + ")",
+					Participants: 10,
+					SharedTask:   true,
+				})
+			}
+			if bErr == nil {
+				_, _ = store.Brainstorm(hive.BrainstormInput{
+					TargetURL:    pm.TargetURL,
+					Project:      pm.ProjectSlug,
+					BarID:        bar.ID,
+					Action:       "propose",
+					AdvanceRound: true,
+					AgentID:      "rci-" + strings.ToLower(rep.CycleID),
+					Role:         hive.RoleAlchemist,
+					Hypothesis:   rep.Hypothesis,
+					Confidence:   0.92,
+				})
+				eng.AttachBrainstormID(rep.ProjectSlug, bar.ID)
+				rep.BrainstormID = bar.ID
+			}
+		}
+		if *asJSON {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(rep)
+		}
+		_, _ = fmt.Fprintf(stdout, "Cycle:           %s (Generation %d)\n", rep.CycleID, rep.Policy.Generation)
+		_, _ = fmt.Fprintf(stdout, "Harness Score:   %d/100 (delta %+d)\n", rep.HarnessScore, rep.Delta.ScoreDelta)
+		_, _ = fmt.Fprintf(stdout, "Hypothesis:      %s\n", rep.Hypothesis)
+		for _, d := range rep.RecommendedProbes {
+			_, _ = fmt.Fprintf(stdout, "  -> [Wave %d · %s] %s %s (score=%.2f)\n", d.Wave, d.Role, d.TargetID, d.SuggestedPath, d.PriorityScore)
+		}
+		return nil
+	default:
+		return fmt.Errorf("invalid --action %q (expected cycle, diagnose, status, or reset)", *action)
+	}
 }
 
 func envOrDefault(key, def string) string {

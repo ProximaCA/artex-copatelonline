@@ -117,4 +117,19 @@ func TestComputeThreeRegimesAndBidirectionalTokens(t *testing.T) {
 	if rout.ID != "1" || flag.ID != "2" {
 		t.Fatalf("expected routine=1 and flagship=2 (gpt-5), got routine=%+v flagship=%+v", rout, flag)
 	}
+
+	// Default MaxWorkers in Abundance (> $100) unclamps 4 layers * 3 = 12 workers, and RebalanceWaveBudget sweeps unused W1 to W2.
+	abDefault := Compute(PlanRequest{
+		TargetURL:    "https://corp.example.com",
+		EnableChains: true,
+		BudgetMode:   "usd",
+		BudgetUSD:    200.0,
+	}, nil)
+	if abDefault.RecommendedWorkers != 12 {
+		t.Fatalf("expected 12 recommended workers in default Abundance plan, got %d", abDefault.RecommendedWorkers)
+	}
+	rebalanced := RebalanceWaveBudget(abDefault, 10.0, 2)
+	if rebalanced.Wave2ReserveUSD <= abDefault.Wave2ReserveUSD || math.Abs((rebalanced.Wave1CapUSD+rebalanced.Wave2ReserveUSD)-abDefault.TotalBudgetUSD) > 0.01 {
+		t.Fatalf("expected RebalanceWaveBudget to sweep unused W1 into W2 while preserving TotalBudgetUSD, got %+v", rebalanced)
+	}
 }

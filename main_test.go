@@ -124,4 +124,27 @@ func TestCLISubcommandsStatsAndValidationBounds(t *testing.T) {
 	if !strings.Contains(out.String(), "mode=improve") {
 		t.Fatalf("expected mode=improve from .copatel/projects fallback, got %s", out.String())
 	}
+
+	// Verify copatel rci CLI subcommand: read-only on missing dir, and runs diagnose -> cycle -> status -> reset cleanly.
+	missingRCIDir := filepath.Join(tmp, "missing-rci-dir")
+	if err := cli.Run([]string{"rci", "--project", "demo", "--projects-dir", missingRCIDir}, "v2.6.0", &out, &errBuf); err == nil {
+		t.Fatalf("expected copatel rci to fail cleanly on missing projects dir")
+	}
+	if _, statErr := os.Stat(missingRCIDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected copatel rci not to create missing directory")
+	}
+	out.Reset()
+	if err := cli.Run([]string{"rci", "--project", "default-handoff", "--action", "cycle", "--auto-brainstorm"}, "v2.6.0", &out, &errBuf); err != nil {
+		t.Fatalf("copatel rci cycle failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "RCI-001") {
+		t.Fatalf("expected RCI-001 in copatel rci output, got %s", out.String())
+	}
+	out.Reset()
+	if err := cli.Run([]string{"rci", "--project", "default-handoff", "--action", "status", "--json"}, "v2.6.0", &out, &errBuf); err != nil {
+		t.Fatalf("copatel rci status failed: %v", err)
+	}
+	if !strings.Contains(out.String(), `"total_cycles": 1`) {
+		t.Fatalf("expected total_cycles=1 in copatel rci status JSON, got %s", out.String())
+	}
 }

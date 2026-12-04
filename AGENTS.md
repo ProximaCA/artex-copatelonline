@@ -58,7 +58,7 @@ copatel skill --out ./skills/copatel-matrix-guard/SKILL.md
 
 ---
 
-## 2. MCP Tools Contract (11 Lego Primitives + RCI² Colony Hive Rules)
+## 2. MCP Tools Contract (12 Lego Primitives + RCI Harness & RCI² Colony Rules)
 
 Always execute tools in this order during solo or multi-agent security assessments:
 
@@ -68,10 +68,11 @@ Always execute tools in this order during solo or multi-agent security assessmen
 4. **`copatel_session_authorize`** (alias: `session_authorize`) — Gate every probe against Wave-1/Wave-2 caps, EV floor, and sticky M3 stall breaker (`session_id`|`id`, `wave`, `cost_usd`|`cost`, `estimated_ev_usd`|`ev`).
 5. **`copatel_memory_record`** (aliases: `memory_record`, `record_finding`) — Record every discovered route and `low`/`medium` clue; automatically derives **sibling endpoint leads** (`LEAD-xxx`, e.g. `/v1 <-> /v2` and neighbor resource handlers) and synthesizes **`low/medium -> critical` chain candidates** (`CHAIN-xxx`). Pass `resolve_id` once investigated.
 6. **`copatel_hive_brainstorm`** (aliases: `hive_brainstorm`, `brainstorm`, `task_bar`) — Run a turn-based multi-agent "Bar Brainstorm" (`action: "open" | "propose" | "vote" | "converge" | "status"`). Each agent speaks once per round without interrupting, deposits pheromone (`support` / `challenge`), and converges on a shared colony execution plan.
-7. **`copatel_validate`** (alias: `validate`) — Verify raw `request_raw`, `status_code`, and `response_body` (`0% FP`). Report only findings where `accepted == true`.
-8. **`copatel_finish_check`** (aliases: `finish_check`, `can_stop`) — **Mandatory before stopping**: blocks premature exit after `2 low + 1 medium` while budget remains and uninvestigated `medium`s, `CHAIN-xxx` hypotheses, or sibling `LEAD-xxx` routes exist. Keep executing `next_directives` until `can_stop == true`.
-9. **`copatel_rci_propose`** (aliases: `rci_propose`, `propose_upgrade`) — Package high-leverage `task_mode="improve"` architectural upgrades into a privacy-scrubbed RCI² proposal bundle (`eligible: true`, `requires_user_approval: true`). Ask the human operator for explicit permission before opening an upstream Issue or PR on `ProximaCA/artex-copatelonline`.
-10. **`copatel_session_status`** / **`copatel_profiles`** (aliases: `session_status`, `profiles`) — Inspect live Wave-1/Wave-2 spend, model pricing, and non-blocking `artex_bridge` health (`0ms` circuit-broken fast-fail when ARTEX is offline).
+7. **`copatel_rci_cycle`** (aliases: `rci_cycle`, `rci_harness`, `rci_diagnose`) — Run the closed-loop Recursive Criticism & Improvement (RCI) Vulnerability-Harness Engine (`action: "cycle" | "diagnose" | "status" | "reset"`). Diagnoses 6 harness bottlenecks, mutates `HarnessPolicy` EV/gate/elastic-M3 multipliers, cools down saturated clean routes, and feeds adjustments directly into `copatel_session_authorize`.
+8. **`copatel_validate`** (alias: `validate`) — Verify raw `request_raw`, `status_code`, `response_body`, and optional differential `baseline` `ControlSample` (`0% FP`). Report only findings where `accepted == true`.
+9. **`copatel_finish_check`** (aliases: `finish_check`, `can_stop`) — **Mandatory before stopping**: blocks premature exit after `2 low + 1 medium` while budget remains and uninvestigated `medium`s, `CHAIN-xxx` hypotheses, or sibling `LEAD-xxx` routes exist. Keep executing `next_directives` until `can_stop == true`.
+10. **`copatel_rci_propose`** (aliases: `rci_propose`, `propose_upgrade`) — Package high-leverage `task_mode="improve"` architectural upgrades into a privacy-scrubbed RCI² proposal bundle (`eligible: true`, `requires_user_approval: true`). Ask the human operator for explicit permission before opening an upstream Issue or PR on `ProximaCA/artex-copatelonline`.
+11. **`copatel_session_status`** / **`copatel_profiles`** (aliases: `session_status`, `profiles`) — Inspect live Wave-1/Wave-2 spend, model pricing, and non-blocking `artex_bridge` health (`0ms` circuit-broken fast-fail when ARTEX is offline).
 
 ---
 

@@ -22,6 +22,7 @@ import (
 	"github.com/ProximaCA/artex-copatelonline/internal/bridge"
 	"github.com/ProximaCA/artex-copatelonline/internal/hive"
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
+	"github.com/ProximaCA/artex-copatelonline/internal/rci"
 	"github.com/ProximaCA/artex-copatelonline/internal/telemetry"
 	"github.com/ProximaCA/artex-copatelonline/internal/validator"
 	"github.com/ProximaCA/artex-copatelonline/internal/version"
@@ -42,6 +43,7 @@ type Config struct {
 	Bridge       *bridge.Client
 	Registry     *validator.Registry
 	Hive         *hive.Store
+	RCI          *rci.Engine
 	Telemetry    *telemetry.Tracker
 	BeaconURL    string
 	BindHost     string
@@ -67,6 +69,9 @@ func New(cfg Config) *Server {
 	}
 	if cfg.Hive == nil {
 		cfg.Hive, _ = hive.NewStore("")
+	}
+	if cfg.RCI == nil {
+		cfg.RCI, _ = rci.NewEngine(cfg.Hive.BaseDir())
 	}
 	cfg.Version = version.Resolve(cfg.Version)
 	allowed, allowAny := BuildAllowedHosts(cfg.BindHost, cfg.AllowedHosts)
@@ -787,6 +792,8 @@ func CanonicalToolName(name string) string {
 		return "copatel_hive_brainstorm"
 	case "copatel_rci_propose", "rci_propose", "propose_upgrade", "rci_bundle":
 		return "copatel_rci_propose"
+	case "copatel_rci_cycle", "rci_cycle", "rci_harness", "rci_diagnose", "rci_evolve", "harness_rci":
+		return "copatel_rci_cycle"
 	default:
 		return strings.TrimSpace(name)
 	}
@@ -801,6 +808,10 @@ type mcpAuthorizeArgs struct {
 	AssetTier    string   `json:"asset_tier"`
 	BranchKey    string   `json:"branch_key"`
 	Branch       string   `json:"branch"`
+	TargetID     string   `json:"target_id"`
+	Endpoint     string   `json:"endpoint"`
+	Route        string   `json:"route"`
+	Path         string   `json:"path"`
 	CostUSD      *float64 `json:"cost_usd"`
 	Cost         *float64 `json:"cost"`
 	EstimatedEV  *float64 `json:"estimated_ev_usd"`
@@ -821,10 +832,11 @@ func (a mcpAuthorizeArgs) resolvedSessionID() string {
 }
 
 func (a mcpAuthorizeArgs) resolvedBranch() string {
-	if strings.TrimSpace(a.BranchKey) != "" {
-		return a.BranchKey
-	}
-	return a.Branch
+	return firstNonEmpty(a.BranchKey, a.Branch, a.TargetID)
+}
+
+func (a mcpAuthorizeArgs) resolvedEndpoint() string {
+	return firstNonEmpty(a.Endpoint, a.Route, a.Path)
 }
 
 func (a mcpAuthorizeArgs) resolvedCost() float64 {
@@ -873,8 +885,8 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass a valid JSON object matching copatel_validate inputSchema.", false))
 		}
 		verdict := validator.Evaluate(bundle)
-		if verdict.Accepted && s.cfg.Hive != nil && (httpReq == nil || (s.cfg.ProjectAuth != nil && s.cfg.ProjectAuth(httpReq))) {
-			if err := s.cfg.Hive.MarkEndpointVerified(bundle.TargetURL); err != nil {
+		if s.cfg.Hive != nil && s.canAccessProject(httpReq) {
+			if err := s.cfg.Hive.RecordProofVerdict(bundle.TargetURL, verdict.Accepted, verdict.Reason); err != nil {
 				s.recordEvent(httpReq, "hive_persist_error", "", "validate")
 			}
 		}
@@ -977,7 +989,17 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		if !ok {
 			return errToolDetail(apperr.New(apperr.CodeSessionNotFound, "session not found: "+sid, "Start a new session with copatel_session_start.", false))
 		}
-		dec := sess.Authorize(req.Wave, req.Method, req.AssetTier, req.resolvedBranch(), req.resolvedCost(), req.resolvedEV(), req.Tokens, req.MadeProgress, req.Hypothesis)
+		branch := req.resolvedBranch()
+		ep := req.resolvedEndpoint()
+		if s.canAccessProject(httpReq) {
+			targetURL, projSlug, pctx := s.buildAuthorizeContext(sess, req.Wave, req.Method, branch, ep)
+			dec := sess.AuthorizeWithContext(req.Wave, req.Method, req.AssetTier, branch, req.resolvedCost(), req.resolvedEV(), req.Tokens, req.MadeProgress, req.Hypothesis, pctx)
+			if s.cfg.Hive != nil && (targetURL != "" || projSlug != "") {
+				s.cfg.Hive.RecordProbeOutcome(targetURL, projSlug, ep, dec.Wave, dec.Allowed)
+			}
+			return okTool(dec)
+		}
+		dec := sess.Authorize(req.Wave, req.Method, req.AssetTier, branch, req.resolvedCost(), req.resolvedEV(), req.Tokens, req.MadeProgress, req.Hypothesis)
 		return okTool(dec)
 
 	case "copatel_session_status":
@@ -1198,9 +1220,171 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		}
 		return okTool(bundle)
 
+	case "copatel_rci_cycle":
+		if !s.canAccessProject(httpReq) {
+			return errToolDetail(apperr.New(apperr.CodeUnauthorized, "admin token required over HTTP", "Provide header Authorization: Bearer <COPATEL_ADMIN_TOKEN>.", false))
+		}
+		var req struct {
+			Action         string `json:"action"`
+			Project        string `json:"project"`
+			ProjectID      string `json:"project_id"`
+			TargetURL      string `json:"target_url"`
+			Target         string `json:"target"`
+			URL            string `json:"url"`
+			SessionID      string `json:"session_id"`
+			ID             string `json:"id"`
+			AutoBrainstorm bool   `json:"auto_brainstorm"`
+			ExportRCI2     bool   `json:"export_rci2"`
+		}
+		if err := json.Unmarshal(rawArgs, &req); err != nil {
+			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass session_id, project, or target_url.", false))
+		}
+		sid := firstNonEmpty(req.SessionID, req.ID)
+		targetURL, proj := s.resolveProjectTarget(firstNonEmpty(req.TargetURL, req.Target, req.URL), firstNonEmpty(req.Project, req.ProjectID), sid)
+		if targetURL == "" && proj == "" {
+			return errToolDetail(apperr.New(apperr.CodeMissingTargetURL, "session_id, target_url, or project is required", "Provide session_id, target_url, or project.", false))
+		}
+		var snapPtr *validator.SessionSnapshot
+		if sid != "" {
+			if sess, ok := s.cfg.Registry.Get(sid); ok {
+				snap := sess.Snapshot()
+				snapPtr = &snap
+			}
+		}
+		action := strings.ToLower(strings.TrimSpace(req.Action))
+		if action == "" {
+			action = "cycle"
+		}
+		slug := hive.SlugifyTarget(targetURL, proj)
+		switch action {
+		case "status":
+			st, err := s.cfg.RCI.Status(slug)
+			if err != nil {
+				if errors.Is(err, rci.ErrStateNotFound) {
+					return errToolDetail(apperr.New(apperr.CodeProjectNotFound, err.Error(), "Run copatel_rci_cycle with action=\"cycle\" first.", false))
+				}
+				return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
+			}
+			return okTool(st)
+		case "reset":
+			st, err := s.cfg.RCI.Reset(slug)
+			if err != nil {
+				if errors.Is(err, rci.ErrStateNotFound) {
+					return errToolDetail(apperr.New(apperr.CodeProjectNotFound, err.Error(), "Run copatel_rci_cycle with action=\"cycle\" first.", false))
+				}
+				return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
+			}
+			return okTool(st)
+		case "diagnose":
+			pm, err := s.cfg.Hive.LoadExisting(targetURL, proj)
+			if err != nil {
+				if errors.Is(err, hive.ErrProjectNotFound) && snapPtr != nil {
+					pm = hive.ProjectMemory{ProjectSlug: slug, TargetURL: targetURL}
+				} else if errors.Is(err, hive.ErrProjectNotFound) {
+					return errToolDetail(apperr.New(apperr.CodeProjectNotFound, err.Error(), "Record findings or pass an active session_id.", false))
+				} else {
+					return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
+				}
+			}
+			return okTool(rci.Diagnose(pm, snapPtr))
+		case "cycle":
+			pm, err := s.cfg.Hive.LoadExisting(targetURL, proj)
+			if err != nil {
+				if errors.Is(err, hive.ErrProjectNotFound) && snapPtr != nil {
+					pm, err = s.cfg.Hive.LoadOrInitWithMode(targetURL, proj, "")
+				}
+				if err != nil {
+					if errors.Is(err, hive.ErrProjectNotFound) {
+						return errToolDetail(apperr.New(apperr.CodeProjectNotFound, err.Error(), "Record findings or pass an active session_id first.", false))
+					}
+					return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
+				}
+			}
+			rep, err := s.cfg.RCI.Cycle(rci.CycleInput{
+				Memory:     pm,
+				Session:    snapPtr,
+				ExportRCI2: req.ExportRCI2,
+			})
+			if err != nil {
+				return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
+			}
+			if req.AutoBrainstorm && len(rep.Bottlenecks) > 0 {
+				if barID := s.postRCIBrainstorm(targetURL, proj, rep); barID != "" {
+					s.cfg.RCI.AttachBrainstormID(rep.ProjectSlug, barID)
+					rep.BrainstormID = barID
+				}
+			}
+			return okTool(rep)
+		default:
+			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, "invalid action: "+req.Action, "Expected cycle, diagnose, status, or reset.", false))
+		}
+
 	default:
-		return errToolDetail(apperr.New(apperr.CodeUnknownTool, "unknown tool: "+name, "Available tools: copatel_plan, copatel_session_start, copatel_session_authorize, copatel_session_status, copatel_validate, copatel_profiles, copatel_project_context, copatel_memory_record, copatel_finish_check, copatel_hive_brainstorm, copatel_rci_propose.", false))
+		return errToolDetail(apperr.New(apperr.CodeUnknownTool, "unknown tool: "+name, "Available tools: copatel_plan, copatel_session_start, copatel_session_authorize, copatel_session_status, copatel_validate, copatel_profiles, copatel_project_context, copatel_memory_record, copatel_finish_check, copatel_hive_brainstorm, copatel_rci_propose, copatel_rci_cycle.", false))
 	}
+}
+
+func (s *Server) canAccessProject(httpReq *http.Request) bool {
+	return httpReq == nil || (s.cfg.ProjectAuth != nil && s.cfg.ProjectAuth(httpReq))
+}
+
+func (s *Server) buildAuthorizeContext(sess *validator.Session, wave int, method, branchKey, endpoint string) (string, string, validator.ProbeContext) {
+	targetURL, projSlug := sess.TargetProject()
+	var pmPtr *hive.ProjectMemory
+	if s.cfg.Hive != nil && (targetURL != "" || projSlug != "") {
+		if loaded, err := s.cfg.Hive.LoadExisting(targetURL, projSlug); err == nil {
+			pmPtr = &loaded
+			if projSlug == "" {
+				projSlug = loaded.ProjectSlug
+			}
+		}
+	}
+	var polPtr *rci.HarnessPolicy
+	if s.cfg.RCI != nil && projSlug != "" {
+		if pol, ok := s.cfg.RCI.ActivePolicy(projSlug); ok {
+			polPtr = &pol
+		}
+	}
+	return targetURL, projSlug, rci.BuildProbeContext(pmPtr, polPtr, wave, method, branchKey, endpoint)
+}
+
+func (s *Server) postRCIBrainstorm(targetURL, proj string, rep rci.CycleReport) string {
+	if s.cfg.Hive == nil {
+		return ""
+	}
+	bar, err := s.cfg.Hive.Brainstorm(hive.BrainstormInput{
+		TargetURL: targetURL,
+		Project:   proj,
+		Action:    "status",
+	})
+	if err != nil || bar.Status != "open" {
+		bar, err = s.cfg.Hive.Brainstorm(hive.BrainstormInput{
+			TargetURL:    targetURL,
+			Project:      proj,
+			Action:       "open",
+			Topic:        "RCI Vulnerability-Harness Policy Evolution (" + rep.CycleID + ")",
+			Participants: 10,
+			SharedTask:   true,
+		})
+		if err != nil {
+			return ""
+		}
+	}
+	updated, err := s.cfg.Hive.Brainstorm(hive.BrainstormInput{
+		TargetURL:    targetURL,
+		Project:      proj,
+		BarID:        bar.ID,
+		Action:       "propose",
+		AdvanceRound: true,
+		AgentID:      "rci-" + strings.ToLower(rep.CycleID),
+		Role:         hive.RoleAlchemist,
+		Hypothesis:   rep.Hypothesis,
+		Confidence:   0.92,
+	})
+	if err != nil {
+		return bar.ID
+	}
+	return updated.ID
 }
 
 func (s *Server) attachProjectBrief(sess *validator.Session, req planner.PlanRequest, plan planner.SwarmPlan, httpReq *http.Request) *hive.ProjectBrief {
@@ -1350,6 +1534,15 @@ func toolDefinitions() []map[string]any {
 					"response":         map[string]any{"type": "string", "description": "Alias for response_body"},
 					"body":             map[string]any{"type": "string", "description": "Alias for response_body"},
 					"response_headers": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
+					"baseline": map[string]any{
+						"type":        "object",
+						"description": "Optional differential baseline sample (401/403 unauth or cross-principal 200) for BOLA/IDOR and state-mutation verification",
+						"properties": map[string]any{
+							"status_code":   map[string]any{"type": "integer"},
+							"response_body": map[string]any{"type": "string"},
+							"principal_id":  map[string]any{"type": "string"},
+						},
+					},
 					"claimed_loss_usd": map[string]any{"type": "number"},
 					"chain_depth":      map[string]any{"type": "integer"},
 				},
@@ -1400,8 +1593,12 @@ func toolDefinitions() []map[string]any {
 					"wave":             map[string]any{"type": "integer", "description": "1 (surface) or 2 (cross-layer chain)"},
 					"method":           map[string]any{"type": "string"},
 					"asset_tier":       map[string]any{"type": "string"},
-					"branch_key":       map[string]any{"type": "string", "description": "Logic-chain branch identifier (alias: branch)"},
+					"branch_key":       map[string]any{"type": "string", "description": "Logic-chain branch or CHAIN-xxx/LEAD-xxx identifier (aliases: branch, target_id)"},
 					"branch":           map[string]any{"type": "string", "description": "Alias for branch_key"},
+					"target_id":        map[string]any{"type": "string", "description": "Optional CHAIN-xxx or LEAD-xxx target identifier"},
+					"endpoint":         map[string]any{"type": "string", "description": "Optional candidate route path for memory/RCI modulation (aliases: route, path)"},
+					"route":            map[string]any{"type": "string", "description": "Alias for endpoint"},
+					"path":             map[string]any{"type": "string", "description": "Alias for endpoint"},
 					"cost_usd":         map[string]any{"type": "number", "description": "Estimated step USD cost (alias: cost)"},
 					"cost":             map[string]any{"type": "number", "description": "Alias for cost_usd"},
 					"estimated_ev_usd": map[string]any{"type": "number", "description": "Estimated Expected Value in USD (aliases: estimated_ev, ev)"},
@@ -1546,6 +1743,25 @@ func toolDefinitions() []map[string]any {
 					"url":        map[string]any{"type": "string", "description": "Alias for target_url"},
 					"project":    map[string]any{"type": "string", "description": "Optional project key (alias: project_id)"},
 					"project_id": map[string]any{"type": "string", "description": "Alias for project"},
+				},
+			},
+		},
+		{
+			"name":        "copatel_rci_cycle",
+			"description": "Closed-loop Recursive Criticism & Improvement (RCI) engine for the vulnerability-discovery harness. Diagnoses 6 harness bottlenecks (Wave-1 noise, chain backlog, sibling starvation, proof fidelity, M3 circuit friction, consensus drift), evolves adaptive HarnessPolicy EV/gate/M3 parameters, and feeds them directly into copatel_session_authorize. Tool aliases: rci_cycle, rci_harness, rci_diagnose.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action":          map[string]any{"type": "string", "enum": []string{"cycle", "diagnose", "status", "reset"}, "description": "RCI operation (default: cycle)"},
+					"session_id":      map[string]any{"type": "string", "description": "Active guard session ID (alias: id)"},
+					"id":              map[string]any{"type": "string", "description": "Alias for session_id"},
+					"target_url":      map[string]any{"type": "string", "description": "Target URL (aliases: target, url)"},
+					"target":          map[string]any{"type": "string", "description": "Alias for target_url"},
+					"url":             map[string]any{"type": "string", "description": "Alias for target_url"},
+					"project":         map[string]any{"type": "string", "description": "Optional project key (alias: project_id)"},
+					"project_id":      map[string]any{"type": "string", "description": "Alias for project"},
+					"auto_brainstorm": map[string]any{"type": "boolean", "description": "When true, posts the RCI hypothesis to the colony brainstorm board"},
+					"export_rci2":     map[string]any{"type": "boolean", "description": "When true, attaches an anonymized RCI² bundle preview"},
 				},
 			},
 		},

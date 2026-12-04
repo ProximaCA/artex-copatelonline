@@ -292,7 +292,11 @@ func Compute(req PlanRequest, pool []ModelProfile) SwarmPlan {
 
 	maxW := req.MaxWorkers
 	if maxW <= 0 {
-		maxW = 8
+		if usd > 100.0 {
+			maxW = 12
+		} else {
+			maxW = 8
+		}
 	}
 	if maxW > 64 {
 		maxW = 64
@@ -366,6 +370,35 @@ func Compute(req PlanRequest, pool []ModelProfile) SwarmPlan {
 		FlagshipBlendedPerM:  fBlend,
 		BlendedSwarmPerM:     swarmPerM,
 	}
+}
+
+// RebalanceWaveBudget sweeps unspent Wave-1 surface budget into Wave-2 chain reserve when open chains await verification.
+func RebalanceWaveBudget(plan SwarmPlan, wave1SpentUSD float64, pendingChains int) SwarmPlan {
+	out := plan
+	out.ActiveLayers = slices.Clone(plan.ActiveLayers)
+	if !out.EnableChains || pendingChains <= 0 {
+		return out
+	}
+	spent := sanitizePositive(wave1SpentUSD, out.TotalBudgetUSD)
+	if spent >= out.Wave1CapUSD {
+		return out
+	}
+	roundFn := round2
+	if out.TotalBudgetUSD > 0 && out.TotalBudgetUSD < 1.0 {
+		roundFn = roundMicro
+	}
+	// Keep a 15% residual buffer of unused Wave-1 headroom for follow-up sibling leads and sweep 85% to Wave-2.
+	unspentW1 := out.Wave1CapUSD - spent
+	sweep := roundFn(unspentW1 * 0.85)
+	if sweep <= 0 {
+		return out
+	}
+	out.Wave1CapUSD = roundFn(math.Max(spent, out.Wave1CapUSD-sweep))
+	out.Wave2ReserveUSD = roundFn(math.Max(0, out.TotalBudgetUSD-out.Wave1CapUSD))
+	if out.TotalBudgetUSD > 0 {
+		out.Wave1Share = round4(out.Wave1CapUSD / out.TotalBudgetUSD)
+	}
+	return out
 }
 
 func sanitizePositive(v, ceiling float64) float64 {

@@ -555,4 +555,34 @@ func TestProjectMemoryAuthFailClosedAndNoPathDisclosure(t *testing.T) {
 	if len(getProjBody.ColonyRoles) != 6 || !strings.Contains(getProjBody.ColonyRoles[0].Mandate, "source files") {
 		t.Fatalf("expected 6 ModeImprove colony roles from ?workers=6&task_mode=improve, got %+v", getProjBody.ColonyRoles)
 	}
+
+	// 6. RCI REST endpoints (/api/v1/projects/rci/cycle & /api/v1/projects/{slug}/rci) enforce fail-closed auth and zero ProjectDir leak.
+	unauthRCIReq, _ := http.NewRequest(http.MethodPost, authTS.URL+"/api/v1/projects/rci/cycle", strings.NewReader(`{"id":"`+authLaunched.SessionID+`"}`))
+	unauthRCIReq.Header.Set("Content-Type", "application/json")
+	unauthRCIResp, err := http.DefaultClient.Do(unauthRCIReq)
+	if err != nil || unauthRCIResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated POST /api/v1/projects/rci/cycle, got %v", unauthRCIResp)
+	}
+	_ = unauthRCIResp.Body.Close()
+
+	authRCIReq, _ := http.NewRequest(http.MethodPost, authTS.URL+"/api/v1/projects/rci/cycle", strings.NewReader(`{"id":"`+authLaunched.SessionID+`","auto_brainstorm":true}`))
+	authRCIReq.Header.Set("Content-Type", "application/json")
+	authRCIReq.Header.Set("Authorization", "Bearer proj-secret")
+	authRCIResp, err := http.DefaultClient.Do(authRCIReq)
+	if err != nil || authRCIResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on authenticated POST /api/v1/projects/rci/cycle, got %v", authRCIResp)
+	}
+	rciBodyBytes, _ := io.ReadAll(authRCIResp.Body)
+	_ = authRCIResp.Body.Close()
+	if !strings.Contains(string(rciBodyBytes), `"RCI-001"`) || strings.Contains(string(rciBodyBytes), projDir) {
+		t.Fatalf("expected RCI-001 without projDir leak, got %s", string(rciBodyBytes))
+	}
+
+	getRCIReq, _ := http.NewRequest(http.MethodGet, authTS.URL+"/api/v1/projects/"+aliasRecOut.ProjectSlug+"/rci", nil)
+	getRCIReq.Header.Set("Authorization", "Bearer proj-secret")
+	getRCIResp, err := http.DefaultClient.Do(getRCIReq)
+	if err != nil || getRCIResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on authenticated GET /api/v1/projects/{slug}/rci, got %v", getRCIResp)
+	}
+	_ = getRCIResp.Body.Close()
 }

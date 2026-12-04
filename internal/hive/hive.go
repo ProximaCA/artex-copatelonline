@@ -83,14 +83,15 @@ type FindingSignal struct {
 
 // OpenLead represents a sibling route or follow-up surface hypothesis auto-derived from prior discoveries.
 type OpenLead struct {
-	ID            string `json:"id"`
-	Kind          string `json:"kind"`
-	ResourceScope string `json:"resource_scope"`
-	SuggestedPath string `json:"suggested_path"`
-	Rationale     string `json:"rationale"`
-	SourceFinding string `json:"source_finding,omitempty"`
-	Status        string `json:"status"` // pending | verified | ruled_out
-	CreatedUTC    string `json:"created_utc"`
+	ID            string  `json:"id"`
+	Kind          string  `json:"kind"`
+	ResourceScope string  `json:"resource_scope"`
+	SuggestedPath string  `json:"suggested_path"`
+	Rationale     string  `json:"rationale"`
+	SourceFinding string  `json:"source_finding,omitempty"`
+	PriorityScore float64 `json:"priority_score,omitempty"`
+	Status        string  `json:"status"` // pending | verified | ruled_out
+	CreatedUTC    string  `json:"created_utc"`
 }
 
 // ChainCandidate represents a composite high/critical risk hypothesis synthesized from multiple low/medium findings.
@@ -101,6 +102,7 @@ type ChainCandidate struct {
 	TargetSeverity string   `json:"target_severity"`
 	RecommendedW2  string   `json:"recommended_method"`
 	SourceFindings []string `json:"source_findings"`
+	HopCount       int      `json:"hop_count,omitempty"`
 	Hypothesis     string   `json:"hypothesis"`
 	PriorityScore  float64  `json:"priority_score"`
 	Status         string   `json:"status"` // pending | verified | ruled_out
@@ -187,20 +189,36 @@ type ProjectStats struct {
 	ActiveBrainstorms int `json:"active_brainstorms"`
 }
 
+// HarnessTelemetry tracks empirical vulnerability-discovery harness effectiveness across probes, chains, and proof gates.
+type HarnessTelemetry struct {
+	ProbesAuthorizedW1 int            `json:"probes_authorized_w1,omitempty"`
+	ProbesAuthorizedW2 int            `json:"probes_authorized_w2,omitempty"`
+	ProbesDenied       int            `json:"probes_denied,omitempty"`
+	DuplicateProbes    int            `json:"duplicate_probes,omitempty"`
+	ChainsVerified     int            `json:"chains_verified,omitempty"`
+	ChainsRuledOut     int            `json:"chains_ruled_out,omitempty"`
+	LeadsVerified      int            `json:"leads_verified,omitempty"`
+	LeadsRuledOut      int            `json:"leads_ruled_out,omitempty"`
+	ProofAccepted      int            `json:"proof_accepted,omitempty"`
+	ProofRejected      int            `json:"proof_rejected,omitempty"`
+	ProofRejectReasons map[string]int `json:"proof_reject_reasons,omitempty"`
+}
+
 // ProjectMemory holds the persistent cross-agent knowledge base for a single target project.
 type ProjectMemory struct {
-	ProjectSlug string           `json:"project_slug"`
-	TargetURL   string           `json:"target_url"`
-	TaskMode    string           `json:"task_mode,omitempty"`
-	ProjectDir  string           `json:"-"`
-	CreatedUTC  string           `json:"created_utc"`
-	UpdatedUTC  string           `json:"updated_utc"`
-	KnownRoutes []string         `json:"known_routes,omitempty"`
-	Findings    []FindingSignal  `json:"findings,omitempty"`
-	OpenLeads   []OpenLead       `json:"open_leads,omitempty"`
-	Chains      []ChainCandidate `json:"chain_candidates,omitempty"`
-	Brainstorms []BarSession     `json:"brainstorms,omitempty"`
-	Stats       ProjectStats     `json:"stats"`
+	ProjectSlug string            `json:"project_slug"`
+	TargetURL   string            `json:"target_url"`
+	TaskMode    string            `json:"task_mode,omitempty"`
+	ProjectDir  string            `json:"-"`
+	CreatedUTC  string            `json:"created_utc"`
+	UpdatedUTC  string            `json:"updated_utc"`
+	KnownRoutes []string          `json:"known_routes,omitempty"`
+	Findings    []FindingSignal   `json:"findings,omitempty"`
+	OpenLeads   []OpenLead        `json:"open_leads,omitempty"`
+	Chains      []ChainCandidate  `json:"chain_candidates,omitempty"`
+	Brainstorms []BarSession      `json:"brainstorms,omitempty"`
+	Telemetry   *HarnessTelemetry `json:"telemetry,omitempty"`
+	Stats       ProjectStats      `json:"stats"`
 }
 
 // ProjectBrief is a compact onboarding summary attached automatically to copatel_session_start responses.
@@ -808,13 +826,13 @@ func (s *Store) BriefForSession(targetURL, explicitProject string, workerCount i
 		KnownRoutes:  slices.Clone(routes),
 		ColonyRoster: SummarizeRoles(roster),
 	}
-	for _, c := range pm.Chains {
-		if c.Status == "pending" && len(brief.TopPendingChains) < 3 {
+	for _, c := range sortedPendingChains(pm.Chains) {
+		if len(brief.TopPendingChains) < 3 {
 			brief.TopPendingChains = append(brief.TopPendingChains, fmt.Sprintf("%s: %s (%s)", c.ID, c.Title, strings.Join(c.SourceFindings, "+")))
 		}
 	}
-	for _, l := range pm.OpenLeads {
-		if l.Status == "pending" && len(brief.TopPendingLeads) < 3 {
+	for _, l := range sortedPendingLeads(pm.OpenLeads) {
+		if len(brief.TopPendingLeads) < 3 {
 			brief.TopPendingLeads = append(brief.TopPendingLeads, fmt.Sprintf("%s: %s", l.ID, l.SuggestedPath))
 		}
 	}
@@ -1025,6 +1043,11 @@ func (s *Store) MarkEndpointVerified(targetURL string) error {
 			}
 		}
 		pm.UpdatedUTC = nowUTC
+		tel := ensureTelemetry(pm)
+		tel.ProofAccepted++
+		if markMatchingLeadsVisited(pm, ep) {
+			tel.LeadsVerified++
+		}
 		synthesizeChains(pm, nowUTC)
 		recomputeStats(pm)
 		if err := s.persistLocked(pm); err != nil {
@@ -1034,6 +1057,115 @@ func (s *Store) MarkEndpointVerified(targetURL string) error {
 		}
 	}
 	return errors.Join(persistErrs...)
+}
+
+// RecordProbeOutcome updates harness probe telemetry on an already-initialized project without creating new project directories.
+func (s *Store) RecordProbeOutcome(targetURL, explicitProject, endpoint string, wave int, allowed bool) {
+	if s == nil || (strings.TrimSpace(targetURL) == "" && strings.TrimSpace(explicitProject) == "") {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	pm, err := s.loadExistingLocked(targetURL, explicitProject)
+	if err != nil || pm == nil {
+		return
+	}
+	backup := cloneProjectMemory(pm)
+	tel := ensureTelemetry(pm)
+	if allowed {
+		if wave >= 2 {
+			tel.ProbesAuthorizedW2++
+		} else {
+			tel.ProbesAuthorizedW1++
+		}
+		ep := normalizeEndpoint(endpoint, targetURL)
+		if ep != "" && slices.Contains(pm.KnownRoutes, ep) && !routeHasOpenWork(pm, ep) {
+			tel.DuplicateProbes++
+		}
+	} else {
+		tel.ProbesDenied++
+	}
+	pm.UpdatedUTC = time.Now().UTC().Format(time.RFC3339)
+	if err := s.persistLocked(pm); err != nil {
+		*pm = backup
+		s.lastPersistErr = err
+	}
+}
+
+// RecordProofVerdict records HTTP proof acceptance or rejection telemetry and upgrades matching verified endpoints.
+func (s *Store) RecordProofVerdict(targetURL string, accepted bool, reason string) error {
+	if s == nil || strings.TrimSpace(targetURL) == "" {
+		return nil
+	}
+	if accepted {
+		return s.MarkEndpointVerified(targetURL)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pm, err := s.loadExistingLocked(targetURL, "")
+	if err != nil || pm == nil {
+		return nil
+	}
+	backup := cloneProjectMemory(pm)
+	tel := ensureTelemetry(pm)
+	tel.ProofRejected++
+	bucket := classifyRejectBucket(reason)
+	if tel.ProofRejectReasons == nil {
+		tel.ProofRejectReasons = make(map[string]int)
+	}
+	if _, exists := tel.ProofRejectReasons[bucket]; exists || len(tel.ProofRejectReasons) < 16 {
+		tel.ProofRejectReasons[bucket]++
+	}
+	pm.UpdatedUTC = time.Now().UTC().Format(time.RFC3339)
+	if err := s.persistLocked(pm); err != nil {
+		*pm = backup
+		s.lastPersistErr = err
+		return err
+	}
+	return nil
+}
+
+func ensureTelemetry(pm *ProjectMemory) *HarnessTelemetry {
+	if pm.Telemetry == nil {
+		pm.Telemetry = &HarnessTelemetry{}
+	}
+	return pm.Telemetry
+}
+
+func routeHasOpenWork(pm *ProjectMemory, ep string) bool {
+	for _, l := range pm.OpenLeads {
+		if l.Status == "pending" && (l.SuggestedPath == ep || inLeadResourceScope(ep, l.ResourceScope)) {
+			return true
+		}
+	}
+	for _, f := range pm.Findings {
+		if f.Endpoint == ep && (!f.Verified || (f.Severity == "medium" && !f.Expanded)) {
+			return true
+		}
+	}
+	return false
+}
+
+func classifyRejectBucket(reason string) string {
+	lower := strings.ToLower(strings.TrimSpace(reason))
+	switch {
+	case strings.Contains(lower, "graphql introspection"):
+		return "graphql_introspection_decoy"
+	case strings.Contains(lower, "banner-only"):
+		return "banner_noise"
+	case strings.Contains(lower, "error response"):
+		return "error_body"
+	case strings.Contains(lower, "status"):
+		return "non_2xx_status"
+	case strings.Contains(lower, "lacks verifiable"):
+		return "short_body"
+	case strings.Contains(lower, "missing target_url"):
+		return "incomplete_bundle"
+	default:
+		return "no_exploit_indicator"
+	}
 }
 
 // ExportRCIBundle builds a privacy-scrubbed, consent-gated upstream RCI² upgrade proposal from existing project memory without mutating state.
@@ -2105,6 +2237,7 @@ func synthesizeChains(pm *ProjectMemory, nowUTC string) []ChainCandidate {
 			TargetSeverity: "critical",
 			RecommendedW2:  "M3_LOGIC_CHAIN",
 			SourceFindings: sorted,
+			HopCount:       len(sorted),
 			Hypothesis:     hypothesis,
 			PriorityScore:  round3(score),
 			Status:         "pending",
@@ -2114,6 +2247,25 @@ func synthesizeChains(pm *ProjectMemory, nowUTC string) []ChainCandidate {
 		retCand := cand
 		retCand.SourceFindings = slices.Clone(cand.SourceFindings)
 		added = append(added, retCand)
+	}
+
+	// 0. Three-Hop Discovery-to-Impact Kill Chain: Disclosure + Access Weakness + Mutation/Callback.
+	impactPool := append(slices.Clone(mutations), callbacks...)
+	if len(disclosures) > 0 && len(accessWeaknesses) > 0 && len(impactPool) > 0 {
+		for _, a := range accessWeaknesses {
+			bestD, dScore, okD := bestPartnerFor(a, disclosures, true)
+			bestI, iScore, okI := bestPartnerFor(a, impactPool, true)
+			if okD && okI && bestD.ID != bestI.ID {
+				combined := math.Min(0.99, (dScore+iScore)/2.0+0.03)
+				tryAdd(
+					"three_hop_kill_chain",
+					"Three-Hop Discovery-to-Impact Kill Chain",
+					fmt.Sprintf("Compose 3-hop path across %s (%s) -> %s (%s) -> %s (%s) to verify full end-to-end privilege or data-plane compromise.", bestD.ID, fallbackStr(bestD.Endpoint, "disclosure"), a.ID, fallbackStr(a.Endpoint, "access"), bestI.ID, fallbackStr(bestI.Endpoint, "impact")),
+					[]string{bestD.ID, a.ID, bestI.ID},
+					combined,
+				)
+			}
+		}
 	}
 
 	// 1. Engineering Self-Improvement: Performance/I/O + Concurrency/Resource Bounds or Architecture (runs before generic compound rule).
@@ -2363,7 +2515,7 @@ func deriveSiblingLeads(pm *ProjectMemory, endpoint, sourceFindingID, nowUTC str
 	}
 
 	var added []OpenLead
-	addLead := func(kind, scope, suggested, rationale string) {
+	addLead := func(kind, scope, suggested, rationale string, priority float64) {
 		if len(pm.OpenLeads) >= maxProjectLeads {
 			return
 		}
@@ -2382,6 +2534,7 @@ func deriveSiblingLeads(pm *ProjectMemory, endpoint, sourceFindingID, nowUTC str
 			SuggestedPath: suggested,
 			Rationale:     rationale,
 			SourceFinding: sourceFindingID,
+			PriorityScore: round3(priority),
 			Status:        "pending",
 			CreatedUTC:    nowUTC,
 		}
@@ -2402,6 +2555,7 @@ func deriveSiblingLeads(pm *ProjectMemory, endpoint, sourceFindingID, nowUTC str
 				testCand,
 				testCand,
 				fmt.Sprintf("Source file %s flagged; verify unit, -race, and benchmark coverage in %s.", trimmed, testCand),
+				0.90,
 			)
 		}
 		prefix := pkgScope
@@ -2417,41 +2571,88 @@ func deriveSiblingLeads(pm *ProjectMemory, endpoint, sourceFindingID, nowUTC str
 			pkgScope,
 			modHint,
 			fmt.Sprintf("File %s modified or flagged; inspect sibling declarations and callers across %s.", trimmed, pkgScope),
+			0.82,
 		)
 		return added
 	}
 
-	// 1. API version sibling (e.g. /api/v1/orders -> /api/v2/orders).
+	// 1. API version sibling (e.g. /api/v1/orders <-> /api/v2/orders, /api/v3/orders -> /api/v2/orders).
 	for i, seg := range segments {
 		switch strings.ToLower(seg) {
 		case "v1":
 			alt := slices.Clone(segments)
 			alt[i] = "v2"
 			cand := "/" + strings.Join(alt, "/")
-			addLead("version_sibling", cand, cand, fmt.Sprintf("Active v1 route %s responded; verify whether parallel v2 handler %s shares or relaxes authorization.", trimmed, cand))
+			addLead("version_sibling", cand, cand, fmt.Sprintf("Active v1 route %s responded; verify whether parallel v2 handler %s shares or relaxes authorization.", trimmed, cand), 0.89)
 		case "v2":
 			alt := slices.Clone(segments)
 			alt[i] = "v1"
 			cand := "/" + strings.Join(alt, "/")
-			addLead("version_sibling", cand, cand, fmt.Sprintf("Active v2 route %s responded; check legacy v1 handler %s for drift.", trimmed, cand))
+			addLead("version_sibling", cand, cand, fmt.Sprintf("Active v2 route %s responded; check legacy v1 handler %s for drift.", trimmed, cand), 0.89)
+		case "v3":
+			alt := slices.Clone(segments)
+			alt[i] = "v2"
+			cand := "/" + strings.Join(alt, "/")
+			addLead("version_sibling", cand, cand, fmt.Sprintf("Active v3 route %s responded; check legacy v2 handler %s for authorization drift.", trimmed, cand), 0.89)
 		}
 	}
 
-	// 2. Resource sibling action family (e.g. /api/v1/users/export -> /api/v1/users/*).
+	// 2. Resource sibling action family & BOLA object-ID twin.
 	prefixSegs := segments
 	if len(segments) >= 2 {
 		prefixSegs = segments[:len(segments)-1]
 	}
 	scope := "/" + strings.Join(prefixSegs, "/")
+	if len(segments) >= 2 && looksLikeObjectID(segments[len(segments)-1]) {
+		bolaCand := scope + "/{cross_tenant_id}"
+		addLead(
+			"bola_object_twin",
+			scope,
+			bolaCand,
+			fmt.Sprintf("Object-ID route %s responded; verify cross-principal BOLA/IDOR isolation on %s with baseline comparison.", trimmed, bolaCand),
+			0.92,
+		)
+	}
 	siblingHint := scope + "/{settings|admin|export|status}"
 	addLead(
 		"sibling_surface",
 		scope,
 		siblingHint,
 		fmt.Sprintf("Endpoint %s yielded behavioral signal; inspect neighboring handlers under %s for consistent access controls.", trimmed, scope),
+		0.78,
 	)
 
 	return added
+}
+
+func looksLikeObjectID(seg string) bool {
+	s := strings.TrimSpace(seg)
+	if len(s) == 0 || len(s) > 64 {
+		return false
+	}
+	allDigits := true
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		return true
+	}
+	// UUID v4 / hex object identifier check.
+	if len(s) == 36 && strings.Count(s, "-") == 4 {
+		hexCount := 0
+		for _, r := range strings.ToLower(s) {
+			if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') {
+				hexCount++
+			} else if r != '-' {
+				return false
+			}
+		}
+		return hexCount == 32
+	}
+	return false
 }
 
 func markMatchingLeadsVisited(pm *ProjectMemory, endpoint string) bool {
@@ -2466,7 +2667,7 @@ func markMatchingLeadsVisited(pm *ProjectMemory, endpoint string) bool {
 			changed = true
 			continue
 		}
-		if (pm.OpenLeads[i].Kind == "sibling_surface" || pm.OpenLeads[i].Kind == "module_sibling") && inLeadResourceScope(endpoint, pm.OpenLeads[i].ResourceScope) {
+		if (pm.OpenLeads[i].Kind == "sibling_surface" || pm.OpenLeads[i].Kind == "module_sibling" || pm.OpenLeads[i].Kind == "bola_object_twin") && inLeadResourceScope(endpoint, pm.OpenLeads[i].ResourceScope) {
 			// Visiting a second distinct route under the same resource scope satisfies sibling exploration!
 			countInScope := 0
 			for _, r := range pm.KnownRoutes {
@@ -2530,7 +2731,17 @@ func resolveItem(pm *ProjectMemory, id, status string) bool {
 	target := strings.TrimSpace(id)
 	for i := range pm.Chains {
 		if strings.EqualFold(pm.Chains[i].ID, target) {
+			prev := pm.Chains[i].Status
 			pm.Chains[i].Status = status
+			if prev != status {
+				tel := ensureTelemetry(pm)
+				switch status {
+				case "verified":
+					tel.ChainsVerified++
+				case "ruled_out":
+					tel.ChainsRuledOut++
+				}
+			}
 			for _, fid := range pm.Chains[i].SourceFindings {
 				for j := range pm.Findings {
 					if strings.EqualFold(pm.Findings[j].ID, fid) {
@@ -2543,7 +2754,17 @@ func resolveItem(pm *ProjectMemory, id, status string) bool {
 	}
 	for i := range pm.OpenLeads {
 		if strings.EqualFold(pm.OpenLeads[i].ID, target) {
+			prev := pm.OpenLeads[i].Status
 			pm.OpenLeads[i].Status = status
+			if prev != status {
+				tel := ensureTelemetry(pm)
+				switch status {
+				case "verified":
+					tel.LeadsVerified++
+				case "ruled_out":
+					tel.LeadsRuledOut++
+				}
+			}
 			if src := pm.OpenLeads[i].SourceFinding; src != "" {
 				for j := range pm.Findings {
 					if strings.EqualFold(pm.Findings[j].ID, src) {
@@ -2597,10 +2818,41 @@ func recomputeStats(pm *ProjectMemory) {
 	pm.Stats = st
 }
 
+func sortedPendingChains(chains []ChainCandidate) []ChainCandidate {
+	var out []ChainCandidate
+	for _, c := range chains {
+		if c.Status == "pending" {
+			cp := c
+			cp.SourceFindings = slices.Clone(c.SourceFindings)
+			out = append(out, cp)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].PriorityScore != out[j].PriorityScore {
+			return out[i].PriorityScore > out[j].PriorityScore
+		}
+		return out[i].HopCount > out[j].HopCount
+	})
+	return out
+}
+
+func sortedPendingLeads(leads []OpenLead) []OpenLead {
+	var out []OpenLead
+	for _, l := range leads {
+		if l.Status == "pending" {
+			out = append(out, l)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].PriorityScore > out[j].PriorityScore
+	})
+	return out
+}
+
 func computeDirectives(pm *ProjectMemory) []string {
 	var out []string
-	for _, c := range pm.Chains {
-		if c.Status == "pending" && len(out) < 3 {
+	for _, c := range sortedPendingChains(pm.Chains) {
+		if len(out) < 3 {
 			out = append(out, fmt.Sprintf("[Wave 2 · Alchemist] Investigate %s (%s) combining %s -> resolve via copatel_memory_record(resolve_id=%q).", c.ID, c.Title, strings.Join(c.SourceFindings, "+"), c.ID))
 		}
 	}
@@ -2609,8 +2861,8 @@ func computeDirectives(pm *ProjectMemory) []string {
 			out = append(out, fmt.Sprintf("[Forager] Expand medium signal %s (%s) across adjacent workflows/auth states instead of stopping early.", f.ID, fallbackStr(f.Endpoint, f.Category)))
 		}
 	}
-	for _, l := range pm.OpenLeads {
-		if l.Status == "pending" && len(out) < 5 {
+	for _, l := range sortedPendingLeads(pm.OpenLeads) {
+		if len(out) < 5 {
 			out = append(out, fmt.Sprintf("[Scout/Forager] Audit sibling surface %s (%s) -> mark resolved via copatel_memory_record(resolve_id=%q).", l.ID, l.SuggestedPath, l.ID))
 		}
 	}
@@ -3198,6 +3450,16 @@ func cloneProjectMemory(pm *ProjectMemory) ProjectMemory {
 	out.Brainstorms = make([]BarSession, len(pm.Brainstorms))
 	for i := range pm.Brainstorms {
 		out.Brainstorms[i] = cloneBarSession(&pm.Brainstorms[i])
+	}
+	if pm.Telemetry != nil {
+		telCopy := *pm.Telemetry
+		if pm.Telemetry.ProofRejectReasons != nil {
+			telCopy.ProofRejectReasons = make(map[string]int, len(pm.Telemetry.ProofRejectReasons))
+			for k, v := range pm.Telemetry.ProofRejectReasons {
+				telCopy.ProofRejectReasons[k] = v
+			}
+		}
+		out.Telemetry = &telCopy
 	}
 	return out
 }

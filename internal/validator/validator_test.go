@@ -121,20 +121,40 @@ func TestSessionConcurrentWaveQuotaAndCircuitBreaker(t *testing.T) {
 		t.Fatalf("expected exactly 4 Wave-1 probes ($2.40 / $0.60), got %d", allowedCount)
 	}
 
-	// Wave 2 still has $9.60 reserved; two stalled M3 probes trip the circuit breaker and emit HITLTicket.
+	// Wave 2 still has $9.60 reserved; after 2 executed stalled turns, Turn 3 trips the circuit breaker and emits HITLTicket with exact executed counts.
 	first := sess.Authorize(2, MethodLogicChain, TierCritical, "chain-vault", 1.50, 500000, 4000, false, "try step 1")
 	if !first.Allowed {
 		t.Fatalf("expected first M3 attempt to pass, got %+v", first)
 	}
 	second := sess.Authorize(2, MethodLogicChain, TierCritical, "chain-vault", 1.50, 500000, 4000, false, "try step 2")
-	if second.Allowed || second.Escalation == nil {
-		t.Fatalf("expected second stalled M3 attempt to trip circuit breaker with HITLTicket, got %+v", second)
+	if !second.Allowed {
+		t.Fatalf("expected second M3 attempt (1 stalled prior turn) to pass, got %+v", second)
+	}
+	third := sess.Authorize(2, MethodLogicChain, TierCritical, "chain-vault", 1.50, 500000, 4000, false, "try step 3")
+	if third.Allowed || third.Escalation == nil || third.Escalation.TurnsUsed != 2 || third.Escalation.TokensUsed != 8000 {
+		t.Fatalf("expected third M3 attempt after 2 stalled turns to trip breaker with TurnsUsed=2 TokensUsed=8000, got %+v (esc=%+v)", third, third.Escalation)
+	}
+
+	// Single oversized probe (tokens=20000) rejected on Turn 1 must report 0 consumed turns/tokens.
+	overTok := sess.Authorize(2, MethodLogicChain, TierCritical, "oversized-branch", 0.50, 500000, 20000, true, "huge")
+	if overTok.Allowed || overTok.Escalation == nil || overTok.Escalation.TurnsUsed != 0 || overTok.Escalation.TokensUsed != 0 {
+		t.Fatalf("expected unexecuted oversized probe to report 0 used turns/tokens, got %+v", overTok.Escalation)
 	}
 
 	// Breaker must stay sticky even if a worker retries with madeProgress=true, without duplicating escalations.
 	retry := sess.Authorize(2, MethodLogicChain, TierCritical, "chain-vault", 0.50, 500000, 100, true, "retry")
-	if retry.Allowed || retry.Reason != "m3_circuit_breaker_tripped" || len(sess.Escalations) != 1 {
-		t.Fatalf("expected sticky M3 circuit breaker with single escalation, got %+v (escalations=%d)", retry, len(sess.Escalations))
+	if retry.Allowed || retry.Reason != "m3_circuit_breaker_tripped" || len(sess.Escalations) != 2 {
+		t.Fatalf("expected sticky M3 circuit breaker without duplicate escalation, got %+v (escalations=%d)", retry, len(sess.Escalations))
+	}
+
+	// EnableChains=false blocks Wave 2 and M3_LOGIC_CHAIN probes.
+	noChainPlan := planner.Compute(planner.PlanRequest{BudgetUSD: 100, EnableChains: false, EarlyStopEV: true}, nil)
+	noChainSess := NewSession("sess-no-chains", noChainPlan)
+	if dec := noChainSess.Authorize(2, MethodKnownSig, TierMed, "", 1.0, 50000, 500, true, ""); dec.Allowed || dec.Reason != "chains_disabled_by_plan" {
+		t.Fatalf("expected wave 2 blocked when EnableChains=false, got %+v", dec)
+	}
+	if dec := noChainSess.Authorize(1, MethodLogicChain, TierCritical, "b1", 1.0, 50000, 500, true, ""); dec.Allowed || dec.Reason != "chains_disabled_by_plan" {
+		t.Fatalf("expected M3_LOGIC_CHAIN blocked when EnableChains=false, got %+v", dec)
 	}
 
 	// Negative costUSD, NaN, and negative tokens must be rejected without minting budget.

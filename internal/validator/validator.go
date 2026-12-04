@@ -450,6 +450,17 @@ func (s *Session) Authorize(wave int, method, assetTier, branchKey string, costU
 		}
 	}
 
+	if !s.Plan.EnableChains && (normWave >= 2 || strings.EqualFold(cleanMethod, MethodLogicChain)) {
+		return ProbeDecision{
+			Allowed:         false,
+			Wave:            normWave,
+			Reason:          "chains_disabled_by_plan",
+			RemainingWave1:  remW1,
+			RemainingTotal:  remTotal,
+			RecommendedPool: route,
+		}
+	}
+
 	if (s.Wave1Spent+s.Wave2Spent)+costUSD > s.Plan.TotalBudgetUSD+microEpsilon {
 		return ProbeDecision{
 			Allowed:         false,
@@ -527,21 +538,22 @@ func (s *Session) Authorize(wave int, method, assetTier, branchKey string, costU
 			}
 		}
 
-		st.turns++
-		if tokens > math.MaxInt64-st.tokens {
-			st.tokens = math.MaxInt64
-		} else {
-			st.tokens += tokens
-		}
 		if hypothesis != "" && len(st.hypotheses) < maxBranchNotes {
 			st.hypotheses = append(st.hypotheses, hypothesis)
 		}
-		if madeProgress {
-			st.stalled = 0
+		nextTurns := st.turns + 1
+		var nextTokens int64
+		if tokens > math.MaxInt64-st.tokens {
+			nextTokens = math.MaxInt64
 		} else {
-			st.stalled++
+			nextTokens = st.tokens + tokens
 		}
-		if st.turns > 4 || st.tokens > 16000 || st.stalled >= 2 {
+		nextStalled := 0
+		if st.turns > 0 && !madeProgress {
+			nextStalled = st.stalled + 1
+		}
+		if nextTurns > 4 || nextTokens > 16000 || nextStalled >= 2 {
+			st.stalled = nextStalled
 			ticket := HITLTicket{
 				SessionID:  s.ID,
 				BranchKey:  cleanBranch,
@@ -563,6 +575,9 @@ func (s *Session) Authorize(wave int, method, assetTier, branchKey string, costU
 				Escalation:      &ticket,
 			}
 		}
+		st.turns = nextTurns
+		st.tokens = nextTokens
+		st.stalled = nextStalled
 	}
 
 	if normWave == 1 {

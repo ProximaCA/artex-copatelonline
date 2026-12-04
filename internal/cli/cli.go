@@ -64,7 +64,7 @@ func dispatchCLI(args []string, version string, stdin io.Reader, stdout, stderr 
 	case "plan":
 		return runPlan(args[1:], stdout, stderr)
 	case "validate":
-		return runValidate(args[1:], stdout, stderr)
+		return runValidate(args[1:], stdin, stdout, stderr)
 	case "skill":
 		return runSkill(args[1:], stdout, stderr)
 	case "stats":
@@ -281,7 +281,7 @@ func runPlan(args []string, stdout, stderr io.Writer) error {
 	return nil
 }
 
-func runValidate(args []string, stdout, stderr io.Writer) error {
+func runValidate(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("validate", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	inputPath := fs.String("input", "-", "path to evidence JSON file ('-' for stdin)")
@@ -289,7 +289,10 @@ func runValidate(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	var r io.Reader = os.Stdin
+	if stdin == nil {
+		stdin = os.Stdin
+	}
+	r := stdin
 	if *inputPath != "-" {
 		f, err := os.Open(*inputPath)
 		if err != nil {

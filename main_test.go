@@ -45,11 +45,16 @@ func TestCLISubcommandsStatsAndValidationBounds(t *testing.T) {
 		t.Fatalf("unexpected skill output: %v", err)
 	}
 
+	evRaw := `{"target_url":"https://vault.example.com","layer":"L4_SUPPLY_ACCESS","method":"M3_LOGIC_CHAIN","http_method":"GET","status_code":200,"request_raw":"GET / HTTP/1.1","response_body":"{\"vault_token\":\"s.ok\"}"}`
 	evPath := filepath.Join(tmp, "evidence.json")
-	_ = os.WriteFile(evPath, []byte(`{"target_url":"https://vault.example.com","layer":"L4_SUPPLY_ACCESS","method":"M3_LOGIC_CHAIN","http_method":"GET","status_code":200,"request_raw":"GET / HTTP/1.1","response_body":"{\"vault_token\":\"s.ok\"}"}`), 0o600)
+	_ = os.WriteFile(evPath, []byte(evRaw), 0o600)
 	out.Reset()
 	if err := cli.Run([]string{"validate", "--input", evPath}, "v2.2.2", &out, &errBuf); err != nil {
 		t.Fatalf("validate failed: %v", err)
+	}
+	out.Reset()
+	if err := cli.RunWithStdin([]string{"validate", "--input", "-"}, "v2.2.2", strings.NewReader(evRaw), &out, &errBuf); err != nil {
+		t.Fatalf("validate via injected stdin failed: %v", err)
 	}
 
 	telPath := filepath.Join(tmp, "read-only-missing", "telemetry.jsonl")

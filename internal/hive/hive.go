@@ -1067,9 +1067,16 @@ func FormatRCIBundle(pm ProjectMemory) RCIBundle {
 	}
 
 	var engChains []ChainCandidate
+	verifiedBackedChains := 0
 	for _, c := range pm.Chains {
-		if c.Rule == "perf_architecture_upgrade" || c.Rule == "cross_module_dx_upgrade" || (mode == ModeImprove && c.Rule == "colony_consensus") {
+		if c.Status == "ruled_out" {
+			continue
+		}
+		if isEngineeringChainRule(c.Rule, mode) {
 			engChains = append(engChains, c)
+			if c.Status == "verified" || chainHasVerifiedFinding(c, pm.Findings) {
+				verifiedBackedChains++
+			}
 		}
 	}
 	verifiedEngCount := 0
@@ -1095,7 +1102,8 @@ func FormatRCIBundle(pm ProjectMemory) RCIBundle {
 		bundle.Reason = "project_not_in_improve_mode"
 		return bundle
 	}
-	if len(engChains) == 0 && verifiedEngCount < 2 && (latestCon == nil || conScore < 1.5) {
+	hasMaterialEvidence := verifiedEngCount >= 2 || verifiedBackedChains >= 1 || (latestCon != nil && conScore >= 1.5 && verifiedEngCount >= 1)
+	if !hasMaterialEvidence {
 		bundle.Reason = "insufficient_high_leverage_engineering_evidence"
 		return bundle
 	}
@@ -1173,6 +1181,28 @@ var (
 	reHostCand    = regexp.MustCompile(`\b[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+(?::\d{1,5})?\b`)
 	reSafeSeg     = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 )
+
+func isEngineeringChainRule(rule, mode string) bool {
+	switch rule {
+	case "perf_architecture_upgrade", "cross_module_dx_upgrade", "compound_engineering_upgrade", "cross_module_signal_convergence":
+		return true
+	case "colony_consensus":
+		return mode == ModeImprove
+	default:
+		return false
+	}
+}
+
+func chainHasVerifiedFinding(c ChainCandidate, findings []FindingSignal) bool {
+	for _, fid := range c.SourceFindings {
+		for _, f := range findings {
+			if strings.EqualFold(f.ID, fid) && f.Verified {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 func anonymizeRCIProjectSlug(pm ProjectMemory) string {
 	if isCopatelRepoTarget(pm.TargetURL) {

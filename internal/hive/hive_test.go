@@ -1094,6 +1094,90 @@ func TestRCIRedactionAdversarialVectors(t *testing.T) {
 	}
 }
 
+func TestRCIMaterialityRejectsRuledOutAndUnverifiedRumorsAndAcceptsCompoundUpgrade(t *testing.T) {
+	store, _ := NewStore("")
+
+	// 1. Two unverified low rumors forming a pending chain must NOT pass materiality.
+	_, _ = store.Record(RecordInput{
+		Project:  "rci-rumors",
+		TaskMode: ModeImprove,
+		Endpoint: "/internal/hive/hive.go",
+		Severity: "low",
+		Category: "perf_bottleneck",
+		Summary:  "unverified rumor 1",
+		Verified: false,
+	})
+	_, _ = store.Record(RecordInput{
+		Project:  "rci-rumors",
+		TaskMode: ModeImprove,
+		Endpoint: "/internal/cli/cli.go",
+		Severity: "low",
+		Category: "domain_coupling",
+		Summary:  "unverified rumor 2",
+		Verified: false,
+	})
+	rumorBundle, _ := store.ExportRCIBundle("", "rci-rumors")
+	if rumorBundle.Eligible {
+		t.Fatalf("expected unverified rumor chain to be ineligible for RCI², got %+v", rumorBundle)
+	}
+
+	// 2. Chain backed by 1 verified finding becomes ineligible once resolved as ruled_out.
+	_, _ = store.Record(RecordInput{
+		Project:  "rci-ruled-out",
+		TaskMode: ModeImprove,
+		Endpoint: "/internal/hive/hive.go",
+		Severity: "low",
+		Category: "perf_bottleneck",
+		Summary:  "verified single signal",
+		Verified: true,
+	})
+	rChain, _ := store.Record(RecordInput{
+		Project:  "rci-ruled-out",
+		TaskMode: ModeImprove,
+		Endpoint: "/internal/cli/cli.go",
+		Severity: "low",
+		Category: "domain_coupling",
+		Summary:  "unverified partner",
+		Verified: false,
+	})
+	if len(rChain.NewChains) == 0 {
+		t.Fatalf("expected synthesized chain")
+	}
+	_, _ = store.Record(RecordInput{
+		Project:    "rci-ruled-out",
+		ResolveID:  rChain.NewChains[0].ID,
+		Resolution: "ruled_out",
+	})
+	ruledOutBundle, _ := store.ExportRCIBundle("", "rci-ruled-out")
+	if ruledOutBundle.Eligible {
+		t.Fatalf("expected ruled_out chain to be excluded and ineligible, got %+v", ruledOutBundle)
+	}
+
+	// 3. compound_engineering_upgrade with verified backing finding is recognized and eligible.
+	_, _ = store.Record(RecordInput{
+		Project:  "rci-compound",
+		TaskMode: ModeImprove,
+		Endpoint: "/internal/hive/hive.go",
+		Severity: "medium",
+		Category: "lock_contention",
+		Summary:  "mutex contention under parallel load",
+		Verified: true,
+	})
+	_, _ = store.Record(RecordInput{
+		Project:  "rci-compound",
+		TaskMode: ModeImprove,
+		Endpoint: "/internal/hive/store.go",
+		Severity: "medium",
+		Category: "resource_bound",
+		Summary:  "cache eviction batching",
+		Verified: false,
+	})
+	compBundle, err := store.ExportRCIBundle("", "rci-compound")
+	if err != nil || !compBundle.Eligible || !strings.Contains(compBundle.MarkdownBody, "compound_engineering_upgrade") {
+		t.Fatalf("expected compound_engineering_upgrade chain recognized as eligible, got %+v (err=%v)", compBundle, err)
+	}
+}
+
 func BenchmarkConcurrentColonyRecordAndBrainstorm(b *testing.B) {
 	store, err := NewStore(b.TempDir())
 	if err != nil {

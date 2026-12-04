@@ -1038,6 +1038,62 @@ func TestExportRCIBundleRedactionMaterialityAndConsentGate(t *testing.T) {
 	}
 }
 
+func TestRCIRedactionAdversarialVectors(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	privTarget := "https://gitlab.corp.internal/secret-repo"
+	_, _ = store.Record(RecordInput{
+		TargetURL: privTarget,
+		TaskMode:  ModeImprove,
+		Endpoint:  "/Users/alice/secret-client/auth.go",
+		Severity:  "medium",
+		Category:  "perf_bottleneck",
+		Summary:   `os.ReadFile in hive.go s.projects leaked Authorization: Basic dXNlcjpwYXNz, X-API-Key: xkey99, Cookie: sid=c99, "vault_token":"s.prod123", api_key=ukey77, sk_live_stripe88, AKIAIOSFODNN7EXAMPLE, xoxb-slack-55, hvs.CAES99`,
+		Verified:  true,
+	})
+	_, _ = store.Record(RecordInput{
+		TargetURL: privTarget,
+		TaskMode:  ModeImprove,
+		Endpoint:  "/src/client.ts?api_tenant=acme_secret#frag",
+		Severity:  "medium",
+		Category:  "lock_contention",
+		Summary:   `sync.Mutex stall on [trace](https://secret.corp.internal/v1) postgres://dbuser:dbpass@db.prod.local:5432/prod https://github.com/proximaca/artex-copatelonline-private.corp/leak api.staging.acme.io:8443 10.24.8.12:8080 2001:db8::42 [fd00::99]:8443 /internal/acme-tenant-42/billing vs https://github.com/ProximaCA/artex-copatelonline/blob/main/internal/hive/hive.go`,
+		Verified:  true,
+	})
+
+	bundle, err := store.ExportRCIBundle(privTarget, "")
+	if err != nil || !bundle.Eligible {
+		t.Fatalf("expected eligible bundle, got %+v (err=%v)", bundle, err)
+	}
+	if strings.Contains(bundle.ProjectSlug, "gitlab") || strings.Contains(bundle.ProjectSlug, "corp") || !strings.HasPrefix(bundle.ProjectSlug, "rci-") {
+		t.Fatalf("expected anonymized rci-<hex> ProjectSlug for private TargetURL, got %q", bundle.ProjectSlug)
+	}
+
+	mustNotContain := []string{
+		"alice", "secret-client", "dXNlcjpwYXNz", "xkey99", "sid=c99", "s.prod123",
+		"ukey77", "sk_live_stripe88", "AKIAIOSFODNN7EXAMPLE", "xoxb-slack-55", "hvs.CAES99",
+		"secret.corp.internal", "dbuser", "dbpass", "db.prod.local", "artex-copatelonline-private",
+		"api.staging.acme.io", "10.24.8.12", "2001:db8", "fd00::99", "acme-tenant-42", "api_tenant", "acme_secret",
+	}
+	for _, secret := range mustNotContain {
+		if strings.Contains(bundle.MarkdownBody, secret) || strings.Contains(bundle.Title, secret) {
+			t.Fatalf("adversarial vector %q leaked into RCI bundle:\nTitle: %s\nBody:\n%s", secret, bundle.Title, bundle.MarkdownBody)
+		}
+	}
+
+	mustPreserve := []string{
+		"os.ReadFile", "hive.go", "s.projects", "sync.Mutex", "/src/client.ts",
+		"https://github.com/ProximaCA/artex-copatelonline/blob/main/internal/hive/hive.go",
+	}
+	for _, safe := range mustPreserve {
+		if !strings.Contains(bundle.MarkdownBody, safe) {
+			t.Fatalf("expected legitimate engineering identifier/URL %q preserved in RCI bundle, got:\n%s", safe, bundle.MarkdownBody)
+		}
+	}
+}
+
 func BenchmarkConcurrentColonyRecordAndBrainstorm(b *testing.B) {
 	store, err := NewStore(b.TempDir())
 	if err != nil {

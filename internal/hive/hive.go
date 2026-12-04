@@ -11,8 +11,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -1057,7 +1059,7 @@ func FormatRCIBundle(pm ProjectMemory) RCIBundle {
 		Eligible:             false,
 		RequiresUserApproval: true,
 		TargetRepo:           "ProximaCA/artex-copatelonline",
-		ProjectSlug:          pm.ProjectSlug,
+		ProjectSlug:          anonymizeRCIProjectSlug(pm),
 		TaskMode:             mode,
 		VerificationGates:    gates,
 		ConsentPrompt:        "Ask the human user for explicit confirmation before publishing this anonymized RCI² proposal or PR to ProximaCA/artex-copatelonline.",
@@ -1116,8 +1118,8 @@ func FormatRCIBundle(pm ProjectMemory) RCIBundle {
 			continue
 		}
 		epLabel := "[redacted-endpoint]"
-		if isSourceCodePath(f.Endpoint) {
-			epLabel = sanitizeMarkdownInline(f.Endpoint, 128)
+		if cleanEP, ok := sanitizeRCIEndpoint(f.Endpoint); ok {
+			epLabel = sanitizeMarkdownInline(cleanEP, 128)
 		}
 		_, _ = fmt.Fprintf(&md, "- **%s** [`%s` · `%s`] `%s` — %s\n",
 			sanitizeMarkdownInline(f.ID, 16),
@@ -1159,37 +1161,228 @@ func FormatRCIBundle(pm ProjectMemory) RCIBundle {
 	return bundle
 }
 
-func redactSensitiveText(s string, maxBytes int) string {
-	clean := sanitizeMarkdownInline(s, maxBytes*2)
-	words := strings.Fields(clean)
-	redactNext := false
-	for i, w := range words {
-		if redactNext {
-			words[i] = "[redacted-secret]"
-			redactNext = false
-			continue
-		}
-		trimmedToken := strings.Trim(w, ".,;:()[]{}'\"")
-		lw := strings.ToLower(trimmedToken)
-		switch {
-		case lw == "bearer" || lw == "authorization:":
-			words[i] = "[redacted-secret]"
-			redactNext = true
-		case strings.HasPrefix(lw, "http://") || strings.HasPrefix(lw, "https://"):
-			if !strings.HasPrefix(lw, "https://github.com/proximaca/artex-copatelonline") {
-				words[i] = "[redacted-url]"
-			}
-		case strings.HasPrefix(trimmedToken, "/") && len(trimmedToken) > 1 && !isSourceCodePath(trimmedToken):
-			words[i] = "[redacted-endpoint]"
-		case strings.Contains(lw, "@") && strings.Contains(lw, "."):
-			words[i] = "[redacted-email]"
-		case strings.HasPrefix(lw, "sk-") || strings.HasPrefix(lw, "ghp_") || strings.HasPrefix(lw, "gho_") ||
-			strings.HasPrefix(lw, "github_pat_") || strings.HasPrefix(lw, "aiza") || strings.HasPrefix(lw, "eyj") ||
-			strings.Contains(lw, "token=") || strings.Contains(lw, "secret=") || strings.Contains(lw, "password=") || strings.Contains(lw, "apikey="):
-			words[i] = "[redacted-secret]"
+var (
+	reAnyURI      = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^\s)"'>\]]+`)
+	reAuthHeader  = regexp.MustCompile(`(?i)\bauthorization\s*[:=]\s*(?:(?:bearer|basic|token|digest|apikey|negotiate)\s+)?[^\s,;"'\])}]+`)
+	reAuthScheme  = regexp.MustCompile(`(?i)\b(?:bearer\s+[^\s,;"'\])}]+|basic\s+[A-Za-z0-9+/=_-]{6,})`)
+	reSecretKV    = regexp.MustCompile(`(?i)['"]?\b(?:x-api-key|api[_-]?key|auth[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|client[_-]?secret|vault[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?id|set-cookie|cookie|token|secret|password|passwd|pwd|apikey|credentials?)\b['"]?\s*[:=]\s*['"]?[^\s,;'")\]]+['"]?`)
+	reTokenPrefix = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{6,}|(?i:sk_live_|sk_test_|rk_live_|rk_test_)[^\s,;'")\]]+|gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|(?i:akia|asia)[0-9A-Za-z]{12,}|(?i:aiza)[0-9A-Za-z_-]{10,}|xox[baprs]-[A-Za-z0-9-]+|hvs\.[A-Za-z0-9_-]{4,}|eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}(?:\.[A-Za-z0-9_-]+)?)`)
+	reEmail       = regexp.MustCompile(`(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}\b`)
+	reIPv4        = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?(?:/\d{1,2})?\b`)
+	reIPv6        = regexp.MustCompile(`(?i)(?:\[[0-9a-f:]{2,}\](?::\d{1,5})?|::1\b|\b[0-9a-f]{1,4}(?::[0-9a-f]{0,4}){2,7}\b)`)
+	reHostCand    = regexp.MustCompile(`\b[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+(?::\d{1,5})?\b`)
+	reSafeSeg     = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+)
+
+func anonymizeRCIProjectSlug(pm ProjectMemory) string {
+	if isCopatelRepoTarget(pm.TargetURL) {
+		return pm.ProjectSlug
+	}
+	sum := sha256.Sum256([]byte(pm.ProjectSlug + "|" + pm.TargetURL))
+	return "rci-" + hex.EncodeToString(sum[:3])
+}
+
+func isCopatelRepoTarget(raw string) bool {
+	trimmed := strings.TrimRight(strings.ToLower(strings.TrimSpace(raw)), "/")
+	return trimmed == "https://github.com/proximaca/artex-copatelonline" ||
+		trimmed == "http://github.com/proximaca/artex-copatelonline" ||
+		trimmed == "github.com/proximaca/artex-copatelonline"
+}
+
+func isAllowedCopatelRepoURI(u string) bool {
+	lower := strings.ToLower(strings.TrimSpace(u))
+	const repoBase = "https://github.com/proximaca/artex-copatelonline"
+	if lower == repoBase {
+		return true
+	}
+	if strings.HasPrefix(lower, repoBase+"/") && !strings.ContainsAny(u, "?#@") {
+		return true
+	}
+	return false
+}
+
+func sanitizeRCIEndpoint(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.Contains(trimmed, "..") || strings.Contains(trimmed, "\\") {
+		return "", false
+	}
+	lowerRaw := strings.ToLower(trimmed)
+	for _, hostLocalPref := range []string{
+		"/users/", "/home/", "/var/", "/etc/", "/tmp/", "/private/", "/opt/", "/root/", "/mnt/", "/volumes/", "c:/",
+	} {
+		if strings.HasPrefix(lowerRaw, hostLocalPref) {
+			return "", false
 		}
 	}
-	return truncateUTF8(strings.Join(words, " "), maxBytes)
+	if strings.Contains(lowerRaw, "://") {
+		return "", false
+	}
+	clean := normalizeEndpoint(trimmed, "")
+	if clean == "" || clean == "/" || strings.ContainsAny(clean, "?#") {
+		return "", false
+	}
+	segs := strings.Split(strings.TrimPrefix(clean, "/"), "/")
+	for _, seg := range segs {
+		if seg == "" || !reSafeSeg.MatchString(seg) {
+			return "", false
+		}
+	}
+	if len(segs) == 1 {
+		switch clean {
+		case "/Dockerfile", "/docker-compose.yml", "/README.md", "/AGENTS.md", "/.golangci.yml", "/.goreleaser.yaml":
+			return clean, true
+		}
+		if strings.HasSuffix(strings.ToLower(segs[0]), ".go") {
+			return clean, true
+		}
+		return "", false
+	}
+	allowedRoot := false
+	switch segs[0] {
+	case "internal", "cmd", "pkg", "src", "skills", "deploy", ".github":
+		allowedRoot = true
+	}
+	if !allowedRoot {
+		return "", false
+	}
+	lastLower := strings.ToLower(segs[len(segs)-1])
+	for _, ext := range []string{
+		".go", ".py", ".ts", ".tsx", ".rs", ".java", ".c", ".cpp", ".rb",
+		".md", ".yml", ".yaml", ".json", ".service", ".conf", ".html",
+	} {
+		if strings.HasSuffix(lastLower, ext) {
+			return clean, true
+		}
+	}
+	return "", false
+}
+
+func redactSensitiveText(s string, maxBytes int) string {
+	clean := sanitizeMarkdownInline(s, max(4096, maxBytes*8))
+
+	clean = reAnyURI.ReplaceAllStringFunc(clean, func(m string) string {
+		trimmed := strings.TrimRight(m, ".,;:")
+		suffix := m[len(trimmed):]
+		if isAllowedCopatelRepoURI(trimmed) {
+			return m
+		}
+		return "[redacted-url]" + suffix
+	})
+	clean = reAuthHeader.ReplaceAllString(clean, "[redacted-secret]")
+	clean = reAuthScheme.ReplaceAllString(clean, "[redacted-secret]")
+	clean = reSecretKV.ReplaceAllString(clean, "[redacted-secret]")
+	clean = reTokenPrefix.ReplaceAllString(clean, "[redacted-secret]")
+	clean = reEmail.ReplaceAllString(clean, "[redacted-email]")
+
+	words := strings.Fields(clean)
+	for i, w := range words {
+		leadTrim := strings.TrimLeft(w, "([{'\"")
+		lead := w[:len(w)-len(leadTrim)]
+		core := strings.TrimRight(leadTrim, ".,;:)]}'\"")
+		trail := leadTrim[len(core):]
+		if strings.HasPrefix(core, "/") && len(core) > 1 && !strings.HasPrefix(core, "//") {
+			if safePath, ok := sanitizeRCIEndpoint(core); ok {
+				words[i] = lead + safePath + trail
+			} else {
+				words[i] = lead + "[redacted-endpoint]" + trail
+			}
+		}
+	}
+	clean = strings.Join(words, " ")
+
+	clean = reIPv4.ReplaceAllStringFunc(clean, func(m string) string {
+		hostPart := m
+		if idx := strings.IndexAny(hostPart, ":/"); idx >= 0 {
+			hostPart = hostPart[:idx]
+		}
+		octets := strings.Split(hostPart, ".")
+		if len(octets) != 4 {
+			return m
+		}
+		for _, oc := range octets {
+			n, err := strconv.Atoi(oc)
+			if err != nil || n < 0 || n > 255 {
+				return m
+			}
+		}
+		return "[redacted-ip]"
+	})
+	clean = reIPv6.ReplaceAllString(clean, "[redacted-ip]")
+	clean = reHostCand.ReplaceAllStringFunc(clean, func(m string) string {
+		if isSensitiveHostname(m) {
+			return "[redacted-host]"
+		}
+		return m
+	})
+
+	return truncateRedactedSafe(clean, maxBytes)
+}
+
+func isSensitiveHostname(cand string) bool {
+	host := cand
+	hasPort := false
+	if idx := strings.LastIndexByte(host, ':'); idx >= 0 {
+		hasPort = true
+		host = host[:idx]
+	}
+	lower := strings.ToLower(host)
+	if lower == "github.com" {
+		return false
+	}
+	if !hasPort {
+		for _, ext := range []string{
+			".go", ".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".java", ".c", ".cpp", ".h", ".rb",
+			".md", ".json", ".jsonl", ".yml", ".yaml", ".toml", ".mod", ".sum", ".html", ".css",
+			".svg", ".txt", ".sql", ".proto", ".env", ".tmp", ".salt", ".service", ".conf",
+		} {
+			if strings.HasSuffix(lower, ext) {
+				return false
+			}
+		}
+	}
+	if hasPort {
+		return true
+	}
+	labels := strings.Split(lower, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	allDigits := true
+	for _, lb := range labels {
+		for i := range len(lb) {
+			if lb[i] < '0' || lb[i] > '9' {
+				allDigits = false
+				break
+			}
+		}
+	}
+	if allDigits {
+		return false
+	}
+	tld := labels[len(labels)-1]
+	switch tld {
+	case "internal", "local", "lan", "corp", "intranet", "priv", "private", "home", "arpa",
+		"localhost", "svc", "cluster", "test", "example", "invalid", "onion",
+		"com", "org", "net", "io", "dev", "app", "ai", "co", "cloud", "tech", "xyz",
+		"me", "info", "biz", "edu", "gov", "mil", "eu", "uk", "de", "fr", "ru", "cn",
+		"jp", "br", "in", "au", "ca", "ch", "nl", "se", "no", "fi", "dk", "pl", "it",
+		"es", "kr", "sg", "hk", "tw", "il", "ae", "za", "us", "online", "site", "store", "pro", "gg":
+		return true
+	}
+	if host == lower && len(labels) >= 3 {
+		return true
+	}
+	return false
+}
+
+func truncateRedactedSafe(s string, maxBytes int) string {
+	out := truncateUTF8(s, maxBytes)
+	if openIdx := strings.LastIndex(out, "[redacted-"); openIdx >= 0 {
+		if !strings.Contains(out[openIdx:], "]") {
+			out = strings.TrimSpace(out[:openIdx])
+		}
+	}
+	return out
 }
 
 // EvaluateFinishGate checks whether an agent/swarm may stop or must continue investigating unchained mediums and sibling leads.

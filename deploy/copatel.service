@@ -9,6 +9,8 @@ DynamicUser=yes
 StateDirectory=copatel
 WorkingDirectory=/var/lib/copatel
 Environment=COPATEL_TELEMETRY_FILE=/var/lib/copatel/telemetry.jsonl
+Environment=COPATEL_ALLOWED_HOSTS=copatel.example.com
+Environment=COPATEL_TRUST_PROXY=1
 EnvironmentFile=-/etc/copatel/copatel.env
 ExecStart=/usr/local/bin/copatel serve --host 127.0.0.1 --port 8790
 Restart=on-failure

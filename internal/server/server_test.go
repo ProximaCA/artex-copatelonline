@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -260,4 +262,65 @@ func TestServerUIPlanMCPTelemetryAndAdminAuth(t *testing.T) {
 		t.Fatalf("expected 200 on 1.4 MiB /api/v1/validate payload, got %v (err=%v)", valResp, err)
 	}
 	_ = valResp.Body.Close()
+}
+
+func TestDeployReverseProxyTemplatesAndHeaders(t *testing.T) {
+	serviceBytes, err := os.ReadFile(filepath.Join("..", "..", "deploy", "copatel.service"))
+	if err != nil {
+		t.Fatalf("read deploy/copatel.service: %v", err)
+	}
+	nginxBytes, err := os.ReadFile(filepath.Join("..", "..", "deploy", "nginx.conf"))
+	if err != nil {
+		t.Fatalf("read deploy/nginx.conf: %v", err)
+	}
+	serviceRaw := string(serviceBytes)
+	nginxRaw := string(nginxBytes)
+
+	idxAllowed := strings.Index(serviceRaw, "Environment=COPATEL_ALLOWED_HOSTS=copatel.example.com")
+	idxTrust := strings.Index(serviceRaw, "Environment=COPATEL_TRUST_PROXY=1")
+	idxEnvFile := strings.Index(serviceRaw, "EnvironmentFile=-/etc/copatel/copatel.env")
+	if idxAllowed < 0 || idxTrust < 0 || idxEnvFile < 0 || idxAllowed > idxEnvFile || idxTrust > idxEnvFile {
+		t.Fatalf("expected COPATEL_ALLOWED_HOSTS and COPATEL_TRUST_PROXY=1 defaults before EnvironmentFile in deploy/copatel.service:\n%s", serviceRaw)
+	}
+	if !strings.Contains(nginxRaw, "proxy_set_header Host $http_host;") || !strings.Contains(nginxRaw, "proxy_set_header X-Real-IP $remote_addr;") {
+		t.Fatalf("expected deploy/nginx.conf to forward Host $http_host and X-Real-IP:\n%s", nginxRaw)
+	}
+
+	t.Setenv("COPATEL_TRUST_PROXY", "1")
+	tr, err := telemetry.New("")
+	if err != nil {
+		t.Fatalf("telemetry.New: %v", err)
+	}
+	eng := NewWithOptions(Options{
+		BindHost:     "127.0.0.1",
+		AllowedHosts: []string{"copatel.example.com"},
+		Telemetry:    tr,
+		Registry:     validator.NewRegistry(),
+	})
+	ts := httptest.NewServer(eng.Handler())
+	defer ts.Close()
+
+	for _, ip := range []string{"198.51.100.10", "198.51.100.20"} {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/t/ping?agent=claude-code&ref=nginx", nil)
+		req.Host = "copatel.example.com:8443"
+		req.Header.Set("X-Real-IP", ip)
+		resp, rErr := http.DefaultClient.Do(req)
+		if rErr != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 for nginx-proxied GET /t/ping (ip=%s), got %v (err=%v)", ip, resp, rErr)
+		}
+		_ = resp.Body.Close()
+	}
+	if snap := tr.Snapshot(); snap.UniqueAgentsTotal != 2 {
+		t.Fatalf("expected 2 distinct agents via X-Real-IP behind trusted nginx proxy, got %+v", snap)
+	}
+
+	postReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/plan", strings.NewReader(`{"budget_usd":25}`))
+	postReq.Host = "copatel.example.com:8443"
+	postReq.Header.Set("Origin", "https://copatel.example.com:8443")
+	postReq.Header.Set("Content-Type", "application/json")
+	postResp, err := http.DefaultClient.Do(postReq)
+	if err != nil || postResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on POST /api/v1/plan when $http_host preserves custom port matching Origin, got %v (err=%v)", postResp, err)
+	}
+	_ = postResp.Body.Close()
 }

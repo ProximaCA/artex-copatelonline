@@ -34,7 +34,7 @@ func (s *Store) ExportRCIBundle(targetURL, explicitProject string) (RCIBundle, e
 						label = "tool_call"
 					}
 					fmt.Fprintf(&extra, "- `%s` (%s, hits=%d): %s\n",
-						sanitizeMarkdownInline(sanitizeLessonIdentifier(l.ID, 16), 16),
+						sanitizeMarkdownCode(sanitizeLessonIdentifier(l.ID, 16), 16),
 						sanitizeMarkdownInline(label, 48),
 						l.Hits,
 						sanitizeMarkdownInline(redactSensitiveText(l.CorrectUsage, 200), 200))
@@ -128,14 +128,14 @@ func FormatRCIBundle(pm ProjectMemory) RCIBundle {
 		}
 		epLabel := "[redacted-endpoint]"
 		if cleanEP, ok := sanitizeRCIEndpoint(f.Endpoint); ok {
-			epLabel = sanitizeMarkdownInline(cleanEP, 128)
+			epLabel = sanitizeMarkdownCode(cleanEP, 128)
 		}
 		_, _ = fmt.Fprintf(&md, "- **%s** [`%s` · `%s`] `%s` — %s\n",
 			sanitizeMarkdownInline(f.ID, 16),
-			strings.ToUpper(sanitizeMarkdownInline(f.Severity, 16)),
-			sanitizeMarkdownInline(f.Category, 48),
+			strings.ToUpper(sanitizeMarkdownCode(f.Severity, 16)),
+			sanitizeMarkdownCode(f.Category, 48),
 			epLabel,
-			redactSensitiveText(f.Summary, 240),
+			sanitizeMarkdownInline(redactSensitiveText(f.Summary, 240), 240),
 		)
 		shownFindings++
 		if shownFindings >= 8 {
@@ -150,16 +150,16 @@ func FormatRCIBundle(pm ProjectMemory) RCIBundle {
 			}
 			_, _ = fmt.Fprintf(&md, "- **%s** (`%s`, score=`%.2f`): %s\n",
 				sanitizeMarkdownInline(c.ID, 16),
-				sanitizeMarkdownInline(c.Rule, 48),
+				sanitizeMarkdownCode(c.Rule, 48),
 				c.PriorityScore,
-				redactSensitiveText(c.Hypothesis, 280),
+				sanitizeMarkdownInline(redactSensitiveText(c.Hypothesis, 280), 280),
 			)
 		}
 	}
 	if latestCon != nil {
 		_, _ = fmt.Fprintf(&md, "\n## Colony Consensus (`pheromone=%.3f`)\n- %s\n",
 			latestCon.PheromoneScore,
-			redactSensitiveText(latestCon.SharedHypothesis, 320),
+			sanitizeMarkdownInline(redactSensitiveText(latestCon.SharedHypothesis, 320), 320),
 		)
 	}
 	md.WriteString("\n## Mandatory CI & Zero-Bloat Gates\n")

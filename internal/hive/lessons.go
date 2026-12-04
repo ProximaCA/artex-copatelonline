@@ -334,12 +334,12 @@ func renderLessonsMarkdown(lessons []AgentLesson) string {
 		if scope == "" {
 			scope = "tool_call"
 		}
-		tag := sanitizeMarkdownInline(scope, 32)
+		tag := sanitizeMarkdownCode(scope, 32)
 		if tool := sanitizeLessonIdentifier(l.Tool, 64); tool != "" {
-			tag += " / " + sanitizeMarkdownInline(tool, 64)
+			tag += " / " + sanitizeMarkdownCode(tool, 64)
 		}
 		if errCode := strings.ToUpper(sanitizeLessonIdentifier(l.ErrorCode, 48)); errCode != "" {
-			tag += " / " + sanitizeMarkdownInline(errCode, 48)
+			tag += " / " + sanitizeMarkdownCode(errCode, 48)
 		}
 		fmt.Fprintf(&b, "- **%s** (`%s`, hits=%d): avoid _%s_ -> **%s**\n",
 			sanitizeMarkdownInline(sanitizeLessonIdentifier(l.ID, 16), 16), tag, l.Hits,

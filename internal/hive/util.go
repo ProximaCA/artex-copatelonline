@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
@@ -294,12 +295,23 @@ func round3(v float64) float64 {
 	return math.Round(v*1000.0) / 1000.0
 }
 
+var markdownInlineReplacer = strings.NewReplacer(
+	"`", "'",
+	"\\", `\\`,
+	"<", "&lt;",
+	">", "&gt;",
+	"*", `\*`,
+	"_", `\_`,
+	"[", `\[`,
+	"]", `\]`,
+)
+
 func sanitizeSingleLine(s string, maxBytes int) string {
 	clean := strings.Map(func(r rune) rune {
-		if r == '\r' || r == '\n' || r == '\t' {
+		if r == '\r' || r == '\n' || r == '\t' || r == '\u0085' || r == '\u2028' || r == '\u2029' {
 			return ' '
 		}
-		if r < 0x20 || r == 0x7f {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || unicode.Is(unicode.Cf, r) {
 			return -1
 		}
 		return r
@@ -307,8 +319,12 @@ func sanitizeSingleLine(s string, maxBytes int) string {
 	return truncateUTF8(strings.Join(strings.Fields(clean), " "), maxBytes)
 }
 
-func sanitizeMarkdownInline(s string, maxBytes int) string {
+func sanitizeMarkdownCode(s string, maxBytes int) string {
 	return strings.ReplaceAll(sanitizeSingleLine(s, maxBytes), "`", "'")
+}
+
+func sanitizeMarkdownInline(s string, maxBytes int) string {
+	return markdownInlineReplacer.Replace(sanitizeSingleLine(s, maxBytes))
 }
 
 func truncateUTF8(s string, maxBytes int) string {

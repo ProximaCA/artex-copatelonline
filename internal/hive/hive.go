@@ -1494,10 +1494,10 @@ func writeFileAtomic(targetPath string, content []byte) error {
 func renderContextMarkdown(pm *ProjectMemory) string {
 	var b strings.Builder
 	_, _ = fmt.Fprintf(&b, "# Project Context: %s\n\n", sanitizeMarkdownInline(pm.ProjectSlug, 64))
-	if cleanTarget := sanitizeMarkdownInline(pm.TargetURL, 512); cleanTarget != "" {
+	if cleanTarget := sanitizeMarkdownCode(pm.TargetURL, 512); cleanTarget != "" {
 		_, _ = fmt.Fprintf(&b, "- **Target**: `%s`\n", cleanTarget)
 	}
-	_, _ = fmt.Fprintf(&b, "- **Updated**: `%s`\n", sanitizeMarkdownInline(pm.UpdatedUTC, 64))
+	_, _ = fmt.Fprintf(&b, "- **Updated**: `%s`\n", sanitizeMarkdownCode(pm.UpdatedUTC, 64))
 	_, _ = fmt.Fprintf(&b, "- **Signals**: `%d` low · `%d` medium (`%d` unexpanded) · `%d` high/critical · `%d` pending chains · `%d` sibling leads\n\n",
 		pm.Stats.LowCount, pm.Stats.MediumCount, pm.Stats.UnexpandedMediums, pm.Stats.HighCriticalCount, pm.Stats.PendingChains, pm.Stats.PendingLeads)
 
@@ -1507,8 +1507,8 @@ func renderContextMarkdown(pm *ProjectMemory) string {
 			_, _ = fmt.Fprintf(&b, "- **[%s] %s** (`%s`, sources: `%s`, score=`%.2f`): %s\n",
 				strings.ToUpper(sanitizeMarkdownInline(c.Status, 32)),
 				sanitizeMarkdownInline(c.ID, 32),
-				sanitizeMarkdownInline(c.Title, 160),
-				sanitizeMarkdownInline(strings.Join(c.SourceFindings, "+"), 128),
+				sanitizeMarkdownCode(c.Title, 160),
+				sanitizeMarkdownCode(strings.Join(c.SourceFindings, "+"), 128),
 				c.PriorityScore,
 				sanitizeMarkdownInline(c.Hypothesis, maxTextBytes),
 			)
@@ -1522,7 +1522,7 @@ func renderContextMarkdown(pm *ProjectMemory) string {
 			_, _ = fmt.Fprintf(&b, "- **[%s] %s** (`%s`): %s\n",
 				strings.ToUpper(sanitizeMarkdownInline(l.Status, 32)),
 				sanitizeMarkdownInline(l.ID, 32),
-				sanitizeMarkdownInline(l.SuggestedPath, 256),
+				sanitizeMarkdownCode(l.SuggestedPath, 256),
 				sanitizeMarkdownInline(l.Rationale, maxTextBytes),
 			)
 		}
@@ -1534,10 +1534,10 @@ func renderContextMarkdown(pm *ProjectMemory) string {
 		for _, f := range pm.Findings {
 			_, _ = fmt.Fprintf(&b, "- **%s** [`%s` · `%s` · `%s`] `%s` — %s\n",
 				sanitizeMarkdownInline(f.ID, 32),
-				strings.ToUpper(sanitizeMarkdownInline(f.Severity, 16)),
-				sanitizeMarkdownInline(f.Category, 48),
-				sanitizeMarkdownInline(f.Layer, 32),
-				sanitizeMarkdownInline(f.Endpoint, 256),
+				strings.ToUpper(sanitizeMarkdownCode(f.Severity, 16)),
+				sanitizeMarkdownCode(f.Category, 48),
+				sanitizeMarkdownCode(f.Layer, 32),
+				sanitizeMarkdownCode(f.Endpoint, 256),
 				sanitizeMarkdownInline(f.Summary, maxTextBytes),
 			)
 		}
@@ -1553,7 +1553,7 @@ func renderContextMarkdown(pm *ProjectMemory) string {
 			)
 			for _, sl := range con.RoleSlices {
 				_, _ = fmt.Fprintf(&b, "  - `%s` (%s): %s\n",
-					sanitizeMarkdownInline(sl.Role, 32),
+					sanitizeMarkdownCode(sl.Role, 32),
 					sanitizeMarkdownInline(sl.ModelTier, 32),
 					sanitizeMarkdownInline(sl.Directive, maxTextBytes+128),
 				)

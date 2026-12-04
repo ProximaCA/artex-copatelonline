@@ -337,3 +337,23 @@ func TestCanonicalLessonFixHandlesARTEXDispatchFailed(t *testing.T) {
 		t.Fatalf("expected canonical ARTEX fallback fix for ARTEX_DISPATCH_FAILED, got %q", fix)
 	}
 }
+
+func TestSanitizeSingleLineAndMarkdownInlineNeutralizeUnicodeAndHTML(t *testing.T) {
+	single := sanitizeSingleLine("line1\u2028line2\u2029line3\u0085\u0080\u009f\u202ebidi\u2066iso\u2069ok", 256)
+	if single != "line1 line2 line3 bidiisook" {
+		t.Fatalf("unexpected sanitizeSingleLine result: %q", single)
+	}
+	if strings.ContainsAny(single, "\u2028\u2029\u0085\u0080\u009f\u202e\u2066\u2069") {
+		t.Fatalf("expected unicode line separators, C1, and bidi controls removed, got %q", single)
+	}
+
+	md := sanitizeMarkdownInline("break **bold** _emph_ [link](x) <!-- comment --> <script> `code` \\<tag>", 256)
+	for _, raw := range []string{"**bold**", "_emph_", "[link](x)", "<!--", "<script>", "`code`", "<tag>"} {
+		if strings.Contains(md, raw) {
+			t.Fatalf("expected markdown/HTML injection %q neutralized, got %q", raw, md)
+		}
+	}
+	if !strings.Contains(md, `\[link\](x)`) || !strings.Contains(md, "&lt;!-- comment --&gt;") || !strings.Contains(md, "&lt;script&gt;") {
+		t.Fatalf("expected escaped markdown tokens in %q", md)
+	}
+}

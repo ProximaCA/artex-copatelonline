@@ -277,11 +277,12 @@ func TestDeployReverseProxyTemplatesAndHeaders(t *testing.T) {
 	serviceRaw := string(serviceBytes)
 	nginxRaw := string(nginxBytes)
 
+	idxProjects := strings.Index(serviceRaw, "Environment=COPATEL_PROJECTS_DIR=/var/lib/copatel/projects")
 	idxAllowed := strings.Index(serviceRaw, "Environment=COPATEL_ALLOWED_HOSTS=copatel.example.com")
 	idxTrust := strings.Index(serviceRaw, "Environment=COPATEL_TRUST_PROXY=1")
 	idxEnvFile := strings.Index(serviceRaw, "EnvironmentFile=-/etc/copatel/copatel.env")
-	if idxAllowed < 0 || idxTrust < 0 || idxEnvFile < 0 || idxAllowed > idxEnvFile || idxTrust > idxEnvFile {
-		t.Fatalf("expected COPATEL_ALLOWED_HOSTS and COPATEL_TRUST_PROXY=1 defaults before EnvironmentFile in deploy/copatel.service:\n%s", serviceRaw)
+	if idxProjects < 0 || idxAllowed < 0 || idxTrust < 0 || idxEnvFile < 0 || idxProjects > idxEnvFile || idxAllowed > idxEnvFile || idxTrust > idxEnvFile {
+		t.Fatalf("expected COPATEL_PROJECTS_DIR, COPATEL_ALLOWED_HOSTS, and COPATEL_TRUST_PROXY=1 defaults before EnvironmentFile in deploy/copatel.service:\n%s", serviceRaw)
 	}
 	if !strings.Contains(nginxRaw, "proxy_set_header Host $http_host;") || !strings.Contains(nginxRaw, "proxy_set_header X-Real-IP $remote_addr;") {
 		t.Fatalf("expected deploy/nginx.conf to forward Host $http_host and X-Real-IP:\n%s", nginxRaw)

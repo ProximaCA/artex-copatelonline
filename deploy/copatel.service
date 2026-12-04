@@ -9,6 +9,7 @@ DynamicUser=yes
 StateDirectory=copatel
 WorkingDirectory=/var/lib/copatel
 Environment=COPATEL_TELEMETRY_FILE=/var/lib/copatel/telemetry.jsonl
+Environment=COPATEL_PROJECTS_DIR=/var/lib/copatel/projects
 Environment=COPATEL_ALLOWED_HOSTS=copatel.example.com
 Environment=COPATEL_TRUST_PROXY=1
 EnvironmentFile=-/etc/copatel/copatel.env

@@ -160,6 +160,7 @@ func (e *Engine) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/projects/record", e.handleProjectRecord)
 	mux.HandleFunc("POST /api/v1/projects/finish-check", e.handleProjectFinishCheck)
 	mux.HandleFunc("POST /api/v1/projects/brainstorm", e.handleProjectBrainstorm)
+	mux.HandleFunc("POST /api/v1/projects/rci", e.handleProjectRCI)
 	return e.allowedHostGuard(mux)
 }
 
@@ -727,6 +728,60 @@ func (e *Engine) handleProjectBrainstorm(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, http.StatusOK, bar)
+}
+
+func (e *Engine) handleProjectRCI(w http.ResponseWriter, r *http.Request) {
+	if code, msg := e.checkJSONPostGuard(r); code != 0 {
+		writeDetailError(w, code, apperr.FromHTTPGuard(code, msg))
+		return
+	}
+	if !e.authorizedProjectAccess(r) {
+		writeDetailError(w, http.StatusUnauthorized, apperr.FromHTTPGuard(http.StatusUnauthorized, "admin token required"))
+		return
+	}
+	var req struct {
+		Project   string `json:"project"`
+		ProjectID string `json:"project_id"`
+		TargetURL string `json:"target_url"`
+		Target    string `json:"target"`
+		URL       string `json:"url"`
+		SessionID string `json:"session_id"`
+		ID        string `json:"id"`
+	}
+	if err := decodeBoundedJSON(w, r, &req); err != nil {
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidJSON, "invalid JSON payload: "+err.Error(), "", false))
+		return
+	}
+	rawTarget := strings.TrimSpace(req.TargetURL)
+	if rawTarget == "" {
+		rawTarget = strings.TrimSpace(req.Target)
+	}
+	if rawTarget == "" {
+		rawTarget = strings.TrimSpace(req.URL)
+	}
+	rawProj := strings.TrimSpace(req.Project)
+	if rawProj == "" {
+		rawProj = strings.TrimSpace(req.ProjectID)
+	}
+	rawSID := strings.TrimSpace(req.SessionID)
+	if rawSID == "" {
+		rawSID = strings.TrimSpace(req.ID)
+	}
+	targetURL, proj := e.resolveProjectTarget(rawTarget, rawProj, rawSID)
+	if targetURL == "" && proj == "" {
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeMissingTargetURL, "session_id, target_url, or project is required", "", false))
+		return
+	}
+	bundle, err := e.hive.ExportRCIBundle(targetURL, proj)
+	if err != nil {
+		if errors.Is(err, hive.ErrProjectNotFound) {
+			writeDetailError(w, http.StatusNotFound, apperr.New(apperr.CodeProjectNotFound, err.Error(), "Record engineering improvement signals first.", false))
+			return
+		}
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
+		return
+	}
+	writeJSON(w, http.StatusOK, bundle)
 }
 
 func (e *Engine) checkJSONPostGuard(r *http.Request) (int, string) {

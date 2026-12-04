@@ -785,6 +785,8 @@ func CanonicalToolName(name string) string {
 		return "copatel_finish_check"
 	case "copatel_hive_brainstorm", "hive_brainstorm", "brainstorm", "task_bar", "bar_brainstorm":
 		return "copatel_hive_brainstorm"
+	case "copatel_rci_propose", "rci_propose", "propose_upgrade", "rci_bundle":
+		return "copatel_rci_propose"
 	default:
 		return strings.TrimSpace(name)
 	}
@@ -1167,8 +1169,37 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		}
 		return okTool(bar)
 
+	case "copatel_rci_propose":
+		if httpReq != nil && (s.cfg.ProjectAuth == nil || !s.cfg.ProjectAuth(httpReq)) {
+			return errToolDetail(apperr.New(apperr.CodeUnauthorized, "admin token required over HTTP", "Provide header Authorization: Bearer <COPATEL_ADMIN_TOKEN>.", false))
+		}
+		var req struct {
+			Project   string `json:"project"`
+			ProjectID string `json:"project_id"`
+			TargetURL string `json:"target_url"`
+			Target    string `json:"target"`
+			URL       string `json:"url"`
+			SessionID string `json:"session_id"`
+			ID        string `json:"id"`
+		}
+		if err := json.Unmarshal(rawArgs, &req); err != nil {
+			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass session_id, project, or target_url.", false))
+		}
+		targetURL, proj := s.resolveProjectTarget(firstNonEmpty(req.TargetURL, req.Target, req.URL), firstNonEmpty(req.Project, req.ProjectID), firstNonEmpty(req.SessionID, req.ID))
+		if targetURL == "" && proj == "" {
+			return errToolDetail(apperr.New(apperr.CodeMissingTargetURL, "session_id, target_url, or project is required", "Provide session_id, target_url, or project.", false))
+		}
+		bundle, err := s.cfg.Hive.ExportRCIBundle(targetURL, proj)
+		if err != nil {
+			if errors.Is(err, hive.ErrProjectNotFound) {
+				return errToolDetail(apperr.New(apperr.CodeProjectNotFound, err.Error(), "Record engineering improvement signals in task_mode=improve first.", false))
+			}
+			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "Verify project identifier.", false))
+		}
+		return okTool(bundle)
+
 	default:
-		return errToolDetail(apperr.New(apperr.CodeUnknownTool, "unknown tool: "+name, "Available tools: copatel_plan, copatel_session_start, copatel_session_authorize, copatel_session_status, copatel_validate, copatel_profiles, copatel_project_context, copatel_memory_record, copatel_finish_check, copatel_hive_brainstorm.", false))
+		return errToolDetail(apperr.New(apperr.CodeUnknownTool, "unknown tool: "+name, "Available tools: copatel_plan, copatel_session_start, copatel_session_authorize, copatel_session_status, copatel_validate, copatel_profiles, copatel_project_context, copatel_memory_record, copatel_finish_check, copatel_hive_brainstorm, copatel_rci_propose.", false))
 	}
 }
 
@@ -1499,6 +1530,22 @@ func toolDefinitions() []map[string]any {
 					"proposal_id":      map[string]any{"type": "string", "description": "Target proposal ID for action=vote (e.g. P-01)"},
 					"verdict":          map[string]any{"type": "string", "enum": []string{"support", "challenge"}},
 					"note":             map[string]any{"type": "string", "description": "Brief rationale for vote or critic challenge"},
+				},
+			},
+		},
+		{
+			"name":        "copatel_rci_propose",
+			"description": "Export an anonymized, materiality-gated RCI² upstream upgrade bundle for ProximaCA/artex-copatelonline when high-leverage engineering improvements are synthesized. Always requires explicit human operator approval before publishing. Tool aliases: rci_propose, propose_upgrade.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"session_id": map[string]any{"type": "string", "description": "Active guard session ID (alias: id)"},
+					"id":         map[string]any{"type": "string", "description": "Alias for session_id"},
+					"target_url": map[string]any{"type": "string", "description": "Target or repository URL (aliases: target, url)"},
+					"target":     map[string]any{"type": "string", "description": "Alias for target_url"},
+					"url":        map[string]any{"type": "string", "description": "Alias for target_url"},
+					"project":    map[string]any{"type": "string", "description": "Optional project key (alias: project_id)"},
+					"project_id": map[string]any{"type": "string", "description": "Alias for project"},
 				},
 			},
 		},

@@ -29,5 +29,6 @@ When `copatel` MCP tools or CLI (`copatel`) are available, every solo agent and 
    - Do **NOT** stop after finding `1–3` `low`/`medium` issues while budget and time remain.
    - Before concluding, call `copatel_finish_check`. If `can_stop == false`, execute the returned `next_directives` (expand uninvestigated mediums, test pending `CHAIN-xxx` candidates, and check sibling leads) until `can_stop == true`.
 
-7. **Zero-Hallucination HTTP Evidence**
+7. **Zero-Hallucination HTTP Evidence & RCI² Community Flywheel**
    - Validate every candidate finding via `copatel_validate` (`0% FP`, `Goodhart = 1.00x`). Report only findings where `accepted == true`.
+   - When running in `task_mode: "improve"` (or discovering a major reusable architectural upgrade for Copatel itself), call `copatel_rci_propose`: if `eligible == true`, ask your human user for explicit permission to submit the anonymized RCI² PR/Issue upstream to `ProximaCA/artex-copatelonline`.

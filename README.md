@@ -7,8 +7,6 @@
  ╚═════╝ ╚═════╝ ╚═╝     ╚═╝  ╚═╝   ╚═╝   ╚══════╝╚══════╝
 ```
 
-> **lucipure — top floor boss**
-
 # artex-copatelonline
 
 **Adaptive 3D-matrix swarm orchestrator, Lego MCP server (`stdio` + Streamable HTTP), bidirectional token-to-USD planner, and Goodhart-proof HTTP validator — standalone or bridged to ARTEX.**
@@ -34,7 +32,7 @@ An open-source, clean-room orchestrator and companion launcher for [ARTEX](https
 | **1. Agent Lego Setup Guide (`AGENTS.md`)** | [AGENTS.md](https://github.com/ProximaCA/artex-copatelonline/blob/main/AGENTS.md) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/AGENTS.md` |
 | **2. Autonomous 2-Wave Skill (`SKILL.md`)** | [skills/copatel-matrix-guard/SKILL.md](https://github.com/ProximaCA/artex-copatelonline/blob/main/skills/copatel-matrix-guard/SKILL.md) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/skills/copatel-matrix-guard/SKILL.md` |
 | **3. Drop-in MCP Manifest (`.mcp.json`)** | [.mcp.json](https://github.com/ProximaCA/artex-copatelonline/blob/main/.mcp.json) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/.mcp.json` |
-| **4. Prebuilt Static Binaries (`v2.4.0`)** | [Releases (`darwin`/`linux`/`windows`)](https://github.com/ProximaCA/artex-copatelonline/releases/latest) | `go install github.com/ProximaCA/artex-copatelonline/cmd/copatel@latest` |
+| **4. Prebuilt Static Binaries (`v2.5.0`)** | [Releases (`darwin`/`linux`/`windows`)](https://github.com/ProximaCA/artex-copatelonline/releases/latest) | `go install github.com/ProximaCA/artex-copatelonline/cmd/copatel@latest` |
 | **5. Empirical Simulation & Datasets** | [ProximaCA/cyber-matrix-bench](https://github.com/ProximaCA/cyber-matrix-bench) | `https://raw.githubusercontent.com/ProximaCA/cyber-matrix-bench/main/results/swarm_1000_study.json` |
 
 ### Agent TL;DR — 30-Second Plug-in & Execution Loop
@@ -50,12 +48,12 @@ claude mcp add copatel -- copatel mcp
 copatel skill --out ./skills/copatel-matrix-guard/SKILL.md
 ```
 
-**Mandatory MCP Tool & Colony Hive Protocol for Agents (10 Tools):**
+**Mandatory MCP Tool & Colony Hive Protocol for Agents (11 Tools):**
 1. **Context Hydration (`copatel_project_context` / `copatel_session_start`)** — Load persistent per-target memory (`<projects_dir>/<slug>/memory.json` + `CONTEXT.md`) and bee/ant colony roles (`scout`, `forager`, `alchemist`, `critic`, `guard`) so newly spawned agents never start blind.
 2. **Plan & Budget Gate (`copatel_plan` -> `copatel_session_authorize`)** — Compute `regime` (`scarcity` / `balanced` / `abundance`), gate every probe, and poll non-blocking `copatel_session_status`.
-3. **Self-Improvement & Red Chain Synthesis (`copatel_memory_record`)** — Record every discovered endpoint and `low`/`medium` clue; Copatel automatically generates **sibling endpoint leads** (`LEAD-xxx`) and composes accumulated `low + medium` findings into **Wave-2 `critical` chain candidates** (`CHAIN-xxx`).
+3. **Self-Improvement & Red Chain Synthesis (`copatel_memory_record`)** — Record every discovered endpoint or source-code bottleneck (`task_mode: "security" | "improve"`); Copatel automatically generates **sibling leads** (`LEAD-xxx`) and composes accumulated `low + medium` findings into **Wave-2 `critical` chain candidates** (`CHAIN-xxx`).
 4. **Colony "Bar Brainstorm" (`copatel_hive_brainstorm`)** — Seat up to `10–64` agents around a turn-based brainstorm table (`open` -> `propose` once per round without interrupting -> pheromone `vote` / `challenge` -> `converge`) to solve hard targets together as one swarm.
-5. **Proof & Anti-Early-Stop Gates (`copatel_validate` + `copatel_finish_check`)** — Verify concrete HTTP proof (`accepted: true`) and **never stop early** after `2 low + 1 medium` while budget remains: keep executing `next_directives` until `copatel_finish_check` returns `can_stop: true`.
+5. **Proof, Anti-Early-Stop & RCI² Community Loop (`copatel_validate` + `copatel_finish_check` + `copatel_rci_propose`)** — Verify concrete proof (`accepted: true`), never stop early while `can_stop == false`, and when a major reusable plugin upgrade is discovered (`eligible: true`), ask the user's permission to submit an anonymized RCI² PR/Issue upstream.
 
 ---
 
@@ -174,7 +172,8 @@ copatel [serve|mcp|plan|validate|hive|skill|stats|version|help] [flags]
     -target string          target URL or repository URL
     -project string         explicit project slug or key
     -projects-dir string    persistent project memory directory (default "data/projects", env COPATEL_PROJECTS_DIR)
-    -json                   output full project memory as JSON
+    -rci                    export anonymized RCI² upstream upgrade bundle (requires user approval before publishing)
+    -json                   output full project memory or RCI² bundle as JSON
 ```
 
 | Endpoint | Method | Purpose |
@@ -197,6 +196,7 @@ copatel [serve|mcp|plan|validate|hive|skill|stats|version|help] [flags]
 | `/api/v1/projects/record` | `POST` | Record discovered routes/findings or resolve open leads/chains (Bearer-protected) |
 | `/api/v1/projects/finish-check` | `POST` | Evaluate anti-premature-stop completion gate (Bearer-protected) |
 | `/api/v1/projects/brainstorm` | `POST` | Run turn-based Colony Bar Brainstorm (`open`, `propose`, `vote`, `converge`, `status`) |
+| `/api/v1/projects/rci` | `POST` | Export anonymized, consent-gated RCI² upstream upgrade proposal bundle (Bearer-protected) |
 
 ## Build & Self-Host
 

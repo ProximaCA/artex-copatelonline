@@ -317,6 +317,22 @@ type FinishVerdict struct {
 	Stats           ProjectStats `json:"stats"`
 }
 
+// RCIBundle packages an anonymized, consent-gated upstream upgrade proposal for ProximaCA/artex-copatelonline.
+type RCIBundle struct {
+	Eligible             bool     `json:"eligible"`
+	RequiresUserApproval bool     `json:"requires_user_approval"`
+	TargetRepo           string   `json:"target_repo"`
+	ProjectSlug          string   `json:"project_slug"`
+	TaskMode             string   `json:"task_mode"`
+	Reason               string   `json:"reason"`
+	PheromoneScore       float64  `json:"pheromone_score,omitempty"`
+	Title                string   `json:"title,omitempty"`
+	MarkdownBody         string   `json:"markdown_body,omitempty"`
+	VerificationGates    []string `json:"verification_gates"`
+	ConsentPrompt        string   `json:"consent_prompt"`
+	SubmitGuide          string   `json:"submit_guide"`
+}
+
 // BrainstormInput parameterizes operations on the multi-agent Bar Brainstorm board.
 type BrainstormInput struct {
 	Project        string   `json:"project"`
@@ -1018,7 +1034,165 @@ func (s *Store) MarkEndpointVerified(targetURL string) error {
 	return errors.Join(persistErrs...)
 }
 
-// EvaluateFinishGate checks whether an agent/swarm may stop or must keep investigating unchained mediums and sibling leads.
+// ExportRCIBundle builds a privacy-scrubbed, consent-gated upstream RCI² upgrade proposal from existing project memory without mutating state.
+func (s *Store) ExportRCIBundle(targetURL, explicitProject string) (RCIBundle, error) {
+	pm, err := s.LoadExisting(targetURL, explicitProject)
+	if err != nil {
+		return RCIBundle{}, err
+	}
+	return FormatRCIBundle(pm), nil
+}
+
+// FormatRCIBundle evaluates materiality and formats a privacy-scrubbed upstream RCI² proposal from pm.
+func FormatRCIBundle(pm ProjectMemory) RCIBundle {
+	gates := []string{
+		"test -z \"$(gofmt -l .)\"",
+		"go vet ./...",
+		"golangci-lint run (0 issues)",
+		"go test -race -count=2 ./...",
+		"zero external dependencies in go.mod",
+	}
+	mode := pm.EffectiveMode()
+	bundle := RCIBundle{
+		Eligible:             false,
+		RequiresUserApproval: true,
+		TargetRepo:           "ProximaCA/artex-copatelonline",
+		ProjectSlug:          pm.ProjectSlug,
+		TaskMode:             mode,
+		VerificationGates:    gates,
+		ConsentPrompt:        "Ask the human user for explicit confirmation before publishing this anonymized RCI² proposal or PR to ProximaCA/artex-copatelonline.",
+		SubmitGuide:          "Write markdown_body to rci_proposal.md, obtain explicit user approval, then run: gh issue create --repo ProximaCA/artex-copatelonline --title \"[RCI²] <title>\" --body-file rci_proposal.md",
+	}
+
+	var engChains []ChainCandidate
+	for _, c := range pm.Chains {
+		if c.Rule == "perf_architecture_upgrade" || c.Rule == "cross_module_dx_upgrade" || (mode == ModeImprove && c.Rule == "colony_consensus") {
+			engChains = append(engChains, c)
+		}
+	}
+	verifiedEngCount := 0
+	for _, f := range pm.Findings {
+		if f.Verified && isEngineeringCategory(f.Category) {
+			verifiedEngCount++
+		}
+	}
+	var latestCon *ConsensusDecision
+	for i := len(pm.Brainstorms) - 1; i >= 0; i-- {
+		if pm.Brainstorms[i].Consensus != nil {
+			latestCon = pm.Brainstorms[i].Consensus
+			break
+		}
+	}
+	conScore := 0.0
+	if latestCon != nil {
+		conScore = latestCon.PheromoneScore
+	}
+	bundle.PheromoneScore = conScore
+
+	if mode != ModeImprove && len(engChains) == 0 {
+		bundle.Reason = "project_not_in_improve_mode"
+		return bundle
+	}
+	if len(engChains) == 0 && verifiedEngCount < 2 && (latestCon == nil || conScore < 1.5) {
+		bundle.Reason = "insufficient_high_leverage_engineering_evidence"
+		return bundle
+	}
+
+	headline := "Architectural & Ergonomics Self-Improvement"
+	if latestCon != nil && strings.TrimSpace(latestCon.SharedHypothesis) != "" {
+		headline = redactSensitiveText(latestCon.SharedHypothesis, 110)
+	} else if len(engChains) > 0 {
+		headline = redactSensitiveText(engChains[0].Title, 110)
+	}
+	bundle.Eligible = true
+	bundle.Reason = "high_leverage_rci_upgrade_ready"
+	bundle.Title = "[RCI²] " + headline
+
+	var md strings.Builder
+	md.WriteString("## RCI² Empirical Bottleneck Signals (Anonymized)\n")
+	shownFindings := 0
+	for _, f := range pm.Findings {
+		if !isEngineeringCategory(f.Category) && mode != ModeImprove {
+			continue
+		}
+		epLabel := "[redacted-endpoint]"
+		if isSourceCodePath(f.Endpoint) {
+			epLabel = sanitizeMarkdownInline(f.Endpoint, 128)
+		}
+		_, _ = fmt.Fprintf(&md, "- **%s** [`%s` · `%s`] `%s` — %s\n",
+			sanitizeMarkdownInline(f.ID, 16),
+			strings.ToUpper(sanitizeMarkdownInline(f.Severity, 16)),
+			sanitizeMarkdownInline(f.Category, 48),
+			epLabel,
+			redactSensitiveText(f.Summary, 240),
+		)
+		shownFindings++
+		if shownFindings >= 8 {
+			break
+		}
+	}
+	if len(engChains) > 0 {
+		md.WriteString("\n## Synthesized Upgrade Chains\n")
+		for i, c := range engChains {
+			if i >= 5 {
+				break
+			}
+			_, _ = fmt.Fprintf(&md, "- **%s** (`%s`, score=`%.2f`): %s\n",
+				sanitizeMarkdownInline(c.ID, 16),
+				sanitizeMarkdownInline(c.Rule, 48),
+				c.PriorityScore,
+				redactSensitiveText(c.Hypothesis, 280),
+			)
+		}
+	}
+	if latestCon != nil {
+		_, _ = fmt.Fprintf(&md, "\n## Colony Consensus (`pheromone=%.3f`)\n- %s\n",
+			latestCon.PheromoneScore,
+			redactSensitiveText(latestCon.SharedHypothesis, 320),
+		)
+	}
+	md.WriteString("\n## Mandatory CI & Zero-Bloat Gates\n")
+	for _, g := range gates {
+		_, _ = fmt.Fprintf(&md, "- [ ] `%s`\n", g)
+	}
+	bundle.MarkdownBody = md.String()
+	return bundle
+}
+
+func redactSensitiveText(s string, maxBytes int) string {
+	clean := sanitizeMarkdownInline(s, maxBytes*2)
+	words := strings.Fields(clean)
+	redactNext := false
+	for i, w := range words {
+		if redactNext {
+			words[i] = "[redacted-secret]"
+			redactNext = false
+			continue
+		}
+		trimmedToken := strings.Trim(w, ".,;:()[]{}'\"")
+		lw := strings.ToLower(trimmedToken)
+		switch {
+		case lw == "bearer" || lw == "authorization:":
+			words[i] = "[redacted-secret]"
+			redactNext = true
+		case strings.HasPrefix(lw, "http://") || strings.HasPrefix(lw, "https://"):
+			if !strings.HasPrefix(lw, "https://github.com/proximaca/artex-copatelonline") {
+				words[i] = "[redacted-url]"
+			}
+		case strings.HasPrefix(trimmedToken, "/") && len(trimmedToken) > 1 && !isSourceCodePath(trimmedToken):
+			words[i] = "[redacted-endpoint]"
+		case strings.Contains(lw, "@") && strings.Contains(lw, "."):
+			words[i] = "[redacted-email]"
+		case strings.HasPrefix(lw, "sk-") || strings.HasPrefix(lw, "ghp_") || strings.HasPrefix(lw, "gho_") ||
+			strings.HasPrefix(lw, "github_pat_") || strings.HasPrefix(lw, "aiza") || strings.HasPrefix(lw, "eyj") ||
+			strings.Contains(lw, "token=") || strings.Contains(lw, "secret=") || strings.Contains(lw, "password=") || strings.Contains(lw, "apikey="):
+			words[i] = "[redacted-secret]"
+		}
+	}
+	return truncateUTF8(strings.Join(words, " "), maxBytes)
+}
+
+// EvaluateFinishGate checks whether an agent/swarm may stop or must continue investigating unchained mediums and sibling leads.
 func (s *Store) EvaluateFinishGate(targetURL, explicitProject string, budget SessionBudgetState) (FinishVerdict, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

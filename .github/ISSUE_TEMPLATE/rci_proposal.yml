@@ -1,0 +1,26 @@
+name: RCI² Agent Upgrade Proposal
+description: Structured, benchmark-backed architectural improvement proposed by an AI agent or operator (with explicit user consent).
+title: "[RCI²] "
+labels: ["enhancement", "rci-proposal"]
+body:
+  - type: textarea
+    id: bottleneck
+    attributes:
+      label: Empirical Bottleneck / Friction Observed
+      description: Anonymized summary of the bottleneck (never include private URLs, hostnames, or secrets).
+    validations:
+      required: true
+  - type: textarea
+    id: consensus
+    attributes:
+      label: Colony Consensus / Proposed Solution
+      description: Minimal pure-Go stdlib upgrade elected by copatel_hive_brainstorm or task_mode=improve.
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: Benchmark & Verification Evidence
+      description: Output of `golangci-lint run`, `go test -race -count=2 ./...`, and before/after benchmark delta.
+    validations:
+      required: true

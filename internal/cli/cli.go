@@ -362,7 +362,8 @@ func runHive(args []string, stdout, stderr io.Writer) error {
 	target := fs.String("target", "", "target URL or repository URL")
 	project := fs.String("project", "", "explicit project slug or key")
 	projectsDir := fs.String("projects-dir", envOrDefault("COPATEL_PROJECTS_DIR", "data/projects"), "directory containing persistent project memory folders")
-	asJSON := fs.Bool("json", false, "output full project memory as JSON")
+	exportRCI := fs.Bool("rci", false, "export anonymized, consent-gated RCI² upstream upgrade bundle")
+	asJSON := fs.Bool("json", false, "output full project memory or RCI² bundle as JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -422,6 +423,21 @@ func runHive(args []string, stdout, stderr io.Writer) error {
 		if !found {
 			return hive.ErrProjectNotFound
 		}
+	}
+
+	if *exportRCI {
+		bundle := hive.FormatRCIBundle(pm)
+		if *asJSON {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(bundle)
+		}
+		_, _ = fmt.Fprintf(stdout, "RCI² Eligible:   %v (%s)\n", bundle.Eligible, bundle.Reason)
+		_, _ = fmt.Fprintf(stdout, "Approval Gate:   %s\n", bundle.ConsentPrompt)
+		if bundle.Eligible {
+			_, _ = fmt.Fprintf(stdout, "Title:           %s\n\n%s\n%s\n", bundle.Title, bundle.MarkdownBody, bundle.SubmitGuide)
+		}
+		return nil
 	}
 
 	if *asJSON {

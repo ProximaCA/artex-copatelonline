@@ -986,6 +986,58 @@ func TestTransactionalRollbackOnPersistFailureAcrossLoadRecordAndBrainstorm(t *t
 	}
 }
 
+func TestExportRCIBundleRedactionMaterialityAndConsentGate(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	if _, err := store.ExportRCIBundle("https://missing.example.com", ""); !errors.Is(err, ErrProjectNotFound) {
+		t.Fatalf("expected read-only ErrProjectNotFound on missing project, got %v", err)
+	}
+
+	// Security project must not qualify for upstream RCI² plugin code proposal.
+	_, _ = store.Record(RecordInput{
+		TargetURL: "https://private.corp.internal",
+		Endpoint:  "/api/v1/billing/secret",
+		Severity:  "medium",
+		Category:  "idor_read",
+		Summary:   "private finding",
+	})
+	secBundle, err := store.ExportRCIBundle("https://private.corp.internal", "")
+	if err != nil || secBundle.Eligible || !secBundle.RequiresUserApproval {
+		t.Fatalf("expected security project to be ineligible for RCI² export with RequiresUserApproval=true, got %+v (err=%v)", secBundle, err)
+	}
+
+	// Improve-mode project with verified bottlenecks exports anonymized bundle scrubbing private URLs, secrets, emails, and non-code endpoints.
+	_, _ = store.Record(RecordInput{
+		Project:  "rci-demo",
+		TaskMode: ModeImprove,
+		Endpoint: "/internal/hive/hive.go",
+		Severity: "low",
+		Category: "perf_bottleneck",
+		Summary:  "Slow write on https://secret.corp.internal by dev@corp.internal using Bearer topsecret123 and token=abc",
+		Verified: true,
+	})
+	_, _ = store.Record(RecordInput{
+		Project:  "rci-demo",
+		TaskMode: ModeImprove,
+		Endpoint: "/api/private/customer-tenant",
+		Severity: "medium",
+		Category: "domain_coupling",
+		Summary:  "Coupling with ghp_secretpat999",
+		Verified: true,
+	})
+	rci, err := store.ExportRCIBundle("", "rci-demo")
+	if err != nil || !rci.Eligible || !rci.RequiresUserApproval {
+		t.Fatalf("expected eligible RCI² bundle with mandatory user approval, got %+v (err=%v)", rci, err)
+	}
+	for _, forbidden := range []string{"secret.corp.internal", "dev@corp.internal", "topsecret123", "token=abc", "ghp_secretpat999", "customer-tenant"} {
+		if strings.Contains(rci.MarkdownBody, forbidden) || strings.Contains(rci.Title, forbidden) {
+			t.Fatalf("expected %q scrubbed from RCI² bundle, got:\n%s", forbidden, rci.MarkdownBody)
+		}
+	}
+}
+
 func BenchmarkConcurrentColonyRecordAndBrainstorm(b *testing.B) {
 	store, err := NewStore(b.TempDir())
 	if err != nil {

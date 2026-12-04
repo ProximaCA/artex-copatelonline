@@ -1,7 +1,7 @@
 FROM golang:1.26-bookworm AS build
 WORKDIR /src
 COPY . .
-ARG VERSION=v2.2.3
+ARG VERSION=v2.2.4
 RUN mkdir -p /out/data && \
     CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X main.version=${VERSION}" -o /copatel ./cmd/copatel
 

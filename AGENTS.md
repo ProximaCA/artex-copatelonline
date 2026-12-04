@@ -62,13 +62,13 @@ copatel skill --out ./skills/copatel-matrix-guard/SKILL.md
 
 Always execute tools in this order during multi-agent security assessments:
 
-1. **`copatel_plan`** — Call **first** with `target_url`, `budget_usd` (or `token_budget` with `budget_mode: "tokens"`), and `max_workers`.
+1. **`copatel_plan`** (alias: `plan`) — Call **first** with `target_url` (or `target` / `url`), `budget_usd` (or `budget`, or `token_budget` / `tokens`), and `max_workers` (or `workers`).
    - Returns `regime` (`scarcity` <= $15, `balanced` <= $100, `abundance` > $100), `recommended_workers`, `wave1_cap_usd`, `wave2_reserve_usd`, `wave1_max_item_cost_usd`, and `routine_model` / `flagship_model`.
-2. **`copatel_session_start`** — Create a stateful guard session (`session_id`). If bridged to ARTEX (`COPATEL_ARTEX_URL`), this also dispatches the scoped task automatically.
-3. **`copatel_session_authorize`** — Call **before** each expensive probe or `M3_LOGIC_CHAIN` turn.
+2. **`copatel_session_start`** (aliases: `session_start`, `start_session`) — Create a stateful guard session (`session_id`). Accepts `target_url` (or `target` / `url`) and `description` (or `objective` / `goal`). If bridged to ARTEX (`COPATEL_ARTEX_URL`), dispatches automatically; pass `"fallback_local": true` to continue standalone if ARTEX is unreachable.
+3. **`copatel_session_authorize`** (alias: `session_authorize`) — Call **before** each expensive probe or `M3_LOGIC_CHAIN` turn (`session_id` or `id`, `wave`, `cost_usd` or `cost`, `estimated_ev_usd` or `ev`).
    - Obey `allowed: false`: on `wave1_quota_exhausted_promote_to_wave2` transition to Wave 2; on `m3_circuit_breaker_tripped` stop the stalled branch and escalate the returned `HITLTicket`; on `marginal_ev_below_floor` stop early to save budget.
-4. **`copatel_validate`** — Call **before** reporting any finding. Pass raw `request_raw`, `status_code`, and `response_body`. Report only findings where `accepted == true`.
-5. **`copatel_session_status`** / **`copatel_profiles`** — Inspect live Wave-1/Wave-2 spend and model pricing at any point.
+4. **`copatel_validate`** (alias: `validate`) — Call **before** reporting any finding. Pass raw `request_raw` (or `request`), `status_code` (or `status`), and `response_body` (or `response` / `body`). Report only findings where `accepted == true`.
+5. **`copatel_session_status`** / **`copatel_profiles`** (aliases: `session_status`, `profiles`) — Inspect live Wave-1/Wave-2 spend, model pricing, and non-blocking `artex_bridge` health (`connected`, `degraded_offline`, `degraded_timeout`, or `standalone`). All tool/API errors use a standardized envelope (`code`, `message`, `retryable`, `hint`).
 
 ---
 

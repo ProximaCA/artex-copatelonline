@@ -324,3 +324,66 @@ func TestDeployReverseProxyTemplatesAndHeaders(t *testing.T) {
 	}
 	_ = postResp.Body.Close()
 }
+
+func TestRESTAliasesStandardizedErrorsAndBridgeDrop(t *testing.T) {
+	artexStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/api/llm/profiles":
+			_ = json.NewEncoder(w).Encode(map[string]any{"profiles": []any{}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/tasks":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "901"})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "901", "status": "running"})
+		}
+	}))
+
+	eng := NewWithOptions(Options{
+		AdminToken: "admin-secret",
+		Bridge:     bridge.NewClient(artexStub.URL, "artex-jwt"),
+	})
+	ts := httptest.NewServer(eng.Handler())
+	defer ts.Close()
+
+	// 1. Missing target_url returns standardized HTTP error envelope (preserving top-level "error" + "code" + "hint").
+	badLaunchReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/launch", strings.NewReader(`{"budget":12}`))
+	badLaunchReq.Header.Set("Content-Type", "application/json")
+	badLaunchReq.Header.Set("Authorization", "Bearer admin-secret")
+	badResp, err := http.DefaultClient.Do(badLaunchReq)
+	if err != nil || badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on missing target, got %v (err=%v)", badResp, err)
+	}
+	var errBody map[string]any
+	_ = json.NewDecoder(badResp.Body).Decode(&errBody)
+	_ = badResp.Body.Close()
+	if errBody["code"] != "MISSING_TARGET_URL" || errBody["error"] == "" || errBody["hint"] == "" {
+		t.Fatalf("expected standardized MISSING_TARGET_URL envelope, got %+v", errBody)
+	}
+
+	// 2. Launch via aliases (target + goal + budget + workers) succeeds and binds ARTEX task.
+	okLaunchReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/launch", strings.NewReader(`{"target":"https://api.example.com","goal":"check idor","budget":50,"workers":6}`))
+	okLaunchReq.Header.Set("Content-Type", "application/json")
+	okLaunchReq.Header.Set("Authorization", "Bearer admin-secret")
+	okResp, err := http.DefaultClient.Do(okLaunchReq)
+	if err != nil || okResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 Created via field aliases, got %v (err=%v)", okResp, err)
+	}
+	var launched bridge.LaunchResult
+	_ = json.NewDecoder(okResp.Body).Decode(&launched)
+	_ = okResp.Body.Close()
+	if !launched.DispatchedToARTEX || launched.TaskID != "901" {
+		t.Fatalf("expected dispatched task 901, got %+v", launched)
+	}
+
+	// 3. Kill ARTEX completely and verify GET /api/v1/sessions/{id} stays 200 OK with degraded_offline status and zero stall.
+	artexStub.Close()
+	stResp, err := http.Get(ts.URL + "/api/v1/sessions/" + launched.SessionID)
+	if err != nil || stResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK on session status after ARTEX disconnect, got %v (err=%v)", stResp, err)
+	}
+	var snap validator.SessionSnapshot
+	_ = json.NewDecoder(stResp.Body).Decode(&snap)
+	_ = stResp.Body.Close()
+	if snap.ARTEXBridge == nil || !snap.ARTEXBridge.Degraded || snap.ARTEXBridge.Status != "degraded_offline" {
+		t.Fatalf("expected degraded_offline artex_bridge after ARTEX disconnect, got %+v", snap.ARTEXBridge)
+	}
+}

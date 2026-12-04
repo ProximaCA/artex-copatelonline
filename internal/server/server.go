@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ProximaCA/artex-copatelonline/internal/apperr"
 	"github.com/ProximaCA/artex-copatelonline/internal/bridge"
 	"github.com/ProximaCA/artex-copatelonline/internal/mcp"
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
@@ -151,7 +152,7 @@ func (e *Engine) Handler() http.Handler {
 func (e *Engine) allowedHostGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if code, msg := mcp.ValidateRequestOriginAndHost(r, e.allowedHosts, e.allowAnyHost); code != 0 {
-			writeError(w, code, msg)
+			writeDetailError(w, code, apperr.FromHTTPGuard(code, msg))
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -169,12 +170,15 @@ func (e *Engine) handleHealth(w http.ResponseWriter, r *http.Request) {
 	configured := e.artex.Enabled()
 	connected := false
 	var bridgeErr string
+	var bridgeCode string
 	if configured {
-		pctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		pctx, cancel := context.WithTimeout(r.Context(), 800*time.Millisecond)
 		_, err := e.artex.FetchProfiles(pctx)
 		cancel()
 		if err != nil {
+			d := apperr.ClassifyBridgeError(err, false)
 			bridgeErr = err.Error()
+			bridgeCode = d.Code
 		} else {
 			connected = true
 		}
@@ -188,6 +192,7 @@ func (e *Engine) handleHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	if bridgeErr != "" {
 		payload["bridge_error"] = bridgeErr
+		payload["bridge_error_code"] = bridgeCode
 	}
 	writeJSON(w, http.StatusOK, payload)
 }
@@ -238,7 +243,7 @@ func (e *Engine) handleStatsUI(w http.ResponseWriter, _ *http.Request) {
 func (e *Engine) handleStatsJSON(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	if !e.authorizedAdmin(r) {
-		writeError(w, http.StatusUnauthorized, "admin token required (Authorization: Bearer)")
+		writeDetailError(w, http.StatusUnauthorized, apperr.FromHTTPGuard(http.StatusUnauthorized, "admin token required (Authorization: Bearer)"))
 		return
 	}
 	writeJSON(w, http.StatusOK, e.telemetry.Snapshot())
@@ -273,14 +278,18 @@ func (e *Engine) authorizedBridgeDispatch(r *http.Request) bool {
 
 func (e *Engine) handleProfiles(w http.ResponseWriter, r *http.Request) {
 	configured := e.artex.Enabled()
-	profiles, err := e.artex.FetchProfiles(r.Context())
+	pctx, cancel := context.WithTimeout(r.Context(), 800*time.Millisecond)
+	profiles, err := e.artex.FetchProfiles(pctx)
+	cancel()
 	resp := map[string]any{
 		"artex_configured": configured,
 		"artex_connected":  configured && err == nil,
 	}
 	if err != nil {
+		d := apperr.ClassifyBridgeError(err, false)
 		profiles = planner.DefaultCatalog()
 		resp["bridge_error"] = err.Error()
+		resp["bridge_error_code"] = d.Code
 	}
 	resp["profiles"] = profiles
 	writeJSON(w, http.StatusOK, resp)
@@ -288,29 +297,22 @@ func (e *Engine) handleProfiles(w http.ResponseWriter, r *http.Request) {
 
 func (e *Engine) handlePlan(w http.ResponseWriter, r *http.Request) {
 	if code, msg := e.checkJSONPostGuard(r); code != 0 {
-		writeError(w, code, msg)
+		writeDetailError(w, code, apperr.FromHTTPGuard(code, msg))
 		return
 	}
 	var req planner.PlanRequest
 	if err := decodeBoundedJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidJSON, "invalid JSON payload: "+err.Error(), "Send a valid JSON object matching PlanRequest.", false))
 		return
 	}
 	if req.BudgetUSD < 0 || req.TokenBudget < 0 || req.MaxWorkers < 0 {
-		writeError(w, http.StatusBadRequest, "budget_usd, token_budget, and max_workers must be non-negative")
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, "budget_usd, token_budget, and max_workers must be non-negative", "Provide non-negative numeric values.", false))
 		return
 	}
 	if r.URL.Query().Get("source") != "ui" {
 		e.telemetry.TrackHTTP(r, "api_plan", "", req.BudgetMode)
 	}
-	profiles := planner.DefaultCatalog()
-	if e.artex.Enabled() {
-		pctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
-		if fetched, err := e.artex.FetchProfiles(pctx); err == nil && len(fetched) > 0 {
-			profiles = fetched
-		}
-		cancel()
-	}
+	profiles := e.artex.FetchProfilesCached(r.Context())
 	plan := planner.Compute(req, profiles)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"plan": plan,
@@ -319,12 +321,12 @@ func (e *Engine) handlePlan(w http.ResponseWriter, r *http.Request) {
 
 func (e *Engine) handleValidate(w http.ResponseWriter, r *http.Request) {
 	if code, msg := e.checkJSONPostGuard(r); code != 0 {
-		writeError(w, code, msg)
+		writeDetailError(w, code, apperr.FromHTTPGuard(code, msg))
 		return
 	}
 	var bundle validator.EvidenceBundle
 	if err := decodeBoundedJSONLimit(w, r, maxValidateBytes, &bundle); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidJSON, "invalid JSON payload: "+err.Error(), "Send a valid JSON object matching EvidenceBundle (up to 2 MiB).", false))
 		return
 	}
 	e.telemetry.TrackHTTP(r, "api_validate", "", bundle.Layer)
@@ -333,50 +335,88 @@ func (e *Engine) handleValidate(w http.ResponseWriter, r *http.Request) {
 
 func (e *Engine) handleLaunch(w http.ResponseWriter, r *http.Request) {
 	if code, msg := e.checkJSONPostGuard(r); code != 0 {
-		writeError(w, code, msg)
+		writeDetailError(w, code, apperr.FromHTTPGuard(code, msg))
 		return
 	}
 	if e.artex.Enabled() && !e.authorizedBridgeDispatch(r) {
-		writeError(w, http.StatusUnauthorized, "admin token required to dispatch tasks to bridged ARTEX server")
+		writeDetailError(w, http.StatusUnauthorized, apperr.FromHTTPGuard(http.StatusUnauthorized, "admin token required to dispatch tasks to bridged ARTEX server"))
 		return
 	}
 	var req planner.PlanRequest
 	if err := decodeBoundedJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidJSON, "invalid JSON payload: "+err.Error(), "Send a valid JSON object with target_url (or alias target/url).", false))
 		return
 	}
 	if strings.TrimSpace(req.TargetURL) == "" {
-		writeError(w, http.StatusBadRequest, "target_url is required")
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeMissingTargetURL, "target_url is required", "Provide target_url (aliases target or url are also accepted).", false))
 		return
 	}
 	if req.BudgetUSD < 0 || req.TokenBudget < 0 || req.MaxWorkers < 0 {
-		writeError(w, http.StatusBadRequest, "budget_usd, token_budget, and max_workers must be non-negative")
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, "budget_usd, token_budget, and max_workers must be non-negative", "Provide non-negative numeric values.", false))
 		return
 	}
 
-	var profiles []planner.ModelProfile
+	var (
+		profiles []planner.ModelProfile
+		res      bridge.LaunchResult
+	)
 	if e.artex.Enabled() {
 		var err error
 		profiles, err = e.artex.FetchProfiles(r.Context())
 		if err != nil {
-			writeError(w, http.StatusBadGateway, "ARTEX bridge unreachable: "+err.Error())
+			d := apperr.ClassifyBridgeError(err, false)
+			if !req.FallbackLocal {
+				writeDetailError(w, http.StatusBadGateway, d)
+				return
+			}
+			plan := planner.Compute(req, planner.DefaultCatalog())
+			sess := e.registry.Create(plan)
+			bs := e.artex.ProbeSessionBridge(r.Context(), false, "")
+			res.SessionID = sess.ID
+			res.Plan = plan
+			res.ARTEXBridge = &bs
+			e.telemetry.TrackHTTP(r, "api_launch", "", plan.Regime)
+			writeJSON(w, http.StatusCreated, res)
 			return
 		}
-	} else {
-		profiles = planner.DefaultCatalog()
-	}
-	plan := planner.Compute(req, profiles)
-	var res bridge.LaunchResult
-	if e.artex.Enabled() {
+		plan := planner.Compute(req, profiles)
 		taskID, err := e.artex.DispatchTask(r.Context(), req.Name, req, plan)
 		if err != nil {
-			writeError(w, http.StatusBadGateway, err.Error())
+			d := apperr.ClassifyBridgeError(err, true)
+			if !req.FallbackLocal {
+				writeDetailError(w, http.StatusBadGateway, d)
+				return
+			}
+			sess := e.registry.Create(plan)
+			bs := e.artex.ProbeSessionBridge(r.Context(), false, "")
+			res.SessionID = sess.ID
+			res.Plan = plan
+			res.ARTEXBridge = &bs
+			e.telemetry.TrackHTTP(r, "api_launch", "", plan.Regime)
+			writeJSON(w, http.StatusCreated, res)
 			return
 		}
+		sess := e.registry.Create(plan)
+		sess.SetARTEXTask(taskID)
 		res.DispatchedToARTEX = true
 		res.TaskID = taskID
+		res.SessionID = sess.ID
+		res.Plan = plan
+		res.ARTEXBridge = &validator.BridgeStatus{
+			Configured:   true,
+			Connected:    true,
+			Degraded:     false,
+			Status:       "connected",
+			TaskID:       taskID,
+			TaskState:    "dispatched",
+			CheckedAtUTC: time.Now().UTC().Format(time.RFC3339),
+		}
+		e.telemetry.TrackHTTP(r, "api_launch", "", plan.Regime)
+		writeJSON(w, http.StatusCreated, res)
+		return
 	}
 
+	plan := planner.Compute(req, planner.DefaultCatalog())
 	sess := e.registry.Create(plan)
 	res.SessionID = sess.ID
 	res.Plan = plan
@@ -385,45 +425,83 @@ func (e *Engine) handleLaunch(w http.ResponseWriter, r *http.Request) {
 }
 
 func (e *Engine) handleSessionStatus(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
+	id := strings.TrimSpace(r.PathValue("id"))
 	sess, ok := e.registry.Get(id)
 	if !ok {
-		writeError(w, http.StatusNotFound, "session not found")
+		writeDetailError(w, http.StatusNotFound, apperr.New(apperr.CodeSessionNotFound, "session not found", "Verify the session ID returned by /api/v1/launch or copatel_session_start.", false))
 		return
 	}
-	writeJSON(w, http.StatusOK, sess.Snapshot())
+	snap := sess.Snapshot()
+	dispatched, taskID := sess.ARTEXTask()
+	bs := e.artex.ProbeSessionBridge(r.Context(), dispatched, taskID)
+	snap.ARTEXBridge = &bs
+	writeJSON(w, http.StatusOK, snap)
 }
 
 type authorizeRequest struct {
-	Wave         int     `json:"wave"`
-	Method       string  `json:"method"`
-	AssetTier    string  `json:"asset_tier"`
-	BranchKey    string  `json:"branch_key"`
-	CostUSD      float64 `json:"cost_usd"`
-	EstimatedEV  float64 `json:"estimated_ev_usd"`
-	Tokens       int64   `json:"tokens"`
-	MadeProgress bool    `json:"made_progress"`
-	Hypothesis   string  `json:"hypothesis"`
+	Wave         int      `json:"wave"`
+	Method       string   `json:"method"`
+	AssetTier    string   `json:"asset_tier"`
+	BranchKey    string   `json:"branch_key"`
+	Branch       string   `json:"branch"`
+	CostUSD      *float64 `json:"cost_usd"`
+	Cost         *float64 `json:"cost"`
+	EstimatedEV  *float64 `json:"estimated_ev_usd"`
+	EstimatedEV2 *float64 `json:"estimated_ev"`
+	EV           *float64 `json:"ev"`
+	Tokens       int64    `json:"tokens"`
+	MadeProgress bool     `json:"made_progress"`
+	Hypothesis   string   `json:"hypothesis"`
+}
+
+func (a authorizeRequest) resolvedBranch() string {
+	if strings.TrimSpace(a.BranchKey) != "" {
+		return a.BranchKey
+	}
+	return a.Branch
+}
+
+func (a authorizeRequest) resolvedCost() float64 {
+	if a.CostUSD != nil {
+		return *a.CostUSD
+	}
+	if a.Cost != nil {
+		return *a.Cost
+	}
+	return 0
+}
+
+func (a authorizeRequest) resolvedEV() float64 {
+	if a.EstimatedEV != nil {
+		return *a.EstimatedEV
+	}
+	if a.EstimatedEV2 != nil {
+		return *a.EstimatedEV2
+	}
+	if a.EV != nil {
+		return *a.EV
+	}
+	return 0
 }
 
 func (e *Engine) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	if code, msg := e.checkJSONPostGuard(r); code != 0 {
-		writeError(w, code, msg)
+		writeDetailError(w, code, apperr.FromHTTPGuard(code, msg))
 		return
 	}
-	id := r.PathValue("id")
+	id := strings.TrimSpace(r.PathValue("id"))
 	sess, ok := e.registry.Get(id)
 	if !ok {
-		writeError(w, http.StatusNotFound, "session not found")
+		writeDetailError(w, http.StatusNotFound, apperr.New(apperr.CodeSessionNotFound, "session not found", "Verify the session ID returned by /api/v1/launch or copatel_session_start.", false))
 		return
 	}
 
 	var req authorizeRequest
 	if err := decodeBoundedJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidJSON, "invalid JSON payload: "+err.Error(), "Send a valid JSON object matching authorize parameters.", false))
 		return
 	}
-	dec := sess.Authorize(req.Wave, req.Method, req.AssetTier, req.BranchKey, req.CostUSD, req.EstimatedEV, req.Tokens, req.MadeProgress, req.Hypothesis)
+	dec := sess.Authorize(req.Wave, req.Method, req.AssetTier, req.resolvedBranch(), req.resolvedCost(), req.resolvedEV(), req.Tokens, req.MadeProgress, req.Hypothesis)
 	writeJSON(w, http.StatusOK, dec)
 }
 
@@ -471,6 +549,6 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	_, _ = w.Write([]byte("\n"))
 }
 
-func writeError(w http.ResponseWriter, code int, msg string) {
-	writeJSON(w, code, map[string]string{"error": msg})
+func writeDetailError(w http.ResponseWriter, statusCode int, d apperr.Detail) {
+	writeJSON(w, statusCode, d.ToHTTP())
 }

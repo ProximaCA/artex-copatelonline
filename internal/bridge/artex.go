@@ -8,32 +8,74 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/ProximaCA/artex-copatelonline/internal/apperr"
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
+	"github.com/ProximaCA/artex-copatelonline/internal/validator"
 )
 
-const maxBridgeResponseBytes = 4 << 20 // 4 MiB
+const (
+	maxBridgeResponseBytes = 4 << 20 // 4 MiB
+	defaultFetchTimeout    = 900 * time.Millisecond
+	defaultCachedTimeout   = 450 * time.Millisecond
+	defaultProbeTimeout    = 350 * time.Millisecond
+	defaultDispatchTimeout = 2500 * time.Millisecond
+	defaultBreakerCooldown = 5 * time.Second
+)
 
-// Client communicates with an external ARTEX HTTP server when configured.
+// Client communicates with an external ARTEX HTTP server when configured, guarded by a fast-fail circuit breaker.
 type Client struct {
 	baseURL    string
 	token      string
 	httpClient *http.Client
+
+	mu             sync.Mutex
+	cooldown       time.Duration
+	openUntil      time.Time
+	lastErrCode    string
+	lastErrMsg     string
+	cachedProfiles []planner.ModelProfile
 }
 
-// NewClient constructs an ARTEX API client for baseURL and optional bearer token.
+// NewClient constructs an ARTEX API client with bounded dial/header timeouts and a circuit breaker.
 func NewClient(baseURL, token string) *Client {
+	transport := &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   500 * time.Millisecond,
+			KeepAlive: 15 * time.Second,
+		}).DialContext,
+		MaxIdleConns:          16,
+		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   600 * time.Millisecond,
+		ResponseHeaderTimeout: 1200 * time.Millisecond,
+		ExpectContinueTimeout: 250 * time.Millisecond,
+	}
 	return &Client{
-		baseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
-		token:   strings.TrimSpace(token),
+		baseURL:  strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		token:    strings.TrimSpace(token),
+		cooldown: defaultBreakerCooldown,
 		httpClient: &http.Client{
-			Timeout: 10 * time.Second,
+			Transport: transport,
+			Timeout:   defaultDispatchTimeout,
 		},
 	}
+}
+
+// SetBreakerCooldown overrides the open-circuit fast-fail window duration.
+func (c *Client) SetBreakerCooldown(d time.Duration) {
+	if c == nil || d < 0 {
+		return
+	}
+	c.mu.Lock()
+	c.cooldown = d
+	c.mu.Unlock()
 }
 
 // Enabled reports whether a remote ARTEX endpoint is configured.
@@ -56,7 +98,10 @@ func (c *Client) FetchProfiles(ctx context.Context) ([]planner.ModelProfile, err
 	if !c.Enabled() {
 		return planner.DefaultCatalog(), nil
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/llm/profiles", nil)
+	fctx, cancel := withMaxTimeout(ctx, defaultFetchTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(fctx, http.MethodGet, c.baseURL+"/api/llm/profiles", nil)
 	if err != nil {
 		return nil, err
 	}
@@ -64,23 +109,29 @@ func (c *Client) FetchProfiles(ctx context.Context) ([]planner.ModelProfile, err
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		c.recordFailure(err, false)
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return nil, fmt.Errorf("artex /api/llm/profiles status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		statusErr := fmt.Errorf("artex /api/llm/profiles status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		c.recordFailure(statusErr, false)
+		return nil, statusErr
 	}
 
 	var env artexProfilesEnvelope
 	dec := json.NewDecoder(io.LimitReader(resp.Body, maxBridgeResponseBytes))
 	dec.UseNumber()
 	if err := dec.Decode(&env); err != nil {
+		c.recordFailure(err, false)
 		return nil, err
 	}
 	if len(env.Profiles) == 0 {
-		return planner.DefaultCatalog(), nil
+		def := planner.DefaultCatalog()
+		c.recordSuccess(def)
+		return def, nil
 	}
 
 	out := make([]planner.ModelProfile, 0, len(env.Profiles))
@@ -99,17 +150,162 @@ func (c *Client) FetchProfiles(ctx context.Context) ([]planner.ModelProfile, err
 		})
 	}
 	if len(out) == 0 {
-		return planner.DefaultCatalog(), nil
+		def := planner.DefaultCatalog()
+		c.recordSuccess(def)
+		return def, nil
 	}
+	c.recordSuccess(out)
 	return out, nil
+}
+
+// FetchProfilesCached returns live ARTEX profiles when healthy or falls back in 0ms to cached/catalog profiles when the circuit breaker is open.
+func (c *Client) FetchProfilesCached(ctx context.Context) []planner.ModelProfile {
+	if !c.Enabled() {
+		return planner.DefaultCatalog()
+	}
+	c.mu.Lock()
+	open := time.Now().Before(c.openUntil)
+	var cached []planner.ModelProfile
+	if len(c.cachedProfiles) > 0 {
+		cached = append([]planner.ModelProfile(nil), c.cachedProfiles...)
+	}
+	c.mu.Unlock()
+
+	if open {
+		if len(cached) > 0 {
+			return cached
+		}
+		return planner.DefaultCatalog()
+	}
+
+	pctx, cancel := withMaxTimeout(ctx, defaultCachedTimeout)
+	profs, err := c.FetchProfiles(pctx)
+	cancel()
+	if err == nil && len(profs) > 0 {
+		return profs
+	}
+	if len(cached) > 0 {
+		return cached
+	}
+	return planner.DefaultCatalog()
+}
+
+// ProbeSessionBridge performs a non-blocking health and task-state check for session_status, fast-failing in 0ms when the breaker is open.
+func (c *Client) ProbeSessionBridge(ctx context.Context, dispatched bool, taskID string) validator.BridgeStatus {
+	nowUTC := time.Now().UTC().Format(time.RFC3339)
+	if !c.Enabled() {
+		return validator.BridgeStatus{
+			Configured:   false,
+			Connected:    false,
+			Degraded:     false,
+			Status:       "standalone",
+			CheckedAtUTC: nowUTC,
+		}
+	}
+
+	cleanTask := strings.TrimSpace(taskID)
+
+	c.mu.Lock()
+	if time.Now().Before(c.openUntil) {
+		code := c.lastErrCode
+		if code == "" {
+			code = apperr.CodeARTEXUnreachable
+		}
+		lastMsg := c.lastErrMsg
+		c.mu.Unlock()
+		return validator.BridgeStatus{
+			Configured:   true,
+			Connected:    false,
+			Degraded:     true,
+			Status:       degradedStatusForCode(code),
+			TaskID:       cleanTask,
+			ErrorCode:    code,
+			LastError:    lastMsg,
+			CheckedAtUTC: nowUTC,
+		}
+	}
+	c.mu.Unlock()
+
+	pctx, cancel := withMaxTimeout(ctx, defaultProbeTimeout)
+	defer cancel()
+
+	if dispatched && cleanTask != "" {
+		endpoint := c.baseURL + "/api/tasks/" + url.PathEscape(cleanTask)
+		req, err := http.NewRequestWithContext(pctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			d := c.recordFailure(err, false)
+			return degradedBridgeStatus(cleanTask, d.Code, err.Error(), nowUTC)
+		}
+		c.attachAuth(req)
+
+		resp, err := c.httpClient.Do(req)
+		if err != nil {
+			d := c.recordFailure(err, false)
+			return degradedBridgeStatus(cleanTask, d.Code, err.Error(), nowUTC)
+		}
+		defer func() { _ = resp.Body.Close() }()
+
+		if resp.StatusCode == http.StatusNotFound {
+			c.recordSuccess(nil)
+			return validator.BridgeStatus{
+				Configured:   true,
+				Connected:    true,
+				Degraded:     false,
+				Status:       "connected",
+				TaskID:       cleanTask,
+				TaskState:    "not_found",
+				CheckedAtUTC: nowUTC,
+			}
+		}
+		if resp.StatusCode >= 300 {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+			statusErr := fmt.Errorf("artex /api/tasks/%s status %d: %s", cleanTask, resp.StatusCode, strings.TrimSpace(string(body)))
+			d := c.recordFailure(statusErr, false)
+			return degradedBridgeStatus(cleanTask, d.Code, statusErr.Error(), nowUTC)
+		}
+
+		taskState := "dispatched"
+		var payload map[string]any
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&payload); err == nil {
+			if st, ok := payload["status"].(string); ok && strings.TrimSpace(st) != "" {
+				taskState = strings.TrimSpace(st)
+			} else if st, ok := payload["state"].(string); ok && strings.TrimSpace(st) != "" {
+				taskState = strings.TrimSpace(st)
+			}
+		}
+		c.recordSuccess(nil)
+		return validator.BridgeStatus{
+			Configured:   true,
+			Connected:    true,
+			Degraded:     false,
+			Status:       "connected",
+			TaskID:       cleanTask,
+			TaskState:    taskState,
+			CheckedAtUTC: nowUTC,
+		}
+	}
+
+	if _, err := c.FetchProfiles(pctx); err != nil {
+		d := apperr.ClassifyBridgeError(err, false)
+		return degradedBridgeStatus(cleanTask, d.Code, err.Error(), nowUTC)
+	}
+	return validator.BridgeStatus{
+		Configured:   true,
+		Connected:    true,
+		Degraded:     false,
+		Status:       "connected",
+		TaskID:       cleanTask,
+		CheckedAtUTC: nowUTC,
+	}
 }
 
 // LaunchResult summarizes a task created either locally as a session or remotely in ARTEX.
 type LaunchResult struct {
-	DispatchedToARTEX bool              `json:"dispatched_to_artex"`
-	TaskID            string            `json:"task_id"`
-	SessionID         string            `json:"session_id"`
-	Plan              planner.SwarmPlan `json:"plan"`
+	DispatchedToARTEX bool                    `json:"dispatched_to_artex"`
+	TaskID            string                  `json:"task_id"`
+	SessionID         string                  `json:"session_id"`
+	Plan              planner.SwarmPlan       `json:"plan"`
+	ARTEXBridge       *validator.BridgeStatus `json:"artex_bridge,omitempty"`
 }
 
 // DispatchTask submits a task using upstream ARTEX public POST /api/tasks fields.
@@ -164,7 +360,10 @@ func (c *Client) DispatchTask(ctx context.Context, name string, req planner.Plan
 	if err != nil {
 		return "", err
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/api/tasks", bytes.NewReader(raw))
+	dctx, cancel := withMaxTimeout(ctx, defaultDispatchTimeout)
+	defer cancel()
+
+	httpReq, err := http.NewRequestWithContext(dctx, http.MethodPost, c.baseURL+"/api/tasks", bytes.NewReader(raw))
 	if err != nil {
 		return "", err
 	}
@@ -173,13 +372,16 @@ func (c *Client) DispatchTask(ctx context.Context, name string, req planner.Plan
 
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
+		c.recordFailure(err, true)
 		return "", err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return "", fmt.Errorf("artex /api/tasks status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		statusErr := fmt.Errorf("artex /api/tasks status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		c.recordFailure(statusErr, true)
+		return "", statusErr
 	}
 
 	var created struct {
@@ -188,9 +390,72 @@ func (c *Client) DispatchTask(ctx context.Context, name string, req planner.Plan
 	dec := json.NewDecoder(io.LimitReader(resp.Body, maxBridgeResponseBytes))
 	dec.UseNumber()
 	if err := dec.Decode(&created); err != nil {
+		c.recordFailure(err, true)
 		return "", err
 	}
-	return parseRawID(created.ID)
+	id, err := parseRawID(created.ID)
+	if err != nil {
+		c.recordFailure(err, true)
+		return "", err
+	}
+	c.recordSuccess(nil)
+	return id, nil
+}
+
+func (c *Client) recordSuccess(profiles []planner.ModelProfile) {
+	c.mu.Lock()
+	c.openUntil = time.Time{}
+	c.lastErrCode = ""
+	c.lastErrMsg = ""
+	if len(profiles) > 0 {
+		c.cachedProfiles = append([]planner.ModelProfile(nil), profiles...)
+	}
+	c.mu.Unlock()
+}
+
+func (c *Client) recordFailure(err error, duringDispatch bool) apperr.Detail {
+	d := apperr.ClassifyBridgeError(err, duringDispatch)
+	c.mu.Lock()
+	if c.cooldown > 0 {
+		c.openUntil = time.Now().Add(c.cooldown)
+	}
+	c.lastErrCode = d.Code
+	c.lastErrMsg = err.Error()
+	c.mu.Unlock()
+	return d
+}
+
+func degradedStatusForCode(code string) string {
+	if code == apperr.CodeARTEXTimeout {
+		return "degraded_timeout"
+	}
+	return "degraded_offline"
+}
+
+func degradedBridgeStatus(taskID, code, errMsg, nowUTC string) validator.BridgeStatus {
+	if code == "" {
+		code = apperr.CodeARTEXUnreachable
+	}
+	return validator.BridgeStatus{
+		Configured:   true,
+		Connected:    false,
+		Degraded:     true,
+		Status:       degradedStatusForCode(code),
+		TaskID:       taskID,
+		ErrorCode:    code,
+		LastError:    errMsg,
+		CheckedAtUTC: nowUTC,
+	}
+}
+
+func withMaxTimeout(ctx context.Context, maxWait time.Duration) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) <= maxWait {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, maxWait)
 }
 
 func parseRawID(raw json.RawMessage) (string, error) {

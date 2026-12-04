@@ -56,6 +56,52 @@ type EvidenceBundle struct {
 	ChainDepth     int               `json:"chain_depth,omitempty"`
 }
 
+// UnmarshalJSON decodes EvidenceBundle while accepting common agent field aliases (target/url, verb, status, request, response/body).
+func (b *EvidenceBundle) UnmarshalJSON(data []byte) error {
+	type alias EvidenceBundle
+	aux := struct {
+		*alias
+		Target   string `json:"target"`
+		URL      string `json:"url"`
+		Verb     string `json:"verb"`
+		Status   *int   `json:"status"`
+		Request  string `json:"request"`
+		Response string `json:"response"`
+		Body     string `json:"body"`
+	}{
+		alias: (*alias)(b),
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if strings.TrimSpace(b.TargetURL) == "" {
+		switch {
+		case strings.TrimSpace(aux.Target) != "":
+			b.TargetURL = aux.Target
+		case strings.TrimSpace(aux.URL) != "":
+			b.TargetURL = aux.URL
+		}
+	}
+	if strings.TrimSpace(b.HTTPMethod) == "" && strings.TrimSpace(aux.Verb) != "" {
+		b.HTTPMethod = aux.Verb
+	}
+	if b.StatusCode == 0 && aux.Status != nil {
+		b.StatusCode = *aux.Status
+	}
+	if b.RequestRaw == "" && aux.Request != "" {
+		b.RequestRaw = aux.Request
+	}
+	if b.ResponseBody == "" {
+		switch {
+		case aux.Response != "":
+			b.ResponseBody = aux.Response
+		case aux.Body != "":
+			b.ResponseBody = aux.Body
+		}
+	}
+	return nil
+}
+
 // Verdict reports whether an HTTP evidence bundle proves impact and provides calibrated EV risk metrics.
 type Verdict struct {
 	Accepted              bool     `json:"accepted"`
@@ -370,13 +416,15 @@ type branchState struct {
 
 // Session tracks wave spending, marginal-EV stopping, and M3 circuit-breaker state for one swarm run.
 type Session struct {
-	mu          sync.Mutex
-	ID          string
-	Plan        planner.SwarmPlan
-	Wave1Spent  float64
-	Wave2Spent  float64
-	Branches    map[string]*branchState
-	Escalations []HITLTicket
+	mu                sync.Mutex
+	ID                string
+	Plan              planner.SwarmPlan
+	DispatchedToARTEX bool
+	ARTEXTaskID       string
+	Wave1Spent        float64
+	Wave2Spent        float64
+	Branches          map[string]*branchState
+	Escalations       []HITLTicket
 }
 
 // NewSession constructs a thread-safe runtime guard session from a computed SwarmPlan.
@@ -388,16 +436,47 @@ func NewSession(id string, plan planner.SwarmPlan) *Session {
 	}
 }
 
+// BridgeStatus reports live or circuit-broken upstream ARTEX connectivity for a guard session.
+type BridgeStatus struct {
+	Configured   bool   `json:"configured"`
+	Connected    bool   `json:"connected"`
+	Degraded     bool   `json:"degraded"`
+	Status       string `json:"status"`
+	TaskID       string `json:"task_id,omitempty"`
+	TaskState    string `json:"task_state,omitempty"`
+	ErrorCode    string `json:"error_code,omitempty"`
+	LastError    string `json:"last_error,omitempty"`
+	CheckedAtUTC string `json:"checked_at_utc,omitempty"`
+}
+
+// SetARTEXTask associates an upstream ARTEX task identifier with this guard session.
+func (s *Session) SetARTEXTask(taskID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.DispatchedToARTEX = true
+	s.ARTEXTaskID = strings.TrimSpace(taskID)
+}
+
+// ARTEXTask returns whether this session was dispatched to ARTEX and its upstream task ID.
+func (s *Session) ARTEXTask() (dispatched bool, taskID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.DispatchedToARTEX, s.ARTEXTaskID
+}
+
 // SessionSnapshot provides a read-only view of a Session's live spend and escalations.
 type SessionSnapshot struct {
-	ID             string            `json:"id"`
-	Plan           planner.SwarmPlan `json:"plan"`
-	Wave1SpentUSD  float64           `json:"wave1_spent_usd"`
-	Wave2SpentUSD  float64           `json:"wave2_spent_usd"`
-	RemainingWave1 float64           `json:"remaining_wave1_usd"`
-	RemainingTotal float64           `json:"remaining_total_usd"`
-	ActiveBranches int               `json:"active_branches"`
-	Escalations    []HITLTicket      `json:"escalations,omitempty"`
+	ID                string            `json:"id"`
+	Plan              planner.SwarmPlan `json:"plan"`
+	DispatchedToARTEX bool              `json:"dispatched_to_artex"`
+	ARTEXTaskID       string            `json:"artex_task_id,omitempty"`
+	ARTEXBridge       *BridgeStatus     `json:"artex_bridge,omitempty"`
+	Wave1SpentUSD     float64           `json:"wave1_spent_usd"`
+	Wave2SpentUSD     float64           `json:"wave2_spent_usd"`
+	RemainingWave1    float64           `json:"remaining_wave1_usd"`
+	RemainingTotal    float64           `json:"remaining_total_usd"`
+	ActiveBranches    int               `json:"active_branches"`
+	Escalations       []HITLTicket      `json:"escalations,omitempty"`
 }
 
 // Snapshot returns a thread-safe copy of the session's current spend and circuit-breaker state.
@@ -411,14 +490,16 @@ func (s *Session) Snapshot() SessionSnapshot {
 	remW1 := roundMicro(math.Min(remTotal, math.Max(0, s.Plan.Wave1CapUSD-s.Wave1Spent)))
 
 	return SessionSnapshot{
-		ID:             s.ID,
-		Plan:           s.Plan,
-		Wave1SpentUSD:  s.Wave1Spent,
-		Wave2SpentUSD:  s.Wave2Spent,
-		RemainingWave1: remW1,
-		RemainingTotal: remTotal,
-		ActiveBranches: len(s.Branches),
-		Escalations:    esc,
+		ID:                s.ID,
+		Plan:              s.Plan,
+		DispatchedToARTEX: s.DispatchedToARTEX,
+		ARTEXTaskID:       s.ARTEXTaskID,
+		Wave1SpentUSD:     s.Wave1Spent,
+		Wave2SpentUSD:     s.Wave2Spent,
+		RemainingWave1:    remW1,
+		RemainingTotal:    remTotal,
+		ActiveBranches:    len(s.Branches),
+		Escalations:       esc,
 	}
 }
 

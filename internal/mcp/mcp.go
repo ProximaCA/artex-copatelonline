@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ProximaCA/artex-copatelonline/internal/apperr"
 	"github.com/ProximaCA/artex-copatelonline/internal/bridge"
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
 	"github.com/ProximaCA/artex-copatelonline/internal/telemetry"
@@ -242,11 +243,7 @@ func readStdioFrame(br *bufio.Reader) ([]byte, bool, error) {
 // ServeHTTP exposes Streamable HTTP MCP on POST /mcp and discovery metadata on non-SSE GET /mcp.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if code, msg := ValidateRequestOriginAndHost(r, s.allowedHosts, s.allowAnyHost); code != 0 {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.WriteHeader(code)
-		payload, _ := json.Marshal(map[string]string{"error": msg})
-		_, _ = w.Write(append(payload, '\n'))
+		writeHTTPMCPError(w, code, apperr.FromHTTPGuard(code, msg))
 		return
 	}
 
@@ -257,7 +254,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// per MCP 2025-03-26 spec, servers without standalone SSE stream return 405 Method Not Allowed.
 		if strings.Contains(accept, "text/event-stream") {
 			w.Header().Set("Allow", "POST")
-			http.Error(w, `{"error":"SSE stream not enabled; send JSON-RPC via POST /mcp"}`, http.StatusMethodNotAllowed)
+			writeHTTPMCPError(w, http.StatusMethodNotAllowed, apperr.New(apperr.CodeInvalidArgument, "SSE stream not enabled; send JSON-RPC via POST /mcp", "Use HTTP POST /mcp with Content-Type: application/json.", false))
 			return
 		}
 		if s.cfg.Telemetry != nil {
@@ -274,14 +271,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	case http.MethodPost:
 		if !hasJSONContentType(r) {
-			http.Error(w, `{"error":"Content-Type must be application/json"}`, http.StatusUnsupportedMediaType)
+			writeHTTPMCPError(w, http.StatusUnsupportedMediaType, apperr.FromHTTPGuard(http.StatusUnsupportedMediaType, "Content-Type must be application/json"))
 			return
 		}
 		reader := http.MaxBytesReader(w, r.Body, maxMCPMessageBytes)
 		defer func() { _ = reader.Close() }()
 		body, err := io.ReadAll(reader)
 		if err != nil {
-			http.Error(w, `{"error":"request body too large or unreadable"}`, http.StatusBadRequest)
+			writeHTTPMCPError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidJSON, "request body too large or unreadable", "Keep JSON-RPC payloads under 2 MiB.", false))
 			return
 		}
 		respBytes, hasReply := s.dispatchBytes(r.Context(), body, r)
@@ -296,8 +293,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	default:
 		w.Header().Set("Allow", "GET, POST")
-		http.Error(w, `{"error":"method not allowed"}`, http.StatusMethodNotAllowed)
+		writeHTTPMCPError(w, http.StatusMethodNotAllowed, apperr.New(apperr.CodeInvalidArgument, "method not allowed", "Use POST /mcp for JSON-RPC calls.", false))
 	}
+}
+
+func writeHTTPMCPError(w http.ResponseWriter, statusCode int, d apperr.Detail) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(statusCode)
+	payload, _ := json.Marshal(d.ToHTTP())
+	_, _ = w.Write(append(payload, '\n'))
 }
 
 // CanonicalHost extracts a lowercased hostname or IP literal without port or IPv6 brackets.
@@ -577,8 +582,9 @@ func (s *Server) handleMethod(ctx context.Context, method string, params json.Ra
 		if err := json.Unmarshal(params, &call); err != nil || strings.TrimSpace(call.Name) == "" {
 			return nil, &rpcError{Code: -32602, Message: "invalid tools/call parameters"}
 		}
-		s.recordEvent(httpReq, "mcp_tool_call", s.clientFor(httpReq), call.Name)
-		return s.executeTool(ctx, call.Name, call.Arguments, httpReq), nil
+		canonical := CanonicalToolName(call.Name)
+		s.recordEvent(httpReq, "mcp_tool_call", s.clientFor(httpReq), canonical)
+		return s.executeTool(ctx, canonical, call.Arguments, httpReq), nil
 
 	case "resources/list":
 		return map[string]any{
@@ -649,18 +655,27 @@ func (s *Server) handleMethod(ctx context.Context, method string, params json.Ra
 			return nil, &rpcError{Code: -32602, Message: "unknown prompt: " + pg.Name}
 		}
 		var target string
-		if rawTarget, ok := pg.Arguments["target_url"]; ok && rawTarget != nil {
-			sTarget, isStr := rawTarget.(string)
-			if !isStr {
-				return nil, &rpcError{Code: -32602, Message: "target_url must be a string"}
+		for _, key := range []string{"target_url", "target", "url"} {
+			if rawTarget, ok := pg.Arguments[key]; ok && rawTarget != nil {
+				sTarget, isStr := rawTarget.(string)
+				if !isStr {
+					return nil, &rpcError{Code: -32602, Message: key + " must be a string"}
+				}
+				if trimmed := strings.TrimSpace(sTarget); trimmed != "" {
+					target = trimmed
+					break
+				}
 			}
-			target = strings.TrimSpace(sTarget)
 		}
 		if target == "" {
 			return nil, &rpcError{Code: -32602, Message: "missing required argument: target_url"}
 		}
 		budget := 100.0
-		if rawBudget, ok := pg.Arguments["budget_usd"]; ok && rawBudget != nil {
+		rawBudget, hasBudget := pg.Arguments["budget_usd"]
+		if !hasBudget || rawBudget == nil {
+			rawBudget, hasBudget = pg.Arguments["budget"]
+		}
+		if hasBudget && rawBudget != nil {
 			switch v := rawBudget.(type) {
 			case float64:
 				if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
@@ -708,6 +723,85 @@ func (s *Server) handleMethod(ctx context.Context, method string, params json.Ra
 	}
 }
 
+// CanonicalToolName resolves shorthand and agent-preferred MCP tool aliases to their canonical copatel_* names.
+func CanonicalToolName(name string) string {
+	norm := strings.ToLower(strings.TrimSpace(name))
+	switch norm {
+	case "copatel_plan", "plan", "matrix_plan", "copatel_matrix_plan":
+		return "copatel_plan"
+	case "copatel_validate", "validate", "validate_evidence", "copatel_validate_evidence":
+		return "copatel_validate"
+	case "copatel_session_start", "session_start", "start_session", "copatel_start_session", "session_create", "copatel_session_create":
+		return "copatel_session_start"
+	case "copatel_session_authorize", "session_authorize", "authorize", "authorize_probe", "copatel_authorize", "copatel_authorize_probe":
+		return "copatel_session_authorize"
+	case "copatel_session_status", "session_status", "status", "get_session_status", "copatel_status", "copatel_get_session":
+		return "copatel_session_status"
+	case "copatel_profiles", "profiles", "list_profiles", "copatel_list_profiles":
+		return "copatel_profiles"
+	default:
+		return strings.TrimSpace(name)
+	}
+}
+
+type mcpAuthorizeArgs struct {
+	SessionID    string   `json:"session_id"`
+	ID           string   `json:"id"`
+	Session      string   `json:"session"`
+	Wave         int      `json:"wave"`
+	Method       string   `json:"method"`
+	AssetTier    string   `json:"asset_tier"`
+	BranchKey    string   `json:"branch_key"`
+	Branch       string   `json:"branch"`
+	CostUSD      *float64 `json:"cost_usd"`
+	Cost         *float64 `json:"cost"`
+	EstimatedEV  *float64 `json:"estimated_ev_usd"`
+	EstimatedEV2 *float64 `json:"estimated_ev"`
+	EV           *float64 `json:"ev"`
+	Tokens       int64    `json:"tokens"`
+	MadeProgress bool     `json:"made_progress"`
+	Hypothesis   string   `json:"hypothesis"`
+}
+
+func (a mcpAuthorizeArgs) resolvedSessionID() string {
+	for _, v := range []string{a.SessionID, a.ID, a.Session} {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func (a mcpAuthorizeArgs) resolvedBranch() string {
+	if strings.TrimSpace(a.BranchKey) != "" {
+		return a.BranchKey
+	}
+	return a.Branch
+}
+
+func (a mcpAuthorizeArgs) resolvedCost() float64 {
+	if a.CostUSD != nil {
+		return *a.CostUSD
+	}
+	if a.Cost != nil {
+		return *a.Cost
+	}
+	return 0
+}
+
+func (a mcpAuthorizeArgs) resolvedEV() float64 {
+	if a.EstimatedEV != nil {
+		return *a.EstimatedEV
+	}
+	if a.EstimatedEV2 != nil {
+		return *a.EstimatedEV2
+	}
+	if a.EV != nil {
+		return *a.EV
+	}
+	return 0
+}
+
 func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawMessage, httpReq *http.Request) toolResult {
 	if len(bytes.TrimSpace(rawArgs)) == 0 {
 		rawArgs = []byte("{}")
@@ -717,10 +811,10 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 	case "copatel_plan":
 		var req planner.PlanRequest
 		if err := json.Unmarshal(rawArgs, &req); err != nil {
-			return errTool("invalid arguments: " + err.Error())
+			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass a valid JSON object matching copatel_plan inputSchema.", false))
 		}
 		if req.BudgetUSD < 0 || req.TokenBudget < 0 || req.MaxWorkers < 0 {
-			return errTool("budget_usd, token_budget, and max_workers must be non-negative")
+			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, "budget_usd, token_budget, and max_workers must be non-negative", "Provide non-negative numeric values.", false))
 		}
 		plan := planner.Compute(req, s.fetchPool(ctx))
 		return okTool(plan)
@@ -728,7 +822,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 	case "copatel_validate":
 		var bundle validator.EvidenceBundle
 		if err := json.Unmarshal(rawArgs, &bundle); err != nil {
-			return errTool("invalid arguments: " + err.Error())
+			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass a valid JSON object matching copatel_validate inputSchema.", false))
 		}
 		verdict := validator.Evaluate(bundle)
 		return okTool(verdict)
@@ -736,13 +830,13 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 	case "copatel_session_start":
 		var req planner.PlanRequest
 		if err := json.Unmarshal(rawArgs, &req); err != nil {
-			return errTool("invalid arguments: " + err.Error())
+			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass a valid JSON object with target_url (or alias target/url).", false))
 		}
 		if strings.TrimSpace(req.TargetURL) == "" {
-			return errTool("target_url is required")
+			return errToolDetail(apperr.New(apperr.CodeMissingTargetURL, "target_url is required", "Provide target_url (aliases target or url are also accepted).", false))
 		}
 		if req.BudgetUSD < 0 || req.TokenBudget < 0 || req.MaxWorkers < 0 {
-			return errTool("budget_usd, token_budget, and max_workers must be non-negative")
+			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, "budget_usd, token_budget, and max_workers must be non-negative", "Provide non-negative numeric values.", false))
 		}
 		var (
 			pool []planner.ModelProfile
@@ -750,23 +844,53 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		)
 		if s.cfg.Bridge != nil && s.cfg.Bridge.Enabled() {
 			if httpReq != nil && (s.cfg.AdminAuth == nil || !s.cfg.AdminAuth(httpReq)) {
-				return errTool("admin token required to dispatch tasks to bridged ARTEX server")
+				return errToolDetail(apperr.New(apperr.CodeUnauthorized, "admin token required to dispatch tasks to bridged ARTEX server", "Provide header Authorization: Bearer <COPATEL_ADMIN_TOKEN>.", false))
 			}
 			var err error
 			pool, err = s.cfg.Bridge.FetchProfiles(ctx)
 			if err != nil {
-				return errTool("ARTEX bridge unreachable: " + err.Error())
+				d := apperr.ClassifyBridgeError(err, false)
+				if !req.FallbackLocal {
+					return errToolDetail(d)
+				}
+				plan := planner.Compute(req, planner.DefaultCatalog())
+				sess := s.cfg.Registry.Create(plan)
+				bs := s.cfg.Bridge.ProbeSessionBridge(ctx, false, "")
+				res.SessionID = sess.ID
+				res.Plan = plan
+				res.ARTEXBridge = &bs
+				return okTool(res)
 			}
 			plan := planner.Compute(req, pool)
 			taskID, err := s.cfg.Bridge.DispatchTask(ctx, req.Name, req, plan)
 			if err != nil {
-				return errTool("ARTEX bridge dispatch failed: " + err.Error())
+				d := apperr.ClassifyBridgeError(err, true)
+				if !req.FallbackLocal {
+					return errToolDetail(d)
+				}
+				sess := s.cfg.Registry.Create(plan)
+				bs := s.cfg.Bridge.ProbeSessionBridge(ctx, false, "")
+				res.SessionID = sess.ID
+				res.Plan = plan
+				res.ARTEXBridge = &bs
+				return okTool(res)
 			}
+			sess := s.cfg.Registry.Create(plan)
+			sess.SetARTEXTask(taskID)
+			nowUTC := time.Now().UTC().Format(time.RFC3339)
 			res.DispatchedToARTEX = true
 			res.TaskID = taskID
-			sess := s.cfg.Registry.Create(plan)
 			res.SessionID = sess.ID
 			res.Plan = plan
+			res.ARTEXBridge = &validator.BridgeStatus{
+				Configured:   true,
+				Connected:    true,
+				Degraded:     false,
+				Status:       "connected",
+				TaskID:       taskID,
+				TaskState:    "dispatched",
+				CheckedAtUTC: nowUTC,
+			}
 			return okTool(res)
 		}
 		plan := planner.Compute(req, planner.DefaultCatalog())
@@ -776,40 +900,60 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		return okTool(res)
 
 	case "copatel_session_authorize":
-		var req struct {
-			SessionID    string  `json:"session_id"`
-			Wave         int     `json:"wave"`
-			Method       string  `json:"method"`
-			AssetTier    string  `json:"asset_tier"`
-			BranchKey    string  `json:"branch_key"`
-			CostUSD      float64 `json:"cost_usd"`
-			EstimatedEV  float64 `json:"estimated_ev_usd"`
-			Tokens       int64   `json:"tokens"`
-			MadeProgress bool    `json:"made_progress"`
-			Hypothesis   string  `json:"hypothesis"`
-		}
+		var req mcpAuthorizeArgs
 		if err := json.Unmarshal(rawArgs, &req); err != nil {
-			return errTool("invalid arguments: " + err.Error())
+			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass a valid JSON object with session_id (or id), wave, cost_usd, and estimated_ev_usd.", false))
 		}
-		sess, ok := s.cfg.Registry.Get(strings.TrimSpace(req.SessionID))
+		sid := req.resolvedSessionID()
+		if sid == "" {
+			return errToolDetail(apperr.New(apperr.CodeMissingSessionID, "session_id is required", "Provide session_id (aliases id or session are also accepted).", false))
+		}
+		sess, ok := s.cfg.Registry.Get(sid)
 		if !ok {
-			return errTool("session not found: " + req.SessionID)
+			return errToolDetail(apperr.New(apperr.CodeSessionNotFound, "session not found: "+sid, "Start a new session with copatel_session_start.", false))
 		}
-		dec := sess.Authorize(req.Wave, req.Method, req.AssetTier, req.BranchKey, req.CostUSD, req.EstimatedEV, req.Tokens, req.MadeProgress, req.Hypothesis)
+		dec := sess.Authorize(req.Wave, req.Method, req.AssetTier, req.resolvedBranch(), req.resolvedCost(), req.resolvedEV(), req.Tokens, req.MadeProgress, req.Hypothesis)
 		return okTool(dec)
 
 	case "copatel_session_status":
 		var req struct {
 			SessionID string `json:"session_id"`
+			ID        string `json:"id"`
+			Session   string `json:"session"`
 		}
-		if err := json.Unmarshal(rawArgs, &req); err != nil || strings.TrimSpace(req.SessionID) == "" {
-			return errTool("session_id is required")
+		if err := json.Unmarshal(rawArgs, &req); err != nil {
+			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass a valid JSON object with session_id (or id).", false))
 		}
-		sess, ok := s.cfg.Registry.Get(strings.TrimSpace(req.SessionID))
+		sid := strings.TrimSpace(req.SessionID)
+		if sid == "" {
+			sid = strings.TrimSpace(req.ID)
+		}
+		if sid == "" {
+			sid = strings.TrimSpace(req.Session)
+		}
+		if sid == "" {
+			return errToolDetail(apperr.New(apperr.CodeMissingSessionID, "session_id is required", "Provide session_id (aliases id or session are also accepted).", false))
+		}
+		sess, ok := s.cfg.Registry.Get(sid)
 		if !ok {
-			return errTool("session not found: " + req.SessionID)
+			return errToolDetail(apperr.New(apperr.CodeSessionNotFound, "session not found: "+sid, "Start a new session with copatel_session_start.", false))
 		}
-		return okTool(sess.Snapshot())
+		snap := sess.Snapshot()
+		dispatched, taskID := sess.ARTEXTask()
+		var bs validator.BridgeStatus
+		if s.cfg.Bridge != nil {
+			bs = s.cfg.Bridge.ProbeSessionBridge(ctx, dispatched, taskID)
+		} else {
+			bs = validator.BridgeStatus{
+				Configured:   false,
+				Connected:    false,
+				Degraded:     false,
+				Status:       "standalone",
+				CheckedAtUTC: time.Now().UTC().Format(time.RFC3339),
+			}
+		}
+		snap.ARTEXBridge = &bs
+		return okTool(snap)
 
 	case "copatel_profiles":
 		configured := s.cfg.Bridge != nil && s.cfg.Bridge.Enabled()
@@ -818,7 +962,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			err  error
 		)
 		if configured {
-			pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			pctx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
 			pool, err = s.cfg.Bridge.FetchProfiles(pctx)
 			cancel()
 			if err != nil || len(pool) == 0 {
@@ -833,23 +977,20 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			"profiles":         pool,
 		}
 		if err != nil {
+			d := apperr.ClassifyBridgeError(err, false)
 			out["bridge_error"] = err.Error()
+			out["bridge_error_code"] = d.Code
 		}
 		return okTool(out)
 
 	default:
-		return errTool("unknown tool: " + name)
+		return errToolDetail(apperr.New(apperr.CodeUnknownTool, "unknown tool: "+name, "Available tools: copatel_plan, copatel_session_start (alias: session_start), copatel_session_authorize (alias: session_authorize), copatel_session_status (alias: session_status), copatel_validate, copatel_profiles.", false))
 	}
 }
 
 func (s *Server) fetchPool(ctx context.Context) []planner.ModelProfile {
 	if s.cfg.Bridge != nil && s.cfg.Bridge.Enabled() {
-		pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		profs, err := s.cfg.Bridge.FetchProfiles(pctx)
-		cancel()
-		if err == nil && len(profs) > 0 {
-			return profs
-		}
+		return s.cfg.Bridge.FetchProfilesCached(ctx)
 	}
 	return planner.DefaultCatalog()
 }
@@ -888,10 +1029,13 @@ func okTool(v any) toolResult {
 	}
 }
 
-func errTool(msg string) toolResult {
+func errToolDetail(d apperr.Detail) toolResult {
+	env := map[string]any{"error": d}
+	pretty, _ := json.MarshalIndent(env, "", "  ")
 	return toolResult{
-		Content: []toolContent{{Type: "text", Text: msg}},
-		IsError: true,
+		Content:           []toolContent{{Type: "text", Text: string(pretty)}},
+		StructuredContent: env,
+		IsError:           true,
 	}
 }
 
@@ -907,17 +1051,24 @@ func toolDefinitions() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "copatel_plan",
-			"description": "Compute a 3-regime Adaptive Swarm Matrix plan (scarcity / balanced / abundance), optimal worker count, Wave-1/Wave-2 USD caps, and bidirectional Token <-> USD conversion.",
+			"description": "Compute a 3-regime Adaptive Swarm Matrix plan (scarcity / balanced / abundance), optimal worker count, Wave-1/Wave-2 USD caps, and bidirectional Token <-> USD conversion. Tool alias: plan.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"target_url":          map[string]any{"type": "string", "description": "Target site or API URL"},
-					"description":         map[string]any{"type": "string", "description": "Optional assessment focus"},
+					"target_url":          map[string]any{"type": "string", "description": "Target site or API URL (aliases: target, url)"},
+					"target":              map[string]any{"type": "string", "description": "Alias for target_url"},
+					"url":                 map[string]any{"type": "string", "description": "Alias for target_url"},
+					"description":         map[string]any{"type": "string", "description": "Optional assessment focus (aliases: objective, goal)"},
+					"objective":           map[string]any{"type": "string", "description": "Alias for description"},
+					"goal":                map[string]any{"type": "string", "description": "Alias for description"},
 					"layers":              map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Subset of L1_WEB, L2_BACKEND, L3_INFRA, L4_SUPPLY_ACCESS"},
 					"budget_mode":         map[string]any{"type": "string", "enum": []string{"usd", "tokens"}, "description": "Primary budget input mode"},
-					"budget_usd":          map[string]any{"type": "number", "description": "Total USD budget cap (e.g. 12, 100, 1000)"},
-					"token_budget":        map[string]any{"type": "integer", "description": "Total token cap when budget_mode=tokens"},
-					"max_workers":         map[string]any{"type": "integer", "description": "Maximum worker ceiling (1..64)"},
+					"budget_usd":          map[string]any{"type": "number", "description": "Total USD budget cap (alias: budget)"},
+					"budget":              map[string]any{"type": "number", "description": "Alias for budget_usd"},
+					"token_budget":        map[string]any{"type": "integer", "description": "Total token cap (alias: tokens)"},
+					"tokens":              map[string]any{"type": "integer", "description": "Alias for token_budget"},
+					"max_workers":         map[string]any{"type": "integer", "description": "Maximum worker ceiling 1..64 (alias: workers)"},
+					"workers":             map[string]any{"type": "integer", "description": "Alias for max_workers"},
 					"enable_chains":       map[string]any{"type": "boolean", "description": "Reserve Wave-2 budget for cross-layer M3 chains (default true)"},
 					"early_stop_ev":       map[string]any{"type": "boolean", "description": "Enable Marginal-EV Early Stop (default true)"},
 					"routine_profile_id":  map[string]any{"type": "string", "description": "Routine worker model ID or 'auto'"},
@@ -927,19 +1078,25 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "copatel_validate",
-			"description": "Independently validate raw HTTP request/response evidence for concrete exploitation proof and calibrate Expected Value (EV) against 3-tier asset criticality (0% FP, Goodhart 1.00x).",
+			"description": "Independently validate raw HTTP request/response evidence for concrete exploitation proof and calibrate Expected Value (EV) against 3-tier asset criticality (0% FP, Goodhart 1.00x). Tool alias: validate.",
 			"inputSchema": map[string]any{
-				"type":     "object",
-				"required": []string{"target_url", "http_method", "status_code", "request_raw", "response_body"},
+				"type": "object",
 				"properties": map[string]any{
-					"target_url":       map[string]any{"type": "string"},
+					"target_url":       map[string]any{"type": "string", "description": "Target URL (aliases: target, url)"},
+					"target":           map[string]any{"type": "string", "description": "Alias for target_url"},
+					"url":              map[string]any{"type": "string", "description": "Alias for target_url"},
 					"layer":            map[string]any{"type": "string", "description": "L1_WEB | L2_BACKEND | L3_INFRA | L4_SUPPLY_ACCESS"},
 					"method":           map[string]any{"type": "string", "description": "M1_KNOWN_SIG | M2_CONFIG_ENUM | M3_LOGIC_CHAIN"},
 					"asset_tier":       map[string]any{"type": "string", "description": "Optional explicit A1_LOW | A2_MED | A3_CRITICAL"},
-					"http_method":      map[string]any{"type": "string"},
-					"status_code":      map[string]any{"type": "integer"},
-					"request_raw":      map[string]any{"type": "string"},
-					"response_body":    map[string]any{"type": "string"},
+					"http_method":      map[string]any{"type": "string", "description": "HTTP verb, e.g. GET or POST (alias: verb)"},
+					"verb":             map[string]any{"type": "string", "description": "Alias for http_method"},
+					"status_code":      map[string]any{"type": "integer", "description": "HTTP status code (alias: status)"},
+					"status":           map[string]any{"type": "integer", "description": "Alias for status_code"},
+					"request_raw":      map[string]any{"type": "string", "description": "Raw HTTP request (alias: request)"},
+					"request":          map[string]any{"type": "string", "description": "Alias for request_raw"},
+					"response_body":    map[string]any{"type": "string", "description": "Raw HTTP response body (aliases: response, body)"},
+					"response":         map[string]any{"type": "string", "description": "Alias for response_body"},
+					"body":             map[string]any{"type": "string", "description": "Alias for response_body"},
 					"response_headers": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
 					"claimed_loss_usd": map[string]any{"type": "number"},
 					"chain_depth":      map[string]any{"type": "integer"},
@@ -948,18 +1105,25 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "copatel_session_start",
-			"description": "Create a stateful Wave-1/Wave-2 & M3 Circuit Breaker guard session (and dispatch to ARTEX if bridged).",
+			"description": "Create a stateful Wave-1/Wave-2 & M3 Circuit Breaker guard session (and dispatch to ARTEX if bridged). Tool aliases: session_start, start_session. Accepts target_url (or target / url) and description (or objective / goal).",
 			"inputSchema": map[string]any{
-				"type":     "object",
-				"required": []string{"target_url"},
+				"type": "object",
 				"properties": map[string]any{
-					"target_url":          map[string]any{"type": "string"},
+					"target_url":          map[string]any{"type": "string", "description": "Required target URL (aliases: target, url)"},
+					"target":              map[string]any{"type": "string", "description": "Alias for target_url"},
+					"url":                 map[string]any{"type": "string", "description": "Alias for target_url"},
 					"name":                map[string]any{"type": "string"},
-					"description":         map[string]any{"type": "string"},
+					"description":         map[string]any{"type": "string", "description": "Task objective or focus (aliases: objective, goal)"},
+					"objective":           map[string]any{"type": "string", "description": "Alias for description"},
+					"goal":                map[string]any{"type": "string", "description": "Alias for description"},
+					"fallback_local":      map[string]any{"type": "boolean", "description": "When true, fall back to a local guard session if bridged ARTEX is unreachable"},
 					"budget_mode":         map[string]any{"type": "string", "enum": []string{"usd", "tokens"}},
-					"budget_usd":          map[string]any{"type": "number"},
-					"token_budget":        map[string]any{"type": "integer"},
-					"max_workers":         map[string]any{"type": "integer"},
+					"budget_usd":          map[string]any{"type": "number", "description": "Total USD budget (alias: budget)"},
+					"budget":              map[string]any{"type": "number", "description": "Alias for budget_usd"},
+					"token_budget":        map[string]any{"type": "integer", "description": "Total token cap (alias: tokens)"},
+					"tokens":              map[string]any{"type": "integer", "description": "Alias for token_budget"},
+					"max_workers":         map[string]any{"type": "integer", "description": "Max worker ceiling (alias: workers)"},
+					"workers":             map[string]any{"type": "integer", "description": "Alias for max_workers"},
 					"layers":              map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 					"enable_chains":       map[string]any{"type": "boolean"},
 					"early_stop_ev":       map[string]any{"type": "boolean"},
@@ -970,18 +1134,23 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "copatel_session_authorize",
-			"description": "Authorize a candidate worker probe against Wave-1/Wave-2 caps, Marginal-EV floor, and sticky M3 logic-chain circuit breaker.",
+			"description": "Authorize a candidate worker probe against Wave-1/Wave-2 caps, Marginal-EV floor, and sticky M3 logic-chain circuit breaker. Tool aliases: session_authorize, authorize_probe.",
 			"inputSchema": map[string]any{
-				"type":     "object",
-				"required": []string{"session_id", "wave", "cost_usd", "estimated_ev_usd"},
+				"type": "object",
 				"properties": map[string]any{
-					"session_id":       map[string]any{"type": "string"},
+					"session_id":       map[string]any{"type": "string", "description": "Required session ID (aliases: id, session)"},
+					"id":               map[string]any{"type": "string", "description": "Alias for session_id"},
+					"session":          map[string]any{"type": "string", "description": "Alias for session_id"},
 					"wave":             map[string]any{"type": "integer", "description": "1 (surface) or 2 (cross-layer chain)"},
 					"method":           map[string]any{"type": "string"},
 					"asset_tier":       map[string]any{"type": "string"},
-					"branch_key":       map[string]any{"type": "string"},
-					"cost_usd":         map[string]any{"type": "number"},
-					"estimated_ev_usd": map[string]any{"type": "number"},
+					"branch_key":       map[string]any{"type": "string", "description": "Logic-chain branch identifier (alias: branch)"},
+					"branch":           map[string]any{"type": "string", "description": "Alias for branch_key"},
+					"cost_usd":         map[string]any{"type": "number", "description": "Estimated step USD cost (alias: cost)"},
+					"cost":             map[string]any{"type": "number", "description": "Alias for cost_usd"},
+					"estimated_ev_usd": map[string]any{"type": "number", "description": "Estimated Expected Value in USD (aliases: estimated_ev, ev)"},
+					"estimated_ev":     map[string]any{"type": "number", "description": "Alias for estimated_ev_usd"},
+					"ev":               map[string]any{"type": "number", "description": "Alias for estimated_ev_usd"},
 					"tokens":           map[string]any{"type": "integer"},
 					"made_progress":    map[string]any{"type": "boolean"},
 					"hypothesis":       map[string]any{"type": "string"},
@@ -990,18 +1159,19 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "copatel_session_status",
-			"description": "Inspect live Wave-1/Wave-2 spend, remaining budget, active branches, and HITL escalations for a guard session.",
+			"description": "Inspect live Wave-1/Wave-2 spend, remaining budget, active branches, HITL escalations, and non-blocking ARTEX bridge status for a guard session. Tool aliases: session_status, get_session_status.",
 			"inputSchema": map[string]any{
-				"type":     "object",
-				"required": []string{"session_id"},
+				"type": "object",
 				"properties": map[string]any{
-					"session_id": map[string]any{"type": "string"},
+					"session_id": map[string]any{"type": "string", "description": "Required session ID (aliases: id, session)"},
+					"id":         map[string]any{"type": "string", "description": "Alias for session_id"},
+					"session":    map[string]any{"type": "string", "description": "Alias for session_id"},
 				},
 			},
 		},
 		{
 			"name":        "copatel_profiles",
-			"description": "List available LLM profiles and blended per-1M token USD pricing.",
+			"description": "List available LLM profiles and blended per-1M token USD pricing. Tool alias: profiles.",
 			"inputSchema": map[string]any{
 				"type":       "object",
 				"properties": map[string]any{},

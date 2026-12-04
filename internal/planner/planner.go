@@ -53,6 +53,7 @@ type PlanRequest struct {
 	Layers            []string `json:"layers"`
 	EnableChains      bool     `json:"enable_chains"`
 	EarlyStopEV       bool     `json:"early_stop_ev"`
+	FallbackLocal     bool     `json:"fallback_local,omitempty"`
 	BudgetMode        string   `json:"budget_mode"`
 	BudgetUSD         float64  `json:"budget_usd"`
 	TokenBudget       int64    `json:"token_budget"`
@@ -61,18 +62,50 @@ type PlanRequest struct {
 	FlagshipProfileID string   `json:"flagship_profile_id,omitempty"`
 }
 
-// UnmarshalJSON decodes PlanRequest while defaulting omitted enable_chains and early_stop_ev fields to true.
+// UnmarshalJSON decodes PlanRequest while accepting natural agent aliases (target/url, objective/goal, budget, tokens, workers) and defaulting omitted enable_chains and early_stop_ev fields to true.
 func (r *PlanRequest) UnmarshalJSON(data []byte) error {
 	type alias PlanRequest
 	aux := struct {
 		*alias
-		EnableChains *bool `json:"enable_chains"`
-		EarlyStopEV  *bool `json:"early_stop_ev"`
+		Target       string   `json:"target"`
+		URL          string   `json:"url"`
+		Objective    string   `json:"objective"`
+		Goal         string   `json:"goal"`
+		Budget       *float64 `json:"budget"`
+		Tokens       *int64   `json:"tokens"`
+		Workers      *int     `json:"workers"`
+		EnableChains *bool    `json:"enable_chains"`
+		EarlyStopEV  *bool    `json:"early_stop_ev"`
 	}{
 		alias: (*alias)(r),
 	}
 	if err := json.Unmarshal(data, &aux); err != nil {
 		return err
+	}
+	if strings.TrimSpace(r.TargetURL) == "" {
+		switch {
+		case strings.TrimSpace(aux.Target) != "":
+			r.TargetURL = aux.Target
+		case strings.TrimSpace(aux.URL) != "":
+			r.TargetURL = aux.URL
+		}
+	}
+	if strings.TrimSpace(r.Description) == "" {
+		switch {
+		case strings.TrimSpace(aux.Objective) != "":
+			r.Description = aux.Objective
+		case strings.TrimSpace(aux.Goal) != "":
+			r.Description = aux.Goal
+		}
+	}
+	if r.BudgetUSD == 0 && aux.Budget != nil {
+		r.BudgetUSD = *aux.Budget
+	}
+	if r.TokenBudget == 0 && aux.Tokens != nil {
+		r.TokenBudget = *aux.Tokens
+	}
+	if r.MaxWorkers == 0 && aux.Workers != nil {
+		r.MaxWorkers = *aux.Workers
 	}
 	r.EnableChains = aux.EnableChains == nil || *aux.EnableChains
 	r.EarlyStopEV = aux.EarlyStopEV == nil || *aux.EarlyStopEV

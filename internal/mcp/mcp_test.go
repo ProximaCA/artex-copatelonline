@@ -10,9 +10,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ProximaCA/artex-copatelonline/internal/apperr"
+	"github.com/ProximaCA/artex-copatelonline/internal/bridge"
 	"github.com/ProximaCA/artex-copatelonline/internal/telemetry"
 	"github.com/ProximaCA/artex-copatelonline/internal/validator"
 )
@@ -177,5 +180,179 @@ func TestStdioAndStreamableHTTPMCPFullLifecycle(t *testing.T) {
 	err = srv.ServeStdio(cctx, pr, io.Discard)
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected DeadlineExceeded on idle pipe cancellation, got %v", err)
+	}
+}
+
+func TestAliasesStandardizedErrorsAndDegradedSessionStatus(t *testing.T) {
+	reg := validator.NewRegistry()
+	srv := New(Config{
+		Version:  "v2.2.4",
+		Registry: reg,
+	})
+
+	callTool := func(s *Server, name, argsJSON string) toolResult {
+		t.Helper()
+		rawReq := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":%q,"arguments":%s}}`, name, argsJSON)
+		respBytes, ok := s.dispatchBytes(context.Background(), []byte(rawReq), nil)
+		if !ok {
+			t.Fatalf("expected synchronous JSON-RPC reply for %s", name)
+		}
+		var env struct {
+			Result toolResult `json:"result"`
+		}
+		if err := json.Unmarshal(respBytes, &env); err != nil {
+			t.Fatalf("unmarshal toolResult for %s: %v (%s)", name, err, string(respBytes))
+		}
+		return env.Result
+	}
+
+	// 1. Tool & parameter aliases: session_start(target+objective+budget+workers) -> session_authorize(id+cost+ev) -> session_status(id) -> validate(url+verb+status+request+body).
+	startRes := callTool(srv, "session_start", `{"target":"https://pay.example.com","objective":"audit checkout","budget":12,"workers":4}`)
+	if startRes.IsError {
+		t.Fatalf("expected session_start alias with target+objective to succeed, got error: %+v", startRes)
+	}
+	startBody, _ := json.Marshal(startRes.StructuredContent)
+	var launched bridge.LaunchResult
+	_ = json.Unmarshal(startBody, &launched)
+	if !strings.HasPrefix(launched.SessionID, "copatel-") || launched.Plan.Regime != "scarcity" || launched.Plan.MaxWorkersCap != 4 {
+		t.Fatalf("unexpected launched session via aliases: %+v", launched)
+	}
+
+	authRes := callTool(srv, "session_authorize", fmt.Sprintf(`{"id":%q,"wave":1,"method":"M1_KNOWN_SIG","cost":0.5,"ev":25000}`, launched.SessionID))
+	if authRes.IsError {
+		t.Fatalf("expected session_authorize alias with id+cost+ev to succeed, got %+v", authRes)
+	}
+	authBody, _ := json.Marshal(authRes.StructuredContent)
+	var dec validator.ProbeDecision
+	_ = json.Unmarshal(authBody, &dec)
+	if !dec.Allowed {
+		t.Fatalf("expected probe to be authorized via aliases, got %+v", dec)
+	}
+
+	stRes := callTool(srv, "session_status", fmt.Sprintf(`{"id":%q}`, launched.SessionID))
+	if stRes.IsError {
+		t.Fatalf("expected session_status alias with id to succeed, got %+v", stRes)
+	}
+	stBody, _ := json.Marshal(stRes.StructuredContent)
+	var snap validator.SessionSnapshot
+	_ = json.Unmarshal(stBody, &snap)
+	if snap.Wave1SpentUSD != 0.5 || snap.ARTEXBridge == nil || snap.ARTEXBridge.Status != "standalone" {
+		t.Fatalf("expected Wave1SpentUSD=0.5 and standalone artex_bridge, got %+v (bridge=%+v)", snap, snap.ARTEXBridge)
+	}
+
+	valRes := callTool(srv, "validate", `{"url":"https://pay.example.com/api/me","verb":"GET","status":200,"request":"GET /api/me HTTP/1.1","body":"{\"role\":\"admin\"}"}`)
+	if valRes.IsError {
+		t.Fatalf("expected validate alias to succeed, got %+v", valRes)
+	}
+	valBody, _ := json.Marshal(valRes.StructuredContent)
+	var verdict validator.Verdict
+	_ = json.Unmarshal(valBody, &verdict)
+	if !verdict.Accepted {
+		t.Fatalf("expected concrete admin proof accepted via field aliases, got %+v", verdict)
+	}
+
+	// 2. Standardized structured errors across missing fields, unknown sessions, and unknown tools.
+	assertToolErrCode := func(res toolResult, wantCode string) {
+		t.Helper()
+		if !res.IsError {
+			t.Fatalf("expected isError=true (want %s), got %+v", wantCode, res)
+		}
+		raw, _ := json.Marshal(res.StructuredContent)
+		var errEnv struct {
+			Error apperr.Detail `json:"error"`
+		}
+		if err := json.Unmarshal(raw, &errEnv); err != nil {
+			t.Fatalf("expected structured error envelope, got %v (%s)", err, string(raw))
+		}
+		if errEnv.Error.Code != wantCode || errEnv.Error.Message == "" || errEnv.Error.Hint == "" {
+			t.Fatalf("expected code=%s with message and hint, got %+v", wantCode, errEnv.Error)
+		}
+	}
+
+	assertToolErrCode(callTool(srv, "session_start", `{}`), apperr.CodeMissingTargetURL)
+	assertToolErrCode(callTool(srv, "session_status", `{}`), apperr.CodeMissingSessionID)
+	assertToolErrCode(callTool(srv, "session_status", `{"id":"copatel-missing"}`), apperr.CodeSessionNotFound)
+	assertToolErrCode(callTool(srv, "nonexistent_tool", `{}`), apperr.CodeUnknownTool)
+
+	// 3. Hung / disconnected ARTEX server: session_status never stalls and trips 0ms fast-fail circuit breaker.
+	var hangARTEX atomic.Bool
+	var upstreamHits atomic.Int32
+	artexSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		if hangARTEX.Load() {
+			<-r.Context().Done()
+			return
+		}
+		switch {
+		case r.URL.Path == "/api/llm/profiles":
+			_ = json.NewEncoder(w).Encode(map[string]any{"profiles": []any{}})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/tasks":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "task-777"})
+		case strings.HasPrefix(r.URL.Path, "/api/tasks/"):
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "task-777", "status": "running"})
+		}
+	}))
+	defer artexSrv.Close()
+
+	bridgedSrv := New(Config{
+		Version:  "v2.2.4",
+		Bridge:   bridge.NewClient(artexSrv.URL, "artex-jwt"),
+		Registry: validator.NewRegistry(),
+	})
+
+	bStart := callTool(bridgedSrv, "session_start", `{"url":"https://vault.example.com","goal":"deep chain","budget":100}`)
+	if bStart.IsError {
+		t.Fatalf("bridged session_start failed: %+v", bStart)
+	}
+	bStartBytes, _ := json.Marshal(bStart.StructuredContent)
+	var bLaunched bridge.LaunchResult
+	_ = json.Unmarshal(bStartBytes, &bLaunched)
+	if !bLaunched.DispatchedToARTEX || bLaunched.TaskID != "task-777" {
+		t.Fatalf("expected dispatched_to_artex=true task_id=task-777, got %+v", bLaunched)
+	}
+
+	healthyStatus := callTool(bridgedSrv, "session_status", fmt.Sprintf(`{"id":%q}`, bLaunched.SessionID))
+	hsBytes, _ := json.Marshal(healthyStatus.StructuredContent)
+	var hsSnap validator.SessionSnapshot
+	_ = json.Unmarshal(hsBytes, &hsSnap)
+	if hsSnap.ARTEXBridge == nil || !hsSnap.ARTEXBridge.Connected || hsSnap.ARTEXBridge.TaskState != "running" {
+		t.Fatalf("expected healthy connected artex_bridge with task_state=running, got %+v", hsSnap.ARTEXBridge)
+	}
+
+	// Simulate ARTEX freezing mid-session.
+	hangARTEX.Store(true)
+	t0 := time.Now()
+	degraded1 := callTool(bridgedSrv, "session_status", fmt.Sprintf(`{"id":%q}`, bLaunched.SessionID))
+	firstDur := time.Since(t0)
+	if degraded1.IsError {
+		t.Fatalf("expected session_status to succeed locally even when ARTEX hangs, got %+v", degraded1)
+	}
+	if firstDur > 750*time.Millisecond {
+		t.Fatalf("expected bounded micro-timeout (<750ms) on first ARTEX hang, took %v", firstDur)
+	}
+	d1Bytes, _ := json.Marshal(degraded1.StructuredContent)
+	var d1Snap validator.SessionSnapshot
+	_ = json.Unmarshal(d1Bytes, &d1Snap)
+	if d1Snap.ARTEXBridge == nil || !d1Snap.ARTEXBridge.Degraded || d1Snap.ARTEXBridge.ErrorCode != apperr.CodeARTEXTimeout {
+		t.Fatalf("expected degraded artex_bridge with ARTEX_TIMEOUT, got %+v", d1Snap.ARTEXBridge)
+	}
+
+	// Circuit breaker is now open: subsequent session_status and plan calls must fast-fail in <50ms with zero upstream hits!
+	hitsBeforeFast := upstreamHits.Load()
+	t1 := time.Now()
+	degraded2 := callTool(bridgedSrv, "session_status", fmt.Sprintf(`{"id":%q}`, bLaunched.SessionID))
+	planFast := callTool(bridgedSrv, "plan", `{"target":"https://vault.example.com","budget":50}`)
+	fastDur := time.Since(t1)
+	if degraded2.IsError || planFast.IsError {
+		t.Fatalf("expected open-circuit session_status and plan to succeed, got %+v / %+v", degraded2, planFast)
+	}
+	if fastDur > 80*time.Millisecond || upstreamHits.Load() != hitsBeforeFast {
+		t.Fatalf("expected 0ms fast-fail with zero upstream hits while breaker is open, took %v (hits %d -> %d)", fastDur, hitsBeforeFast, upstreamHits.Load())
+	}
+
+	// Explicit fallback_local=true creates a local session immediately even while ARTEX is hung.
+	fbStart := callTool(bridgedSrv, "session_start", `{"target":"https://vault.example.com","objective":"offline guard","fallback_local":true}`)
+	if fbStart.IsError {
+		t.Fatalf("expected fallback_local=true session_start to succeed while ARTEX is down, got %+v", fbStart)
 	}
 }

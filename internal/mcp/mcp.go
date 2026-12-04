@@ -195,25 +195,43 @@ func readStdioFrame(br *bufio.Reader) ([]byte, bool, error) {
 			continue
 		}
 
-		if bytes.HasPrefix(bytes.ToLower(trimmed), []byte("content-length:")) {
-			valStr := strings.TrimSpace(string(trimmed[len("content-length:"):]))
-			length, convErr := strconv.Atoi(valStr)
-			if convErr != nil || length < 0 || length > maxMCPMessageBytes {
-				return nil, true, fmt.Errorf("invalid MCP Content-Length %q", valStr)
+		lower := bytes.ToLower(trimmed)
+		if bytes.HasPrefix(lower, []byte("content-length:")) || bytes.HasPrefix(lower, []byte("content-type:")) {
+			if len(line) > maxLSPHeaderLineBytes {
+				return nil, true, errors.New("MCP header line exceeds limit")
 			}
+			contentLen := -1
 			for hdrIdx := range maxLSPHeaderLines {
-				hdrLine, hdrErr := readBoundedLine(br, maxLSPHeaderLineBytes)
-				if hdrErr != nil {
-					return nil, true, hdrErr
+				if hdrIdx > 0 {
+					hdrLine, hdrErr := readBoundedLine(br, maxLSPHeaderLineBytes)
+					if hdrErr != nil {
+						return nil, true, hdrErr
+					}
+					trimmed = bytes.TrimSpace(hdrLine)
+					if len(trimmed) == 0 {
+						break
+					}
+					lower = bytes.ToLower(trimmed)
 				}
-				if len(bytes.TrimSpace(hdrLine)) == 0 {
-					break
+				if bytes.HasPrefix(lower, []byte("content-length:")) {
+					valStr := strings.TrimSpace(string(trimmed[len("content-length:"):]))
+					n, convErr := strconv.Atoi(valStr)
+					if convErr != nil || n < 0 || n > maxMCPMessageBytes {
+						return nil, true, fmt.Errorf("invalid MCP Content-Length %q", valStr)
+					}
+					if contentLen >= 0 && contentLen != n {
+						return nil, true, errors.New("conflicting MCP Content-Length headers")
+					}
+					contentLen = n
 				}
 				if hdrIdx == maxLSPHeaderLines-1 {
 					return nil, true, errors.New("too many MCP header lines")
 				}
 			}
-			buf := make([]byte, length)
+			if contentLen < 0 {
+				return nil, true, errors.New("missing Content-Length in MCP header block")
+			}
+			buf := make([]byte, contentLen)
 			if _, readErr := io.ReadFull(br, buf); readErr != nil {
 				return nil, true, readErr
 			}

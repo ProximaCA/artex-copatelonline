@@ -49,7 +49,7 @@ func TestStdioAndStreamableHTTPMCPFullLifecycle(t *testing.T) {
 		t.Fatalf("expected abundance plan in tool call response, got %s", lines[2])
 	}
 
-	// 2. Test Content-Length LSP framing over stdio.
+	// 2. Test Content-Length LSP framing over stdio (both standard order and Content-Type preceding Content-Length).
 	pingBody := `{"jsonrpc":"2.0","id":99,"method":"ping"}`
 	lspFrame := fmt.Sprintf("Content-Length: %d\r\n\r\n%s", len(pingBody), pingBody)
 	out.Reset()
@@ -58,6 +58,20 @@ func TestStdioAndStreamableHTTPMCPFullLifecycle(t *testing.T) {
 	}
 	if !strings.HasPrefix(out.String(), "Content-Length:") {
 		t.Fatalf("expected Content-Length reply, got %q", out.String())
+	}
+
+	ctFirstFrame := fmt.Sprintf("Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: %d\r\n\r\n%s", len(pingBody), pingBody)
+	out.Reset()
+	if err := srv.ServeStdio(context.Background(), strings.NewReader(ctFirstFrame), &out); err != nil {
+		t.Fatalf("ServeStdio Content-Type-first LSP failed: %v", err)
+	}
+	if !strings.HasPrefix(out.String(), "Content-Length:") || strings.Contains(out.String(), "-32700") {
+		t.Fatalf("expected clean Content-Length reply without parse error when Content-Type is first, got %q", out.String())
+	}
+
+	out.Reset()
+	if err := srv.ServeStdio(context.Background(), strings.NewReader("Content-Type: application/json\r\n\r\n"), &out); err == nil {
+		t.Fatalf("expected error on LSP header block missing Content-Length")
 	}
 
 	// 3. Test Streamable HTTP MCP (session_start -> session_authorize -> session_status -> validate).

@@ -9,7 +9,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/url"
 	"strings"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/bridge"
@@ -45,21 +44,25 @@ func EmbeddedAgentsMarkdown() string {
 
 // Options configures optional dependencies for Engine.
 type Options struct {
-	Version    string
-	AdminToken string
-	Bridge     *bridge.Client
-	Telemetry  *telemetry.Tracker
-	Registry   *validator.Registry
+	Version      string
+	AdminToken   string
+	BindHost     string
+	AllowedHosts []string
+	Bridge       *bridge.Client
+	Telemetry    *telemetry.Tracker
+	Registry     *validator.Registry
 }
 
 // Engine serves the Copatel Online console, Streamable HTTP MCP, planning API, and Day-1 telemetry.
 type Engine struct {
-	version    string
-	adminToken string
-	artex      *bridge.Client
-	telemetry  *telemetry.Tracker
-	registry   *validator.Registry
-	mcpServer  *mcp.Server
+	version      string
+	adminToken   string
+	allowedHosts map[string]struct{}
+	allowAnyHost bool
+	artex        *bridge.Client
+	telemetry    *telemetry.Tracker
+	registry     *validator.Registry
+	mcpServer    *mcp.Server
 }
 
 // New constructs an Engine with default in-memory telemetry and session registry.
@@ -88,21 +91,26 @@ func NewWithOptions(opts Options) *Engine {
 		opts.Version = "v2.2.2"
 	}
 
+	allowed, allowAny := mcp.BuildAllowedHosts(opts.BindHost, opts.AllowedHosts)
 	eng := &Engine{
-		version:    opts.Version,
-		adminToken: strings.TrimSpace(opts.AdminToken),
-		artex:      opts.Bridge,
-		telemetry:  opts.Telemetry,
-		registry:   opts.Registry,
+		version:      opts.Version,
+		adminToken:   strings.TrimSpace(opts.AdminToken),
+		allowedHosts: allowed,
+		allowAnyHost: allowAny,
+		artex:        opts.Bridge,
+		telemetry:    opts.Telemetry,
+		registry:     opts.Registry,
 	}
 	eng.mcpServer = mcp.New(mcp.Config{
-		Version:   opts.Version,
-		SkillDoc:  embeddedSkill,
-		AgentsDoc: embeddedAgentsDoc,
-		Bridge:    opts.Bridge,
-		Registry:  opts.Registry,
-		Telemetry: opts.Telemetry,
-		AdminAuth: eng.authorizedAdmin,
+		Version:      opts.Version,
+		SkillDoc:     embeddedSkill,
+		AgentsDoc:    embeddedAgentsDoc,
+		Bridge:       opts.Bridge,
+		Registry:     opts.Registry,
+		Telemetry:    opts.Telemetry,
+		BindHost:     opts.BindHost,
+		AllowedHosts: opts.AllowedHosts,
+		AdminAuth:    eng.authorizedAdmin,
 	})
 	return eng
 }
@@ -133,7 +141,17 @@ func (e *Engine) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/launch", e.handleLaunch)
 	mux.HandleFunc("GET /api/v1/sessions/{id}", e.handleSessionStatus)
 	mux.HandleFunc("POST /api/v1/sessions/{id}/authorize", e.handleAuthorize)
-	return mux
+	return e.allowedHostGuard(mux)
+}
+
+func (e *Engine) allowedHostGuard(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if code, msg := mcp.ValidateRequestOriginAndHost(r, e.allowedHosts, e.allowAnyHost); code != 0 {
+			writeError(w, code, msg)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (e *Engine) handleUI(w http.ResponseWriter, r *http.Request) {
@@ -240,7 +258,7 @@ func (e *Engine) handleProfiles(w http.ResponseWriter, r *http.Request) {
 }
 
 func (e *Engine) handlePlan(w http.ResponseWriter, r *http.Request) {
-	if code, msg := checkJSONPostGuard(r); code != 0 {
+	if code, msg := e.checkJSONPostGuard(r); code != 0 {
 		writeError(w, code, msg)
 		return
 	}
@@ -267,7 +285,7 @@ func (e *Engine) handlePlan(w http.ResponseWriter, r *http.Request) {
 }
 
 func (e *Engine) handleValidate(w http.ResponseWriter, r *http.Request) {
-	if code, msg := checkJSONPostGuard(r); code != 0 {
+	if code, msg := e.checkJSONPostGuard(r); code != 0 {
 		writeError(w, code, msg)
 		return
 	}
@@ -281,7 +299,7 @@ func (e *Engine) handleValidate(w http.ResponseWriter, r *http.Request) {
 }
 
 func (e *Engine) handleLaunch(w http.ResponseWriter, r *http.Request) {
-	if code, msg := checkJSONPostGuard(r); code != 0 {
+	if code, msg := e.checkJSONPostGuard(r); code != 0 {
 		writeError(w, code, msg)
 		return
 	}
@@ -349,7 +367,7 @@ type authorizeRequest struct {
 }
 
 func (e *Engine) handleAuthorize(w http.ResponseWriter, r *http.Request) {
-	if code, msg := checkJSONPostGuard(r); code != 0 {
+	if code, msg := e.checkJSONPostGuard(r); code != 0 {
 		writeError(w, code, msg)
 		return
 	}
@@ -369,12 +387,9 @@ func (e *Engine) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, dec)
 }
 
-func checkJSONPostGuard(r *http.Request) (int, string) {
-	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-		parsed, err := url.Parse(origin)
-		if err != nil || parsed.Host == "" || !strings.EqualFold(parsed.Host, r.Host) {
-			return http.StatusForbidden, "cross-origin POST rejected"
-		}
+func (e *Engine) checkJSONPostGuard(r *http.Request) (int, string) {
+	if code, msg := mcp.ValidateRequestOriginAndHost(r, e.allowedHosts, e.allowAnyHost); code != 0 {
+		return code, msg
 	}
 	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
 	if !strings.HasPrefix(ct, "application/json") {

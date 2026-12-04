@@ -93,6 +93,7 @@ func runServe(args []string, version string, stdout, stderr io.Writer) error {
 	artexToken := fs.String("artex-token", os.Getenv("COPATEL_ARTEX_TOKEN"), "optional ARTEX bearer token")
 	telemetryFile := fs.String("telemetry-file", envOrDefault("COPATEL_TELEMETRY_FILE", "data/telemetry.jsonl"), "append-only JSONL file for Day-1 agent telemetry ('' disables disk persistence)")
 	adminToken := fs.String("admin-token", os.Getenv("COPATEL_ADMIN_TOKEN"), "optional bearer/query key protecting /stats and /api/v1/stats")
+	allowedHosts := fs.String("allowed-hosts", os.Getenv("COPATEL_ALLOWED_HOSTS"), "optional comma-separated allowed Host headers when behind a reverse proxy")
 	showVersion := fs.Bool("version", false, "print version and exit")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -111,12 +112,18 @@ func runServe(args []string, version string, stdout, stderr io.Writer) error {
 	}
 
 	addr := net.JoinHostPort(*host, strconv.Itoa(*port))
+	var extraHosts []string
+	if strings.TrimSpace(*allowedHosts) != "" {
+		extraHosts = strings.Split(*allowedHosts, ",")
+	}
 	eng := server.NewWithOptions(server.Options{
-		Version:    version,
-		AdminToken: *adminToken,
-		Bridge:     bridge.NewClient(*artexURL, *artexToken),
-		Telemetry:  tr,
-		Registry:   validator.NewRegistry(),
+		Version:      version,
+		AdminToken:   *adminToken,
+		BindHost:     *host,
+		AllowedHosts: extraHosts,
+		Bridge:       bridge.NewClient(*artexURL, *artexToken),
+		Telemetry:    tr,
+		Registry:     validator.NewRegistry(),
 	})
 
 	httpSrv := &http.Server{

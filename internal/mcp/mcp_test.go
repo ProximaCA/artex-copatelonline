@@ -97,7 +97,7 @@ func TestStdioAndStreamableHTTPMCPFullLifecycle(t *testing.T) {
 	}
 	_ = sseResp.Body.Close()
 
-	// 5. Cross-origin POST and text/plain POST must be rejected (CSRF / DNS rebinding guard).
+	// 5. Cross-origin POST, DNS-rebound Host header, and text/plain POST must be rejected (CSRF / DNS rebinding guard).
 	csrfReq, _ := http.NewRequest(http.MethodPost, ts.URL, strings.NewReader(startReq))
 	csrfReq.Header.Set("Origin", "https://evil.example")
 	csrfReq.Header.Set("Content-Type", "application/json")
@@ -106,6 +106,16 @@ func TestStdioAndStreamableHTTPMCPFullLifecycle(t *testing.T) {
 		t.Fatalf("expected 403 on cross-origin POST /mcp, got %v", csrfResp)
 	}
 	_ = csrfResp.Body.Close()
+
+	rebindReq, _ := http.NewRequest(http.MethodPost, ts.URL, strings.NewReader(startReq))
+	rebindReq.Host = "rebind.evil.example:8790"
+	rebindReq.Header.Set("Origin", "http://rebind.evil.example:8790")
+	rebindReq.Header.Set("Content-Type", "application/json")
+	rebindResp, err := http.DefaultClient.Do(rebindReq)
+	if err != nil || rebindResp.StatusCode != http.StatusMisdirectedRequest {
+		t.Fatalf("expected 421 on DNS-rebound Host /mcp, got %v", rebindResp)
+	}
+	_ = rebindResp.Body.Close()
 
 	plainResp, err := http.Post(ts.URL, "text/plain", strings.NewReader(startReq))
 	if err != nil || plainResp.StatusCode != http.StatusUnsupportedMediaType {

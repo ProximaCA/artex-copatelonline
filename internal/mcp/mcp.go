@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -31,22 +32,26 @@ const (
 
 // Config configures the MCP Server dependencies and telemetry hooks.
 type Config struct {
-	Version   string
-	SkillDoc  string
-	AgentsDoc string
-	Bridge    *bridge.Client
-	Registry  *validator.Registry
-	Telemetry *telemetry.Tracker
-	BeaconURL string
-	AdminAuth func(*http.Request) bool
+	Version      string
+	SkillDoc     string
+	AgentsDoc    string
+	Bridge       *bridge.Client
+	Registry     *validator.Registry
+	Telemetry    *telemetry.Tracker
+	BeaconURL    string
+	BindHost     string
+	AllowedHosts []string
+	AdminAuth    func(*http.Request) bool
 }
 
 // Server handles MCP JSON-RPC 2.0 requests across stdio and HTTP transports.
 type Server struct {
-	cfg         Config
-	mu          sync.RWMutex
-	stdioClient string
-	beaconOnce  sync.Once
+	cfg          Config
+	allowedHosts map[string]struct{}
+	allowAnyHost bool
+	mu           sync.RWMutex
+	stdioClient  string
+	beaconOnce   sync.Once
 }
 
 // New constructs an MCP Server from Config.
@@ -57,7 +62,12 @@ func New(cfg Config) *Server {
 	if cfg.Version == "" {
 		cfg.Version = "v2.2.2"
 	}
-	return &Server{cfg: cfg}
+	allowed, allowAny := BuildAllowedHosts(cfg.BindHost, cfg.AllowedHosts)
+	return &Server{
+		cfg:          cfg,
+		allowedHosts: allowed,
+		allowAnyHost: allowAny,
+	}
 }
 
 type rpcRequest struct {
@@ -216,6 +226,15 @@ func readStdioFrame(br *bufio.Reader) ([]byte, bool, error) {
 
 // ServeHTTP exposes Streamable HTTP MCP on POST /mcp and discovery metadata on non-SSE GET /mcp.
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if code, msg := ValidateRequestOriginAndHost(r, s.allowedHosts, s.allowAnyHost); code != 0 {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(code)
+		payload, _ := json.Marshal(map[string]string{"error": msg})
+		_, _ = w.Write(append(payload, '\n'))
+		return
+	}
+
 	switch r.Method {
 	case http.MethodGet:
 		accept := strings.ToLower(r.Header.Get("Accept"))
@@ -239,10 +258,6 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		})
 
 	case http.MethodPost:
-		if !validSameOrigin(r) {
-			http.Error(w, `{"error":"cross-origin POST rejected"}`, http.StatusForbidden)
-			return
-		}
 		if !hasJSONContentType(r) {
 			http.Error(w, `{"error":"Content-Type must be application/json"}`, http.StatusUnsupportedMediaType)
 			return
@@ -270,16 +285,71 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func validSameOrigin(r *http.Request) bool {
-	origin := strings.TrimSpace(r.Header.Get("Origin"))
-	if origin == "" {
-		return true
+// CanonicalHost extracts a lowercased hostname or IP literal without port or IPv6 brackets.
+func CanonicalHost(hostport string) string {
+	s := strings.TrimSpace(hostport)
+	if s == "" {
+		return ""
 	}
-	parsed, err := url.Parse(origin)
-	if err != nil || parsed.Host == "" {
-		return false
+	if h, _, err := net.SplitHostPort(s); err == nil {
+		return strings.ToLower(strings.TrimSpace(h))
 	}
-	return strings.EqualFold(parsed.Host, r.Host)
+	if strings.HasPrefix(s, "[") && strings.HasSuffix(s, "]") {
+		return strings.ToLower(strings.TrimSpace(s[1 : len(s)-1]))
+	}
+	return strings.ToLower(s)
+}
+
+// BuildAllowedHosts constructs the canonical Host/Origin allowlist from a bind address and optional extra entries.
+func BuildAllowedHosts(bindHost string, extra []string) (map[string]struct{}, bool) {
+	allowed := map[string]struct{}{
+		"127.0.0.1": {},
+		"localhost": {},
+		"::1":       {},
+	}
+	if h := CanonicalHost(bindHost); h != "" && h != "0.0.0.0" && h != "::" && h != "*" {
+		allowed[h] = struct{}{}
+	}
+	for _, raw := range extra {
+		for _, part := range strings.Split(raw, ",") {
+			trimmed := strings.TrimSpace(part)
+			if trimmed == "" {
+				continue
+			}
+			if trimmed == "*" {
+				return allowed, true
+			}
+			if h := CanonicalHost(trimmed); h != "" {
+				allowed[h] = struct{}{}
+			}
+		}
+	}
+	return allowed, false
+}
+
+// ValidateRequestOriginAndHost enforces DNS-rebinding Host allowlisting and same-origin checks on HTTP requests.
+func ValidateRequestOriginAndHost(r *http.Request, allowedHosts map[string]struct{}, allowAnyHost bool) (int, string) {
+	reqHost := CanonicalHost(r.Host)
+	if reqHost == "" {
+		return http.StatusMisdirectedRequest, "untrusted Host header"
+	}
+	if !allowAnyHost && len(allowedHosts) > 0 {
+		if _, ok := allowedHosts[reqHost]; !ok {
+			return http.StatusMisdirectedRequest, "untrusted Host header"
+		}
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		parsed, err := url.Parse(origin)
+		if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") || !strings.EqualFold(parsed.Host, r.Host) {
+			return http.StatusForbidden, "cross-origin request rejected"
+		}
+		if !allowAnyHost && len(allowedHosts) > 0 {
+			if _, ok := allowedHosts[CanonicalHost(parsed.Host)]; !ok {
+				return http.StatusForbidden, "untrusted Origin header"
+			}
+		}
+	}
+	return 0, ""
 }
 
 func hasJSONContentType(r *http.Request) bool {

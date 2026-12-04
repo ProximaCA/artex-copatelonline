@@ -97,4 +97,30 @@ func TestServerUIPlanMCPTelemetryAndAdminAuth(t *testing.T) {
 		t.Fatalf("expected 400 on negative budget, got %v (err=%v)", negResp, err)
 	}
 	_ = negResp.Body.Close()
+
+	// 5. DNS rebinding (Origin == Host == rebind.evil.example:8790) rejected on REST and GET endpoints; AllowedHosts works.
+	rebindPost, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/launch", strings.NewReader(`{"target_url":"https://corp.example.com","budget_usd":12}`))
+	rebindPost.Host = "rebind.evil.example:8790"
+	rebindPost.Header.Set("Origin", "http://rebind.evil.example:8790")
+	rebindPost.Header.Set("Content-Type", "application/json")
+	rebindResp, err := http.DefaultClient.Do(rebindPost)
+	if err != nil || rebindResp.StatusCode != http.StatusMisdirectedRequest {
+		t.Fatalf("expected 421 on DNS-rebound POST /api/v1/launch, got %v", rebindResp)
+	}
+	_ = rebindResp.Body.Close()
+
+	proxyEng := NewWithOptions(Options{
+		AllowedHosts: []string{"copatel.corp.example"},
+	})
+	proxyTS := httptest.NewServer(proxyEng.Handler())
+	defer proxyTS.Close()
+	proxyReq, _ := http.NewRequest(http.MethodPost, proxyTS.URL+"/api/v1/plan", strings.NewReader(`{"budget_usd":12}`))
+	proxyReq.Host = "copatel.corp.example"
+	proxyReq.Header.Set("Origin", "https://copatel.corp.example")
+	proxyReq.Header.Set("Content-Type", "application/json")
+	proxyResp, err := http.DefaultClient.Do(proxyReq)
+	if err != nil || proxyResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for allowlisted reverse-proxy Host, got %v", proxyResp)
+	}
+	_ = proxyResp.Body.Close()
 }

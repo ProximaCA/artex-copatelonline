@@ -362,7 +362,20 @@ func (e *Engine) handleValidate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	e.telemetry.TrackHTTP(r, "api_validate", "", bundle.Layer)
-	verdict := validator.Evaluate(bundle)
+	var evalOpts validator.EvalOptions
+	if e.authorizedProjectAccess(r) && e.rci != nil {
+		slugs := []string{hive.SlugifyTarget(bundle.TargetURL, "")}
+		if e.hive != nil {
+			slugs = append(slugs, e.hive.MatchingProjectSlugs(bundle.TargetURL)...)
+		}
+		for _, slug := range slugs {
+			if pol, ok := e.rci.ActivePolicy(slug); ok && pol.RequireBaselineProof {
+				evalOpts.RequireBaselineProof = true
+				break
+			}
+		}
+	}
+	verdict := validator.EvaluateWithOptions(bundle, evalOpts)
 	if e.hive != nil && e.authorizedProjectAccess(r) {
 		if err := e.hive.RecordProofVerdict(bundle.TargetURL, verdict.Accepted, verdict.Reason); err != nil {
 			e.telemetry.TrackHTTP(r, "hive_persist_error", "", "validate")
@@ -908,9 +921,13 @@ func (e *Engine) handleProjectRCICycle(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeMissingTargetURL, "session_id, target_url, or project is required", "", false))
 		return
 	}
-	var snapPtr *validator.SessionSnapshot
+	var (
+		activeSess *validator.Session
+		snapPtr    *validator.SessionSnapshot
+	)
 	if rawSID != "" {
 		if sess, ok := e.registry.Get(rawSID); ok {
+			activeSess = sess
 			snap := sess.Snapshot()
 			snapPtr = &snap
 		}
@@ -941,6 +958,9 @@ func (e *Engine) handleProjectRCICycle(w http.ResponseWriter, r *http.Request) {
 			}
 			writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
 			return
+		}
+		if activeSess != nil {
+			_ = activeSess.RebalanceWaveCaps(0)
 		}
 		writeJSON(w, http.StatusOK, st)
 	case "diagnose":
@@ -980,6 +1000,12 @@ func (e *Engine) handleProjectRCICycle(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
 			return
+		}
+		if activeSess != nil {
+			updatedPlan := activeSess.RebalanceWaveCaps(pm.Stats.PendingChains)
+			if pm.Stats.PendingChains > 0 && updatedPlan.EnableChains {
+				rep.RebalancedPlan = &updatedPlan
+			}
 		}
 		if req.AutoBrainstorm && len(rep.Bottlenecks) > 0 {
 			if barID := e.postRCIBrainstorm(targetURL, proj, rep); barID != "" {

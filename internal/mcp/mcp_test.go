@@ -495,4 +495,22 @@ func TestAliasesStandardizedErrorsAndDegradedSessionStatus(t *testing.T) {
 	if !strings.Contains(string(authLeadRaw), `"allowed":true`) || !strings.Contains(string(authLeadRaw), `"matched_item_id"`) {
 		t.Fatalf("expected open sibling lead to authorize below Scarcity EV floor via RCI feedback, got %s", string(authLeadRaw))
 	}
+	// Verify RebalancedPlan was applied onto active session's Wave1CapUSD and RequireBaselineProof is enforced on validate!
+	stAfterRCI := callTool(hiveMCP, "session_status", fmt.Sprintf(`{"id":%q}`, s1Launch.SessionID))
+	stRaw, _ := json.Marshal(stAfterRCI.StructuredContent)
+	var snapAfterRCI validator.SessionSnapshot
+	_ = json.Unmarshal(stRaw, &snapAfterRCI)
+	if snapAfterRCI.Plan.Wave1CapUSD >= s1Launch.Plan.Wave1CapUSD {
+		t.Fatalf("expected rci_cycle to rebalance live session Wave1CapUSD below initial %.2f, got %.2f", s1Launch.Plan.Wave1CapUSD, snapAfterRCI.Plan.Wave1CapUSD)
+	}
+	valNoBase := callTool(hiveMCP, "validate", `{"url":"https://orders.example.com/api/v1/orders/admin","verb":"GET","status":200,"request":"GET /api/v1/orders/admin HTTP/1.1","body":"{\"id\":1,\"role\":\"admin\"}"}`)
+	valNoBaseRaw, _ := json.Marshal(valNoBase.StructuredContent)
+	if !strings.Contains(string(valNoBaseRaw), `"accepted":false`) || !strings.Contains(string(valNoBaseRaw), "require_baseline_proof") {
+		t.Fatalf("expected RequireBaselineProof to reject role-only proof without baseline, got %s", string(valNoBaseRaw))
+	}
+	valWithBase := callTool(hiveMCP, "validate", `{"url":"https://orders.example.com/api/v1/orders/admin","verb":"GET","status":200,"request":"GET /api/v1/orders/admin HTTP/1.1","body":"{\"id\":1,\"role\":\"admin\"}","baseline":{"status_code":403,"response_body":"{\"error\":\"forbidden\"}"}}`)
+	valWithBaseRaw, _ := json.Marshal(valWithBase.StructuredContent)
+	if !strings.Contains(string(valWithBaseRaw), `"accepted":true`) {
+		t.Fatalf("expected role proof with 403 baseline accepted under RequireBaselineProof, got %s", string(valWithBaseRaw))
+	}
 }

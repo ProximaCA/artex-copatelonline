@@ -139,19 +139,32 @@ func TestDiagnoseCycleFeedbackAndReadOnlyGuarantees(t *testing.T) {
 		t.Fatalf("expected positive RCI score & chain verification delta in Cycle 2, got %+v", rep2)
 	}
 
-	// Verify bounded 64-cycle ring buffer and disk reload.
+	// Verify bounded 64-cycle ring buffer, full policy recovery once bottlenecks clear, and disk reload.
+	_ = store.MarkEndpointVerified("https://bank.example.com/api/v1/accounts/1042")
+	_ = store.MarkEndpointVerified("https://bank.example.com/api/v1/accounts/transfer")
+	_ = store.MarkEndpointVerified("https://bank.example.com/api/v1/accounts/payout")
+	pmClean, _ := store.LoadExisting(target, "")
 	for range 70 {
-		if _, cErr := eng.Cycle(CycleInput{Memory: pmImproved}); cErr != nil {
+		if _, cErr := eng.Cycle(CycleInput{Memory: pmClean}); cErr != nil {
 			t.Fatalf("ring buffer cycle failed: %v", cErr)
 		}
 	}
 	reloadedEng, _ := NewEngine(projDir)
-	st, err := reloadedEng.Status(pmImproved.ProjectSlug)
+	st, err := reloadedEng.Status(pmClean.ProjectSlug)
 	if err != nil {
 		t.Fatalf("Status after reload failed: %v", err)
 	}
 	if len(st.Cycles) != maxCyclesPerProject || st.TotalCycles != 72 {
 		t.Fatalf("expected bounded %d cycles with TotalCycles=72, got len=%d total=%d", maxCyclesPerProject, len(st.Cycles), st.TotalCycles)
+	}
+	defPol := DefaultPolicy()
+	if st.ActivePolicy.RequireBaselineProof || st.ActivePolicy.ElasticM3Turns != defPol.ElasticM3Turns ||
+		st.ActivePolicy.ElasticM3Tokens != defPol.ElasticM3Tokens ||
+		st.ActivePolicy.ChainEVMultiplier != defPol.ChainEVMultiplier ||
+		st.ActivePolicy.LeadEVMultiplier != defPol.LeadEVMultiplier ||
+		st.ActivePolicy.CasteDirectives[hive.RoleAlchemist] != defPol.CasteDirectives[hive.RoleAlchemist] ||
+		st.ActivePolicy.CasteDirectives[hive.RoleScout] != defPol.CasteDirectives[hive.RoleScout] {
+		t.Fatalf("expected resolved bottlenecks to clear sticky policy mutations and directives, got %+v", st.ActivePolicy)
 	}
 	stJSON, _ := json.Marshal(st)
 	if strings.Contains(string(stJSON), filepath.Clean(projDir)) {

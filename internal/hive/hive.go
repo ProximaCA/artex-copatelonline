@@ -972,6 +972,65 @@ func (s *Store) Record(in RecordInput) (RecordResult, error) {
 	return res, nil
 }
 
+// MatchingProjectSlugs returns existing project slugs whose target host matches targetURL without creating directories.
+func (s *Store) MatchingProjectSlugs(targetURL string) []string {
+	if s == nil || strings.TrimSpace(targetURL) == "" {
+		return nil
+	}
+	defaultSlug := SlugifyTarget(targetURL, "")
+	targetHost, _, hasHost := normalizeTargetOrigin(targetURL)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	seen := make(map[string]bool)
+	var out []string
+	add := func(slug string) {
+		if slug != "" && !seen[slug] {
+			seen[slug] = true
+			out = append(out, slug)
+		}
+	}
+	if defaultSlug != "" {
+		if _, ok := s.projects[defaultSlug]; ok {
+			add(defaultSlug)
+		} else if s.baseDir != "" {
+			if info, err := os.Stat(filepath.Join(s.baseDir, defaultSlug, "memory.json")); err == nil && !info.IsDir() {
+				add(defaultSlug)
+			}
+		}
+	}
+	if hasHost {
+		for slug, pm := range s.projects {
+			if matchesTargetHost(pm.TargetURL, targetHost) {
+				add(slug)
+			}
+		}
+		if s.baseDir != "" {
+			if entries, err := os.ReadDir(s.baseDir); err == nil {
+				for _, entry := range entries {
+					if !entry.IsDir() {
+						continue
+					}
+					dirSlug := entry.Name()
+					if seen[dirSlug] {
+						continue
+					}
+					raw, readErr := os.ReadFile(filepath.Join(s.baseDir, dirSlug, "memory.json"))
+					if readErr != nil {
+						continue
+					}
+					var loaded ProjectMemory
+					if json.Unmarshal(raw, &loaded) == nil && matchesTargetHost(loaded.TargetURL, targetHost) {
+						add(dirSlug)
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
 // MarkEndpointVerified upgrades matching findings on an active project's endpoint to Verified=true after copatel_validate accepts HTTP proof.
 func (s *Store) MarkEndpointVerified(targetURL string) error {
 	if s == nil || strings.TrimSpace(targetURL) == "" {

@@ -194,8 +194,18 @@ var (
 	k8sSecretKindRe = regexp.MustCompile(`(?i)"kind"\s*:\s*"secret(?:list)?"`)
 )
 
+// EvalOptions configures optional RCI policy constraints during HTTP evidence evaluation.
+type EvalOptions struct {
+	RequireBaselineProof bool
+}
+
 // Evaluate verifies raw HTTP evidence and computes asset-calibrated Expected Value (EV).
 func Evaluate(ev EvidenceBundle) Verdict {
+	return EvaluateWithOptions(ev, EvalOptions{})
+}
+
+// EvaluateWithOptions verifies raw HTTP evidence while enforcing optional RCI policy constraints.
+func EvaluateWithOptions(ev EvidenceBundle, opts EvalOptions) Verdict {
 	tier, confidence := resolveCriticality(ev.TargetURL, ev.AssetTier)
 	targetClean := strings.TrimSpace(ev.TargetURL)
 	methodClean := strings.TrimSpace(ev.HTTPMethod)
@@ -261,6 +271,15 @@ func Evaluate(ev EvidenceBundle) Verdict {
 	for _, sig := range verifyStructuredProofs(ev, targetClean, methodClean, reqClean, reqSearchLower, bodyRaw) {
 		if !slices.Contains(signals, sig) {
 			signals = append(signals, sig)
+		}
+	}
+
+	if opts.RequireBaselineProof && len(signals) > 0 && !hasSelfEvidentProofSignal(signals) && !hasMeaningfulBaseline(ev, bodyRaw) {
+		return Verdict{
+			Accepted:              false,
+			Reason:                "rci policy require_baseline_proof demands a differential baseline ControlSample for role, header, or CORS proofs",
+			ResolvedAssetTier:     tier,
+			CriticalityConfidence: confidence,
 		}
 	}
 
@@ -401,6 +420,27 @@ func hasCrownJewelSignal(signals []string) bool {
 		"aws_secret_access_key", "vault_token", "begin rsa private key", "jwt_admin_claim",
 	}
 	return hasAnyToken(signals, crown)
+}
+
+func hasSelfEvidentProofSignal(signals []string) bool {
+	selfEvident := []string{
+		"aws_sts_credentials", "gcp_metadata_token", "azure_imds_metadata", "k8s_secret_disclosure",
+		"aws_secret_access_key", "vault_token", "begin rsa private key", "database_url=", "stripe_live_",
+		"root:x:0:0:", "uid=0(root)", "jwt_admin_claim", "x-internal-secret",
+	}
+	return hasAnyToken(signals, selfEvident)
+}
+
+func hasMeaningfulBaseline(ev EvidenceBundle, bodyRaw string) bool {
+	if ev.Baseline == nil {
+		return false
+	}
+	sc := ev.Baseline.StatusCode
+	if sc == 401 || sc == 403 {
+		return true
+	}
+	baseBody := strings.TrimSpace(ev.Baseline.ResponseBody)
+	return sc >= 200 && sc < 300 && baseBody != "" && baseBody != bodyRaw
 }
 
 func isErrorOnlyJSON(body string) bool {
@@ -1069,6 +1109,8 @@ type Session struct {
 	mu                sync.Mutex
 	ID                string
 	Plan              planner.SwarmPlan
+	initialWave1Cap   float64
+	initialWave1Share float64
 	TargetURL         string
 	ProjectSlug       string
 	DispatchedToARTEX bool
@@ -1083,10 +1125,55 @@ type Session struct {
 func NewSession(id string, plan planner.SwarmPlan) *Session {
 	plan.ActiveLayers = slices.Clone(plan.ActiveLayers)
 	return &Session{
-		ID:       id,
-		Plan:     plan,
-		Branches: make(map[string]*branchState),
+		ID:                id,
+		Plan:              plan,
+		initialWave1Cap:   plan.Wave1CapUSD,
+		initialWave1Share: plan.Wave1Share,
+		Branches:          make(map[string]*branchState),
 	}
+}
+
+// RebalanceWaveCaps updates the session's Wave-1 cap and Wave-2 reserve in place based on pending chains.
+func (s *Session) RebalanceWaveCaps(pendingChains int) planner.SwarmPlan {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	base := s.Plan
+	base.ActiveLayers = slices.Clone(s.Plan.ActiveLayers)
+	if s.initialWave1Cap > 0 {
+		base.Wave1CapUSD = s.initialWave1Cap
+		base.Wave1Share = s.initialWave1Share
+		base.Wave2ReserveUSD = roundMicro(math.Max(0, base.TotalBudgetUSD-base.Wave1CapUSD))
+	}
+	availForW1 := math.Max(s.Wave1Spent, base.TotalBudgetUSD-s.Wave2Spent)
+	if !base.EnableChains || pendingChains <= 0 {
+		if base.Wave1CapUSD > availForW1 {
+			base.Wave1CapUSD = roundMicro(availForW1)
+		} else {
+			base.Wave1CapUSD = math.Max(s.Wave1Spent, base.Wave1CapUSD)
+		}
+		base.Wave2ReserveUSD = roundMicro(math.Max(0, base.TotalBudgetUSD-base.Wave1CapUSD))
+		if base.TotalBudgetUSD > 0 {
+			base.Wave1Share = math.Round((base.Wave1CapUSD/base.TotalBudgetUSD)*10000.0) / 10000.0
+		}
+		s.Plan = base
+		out := s.Plan
+		out.ActiveLayers = slices.Clone(s.Plan.ActiveLayers)
+		return out
+	}
+
+	rebalanced := planner.RebalanceWaveBudget(base, s.Wave1Spent, pendingChains)
+	if rebalanced.Wave1CapUSD > availForW1 {
+		rebalanced.Wave1CapUSD = roundMicro(availForW1)
+		rebalanced.Wave2ReserveUSD = roundMicro(math.Max(0, rebalanced.TotalBudgetUSD-rebalanced.Wave1CapUSD))
+		if rebalanced.TotalBudgetUSD > 0 {
+			rebalanced.Wave1Share = math.Round((rebalanced.Wave1CapUSD/rebalanced.TotalBudgetUSD)*10000.0) / 10000.0
+		}
+	}
+	s.Plan = rebalanced
+	out := s.Plan
+	out.ActiveLayers = slices.Clone(s.Plan.ActiveLayers)
+	return out
 }
 
 // BridgeStatus reports live or circuit-broken upstream ARTEX connectivity for a guard session.

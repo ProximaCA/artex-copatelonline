@@ -607,15 +607,17 @@ func BuildProbeContext(pm *hive.ProjectMemory, policy *HarnessPolicy, wave int, 
 }
 
 func evolvePolicy(prev HarnessPolicy, diag Diagnostic, pm hive.ProjectMemory, nowUTC string) HarnessPolicy {
-	next := DefaultPolicy()
+	base := DefaultPolicy()
+	next := base
 	if prev.Generation > 0 {
-		next = clonePolicy(prev)
+		next.Generation = prev.Generation
+		next.ChainEVMultiplier = prev.ChainEVMultiplier
+		next.LeadEVMultiplier = prev.LeadEVMultiplier
+		next.Wave1ItemGateScale = prev.Wave1ItemGateScale
+		next.ElasticM3Turns = prev.ElasticM3Turns
 	}
 	next.Generation++
 	next.UpdatedUTC = nowUTC
-	if next.CasteDirectives == nil {
-		next.CasteDirectives = DefaultPolicy().CasteDirectives
-	}
 
 	codes := make(map[string]bool, len(diag.Bottlenecks))
 	for _, b := range diag.Bottlenecks {
@@ -627,10 +629,17 @@ func evolvePolicy(prev HarnessPolicy, diag Diagnostic, pm hive.ProjectMemory, no
 		next.BypassFloorOnOpenWork = true
 		if pm.Stats.PendingChains >= 2 || pm.Stats.PendingLeads == 0 {
 			next.ForceWave2Promote = true
+		} else {
+			next.ForceWave2Promote = false
 		}
 		next.CasteDirectives[hive.RoleAlchemist] = fmt.Sprintf("Priority #1: execute Wave-2 M3_LOGIC_CHAIN verification on %d pending chain(s) before any new surface recon.", pm.Stats.PendingChains)
 	} else {
 		next.ForceWave2Promote = false
+		if next.ChainEVMultiplier > base.ChainEVMultiplier {
+			next.ChainEVMultiplier = round2(math.Max(base.ChainEVMultiplier, next.ChainEVMultiplier-0.20))
+		} else {
+			next.ChainEVMultiplier = base.ChainEVMultiplier
+		}
 	}
 
 	if codes[BottleneckWave1Noise] {
@@ -638,7 +647,7 @@ func evolvePolicy(prev HarnessPolicy, diag Diagnostic, pm hive.ProjectMemory, no
 		next.CooldownRoutes = collectSaturatedCleanRoutes(pm)
 		next.CasteDirectives[hive.RoleScout] = "Halt cold Wave-1 route brute-forcing; restrict probes to high-tier auth/kms/billing boundaries and unvisited twin paths."
 	} else {
-		next.Wave1ItemGateScale = 1.0
+		next.Wave1ItemGateScale = base.Wave1ItemGateScale
 		next.CooldownRoutes = nil
 	}
 
@@ -646,16 +655,27 @@ func evolvePolicy(prev HarnessPolicy, diag Diagnostic, pm hive.ProjectMemory, no
 		next.LeadEVMultiplier = round2(math.Min(1.75, math.Max(1.35, next.LeadEVMultiplier+0.15)))
 		next.BypassFloorOnOpenWork = true
 		next.CasteDirectives[hive.RoleForager] = fmt.Sprintf("Drain %d pending sibling/BOLA lead(s) and %d unexpanded medium finding(s) with floor-exempt targeted probes.", pm.Stats.PendingLeads, pm.Stats.UnexpandedMediums)
+	} else {
+		if next.LeadEVMultiplier > base.LeadEVMultiplier {
+			next.LeadEVMultiplier = round2(math.Max(base.LeadEVMultiplier, next.LeadEVMultiplier-0.15))
+		} else {
+			next.LeadEVMultiplier = base.LeadEVMultiplier
+		}
 	}
 
 	if codes[BottleneckProofFidelity] {
 		next.RequireBaselineProof = true
 		next.CasteDirectives[hive.RoleGuard] = "Attach Baseline ControlSample (401/403 or cross-tenant 200) to every BOLA/state-mutation bundle and drop __schema-only decoys."
+	} else {
+		next.RequireBaselineProof = false
 	}
 
 	if codes[BottleneckM3Friction] {
 		next.ElasticM3Turns = minInt(4, maxInt(3, next.ElasticM3Turns+1))
 		next.ElasticM3Tokens = 32000
+	} else {
+		next.ElasticM3Turns = base.ElasticM3Turns
+		next.ElasticM3Tokens = base.ElasticM3Tokens
 	}
 
 	if codes[BottleneckConsensusDrift] {

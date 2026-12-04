@@ -884,7 +884,20 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		if err := json.Unmarshal(rawArgs, &bundle); err != nil {
 			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass a valid JSON object matching copatel_validate inputSchema.", false))
 		}
-		verdict := validator.Evaluate(bundle)
+		var evalOpts validator.EvalOptions
+		if s.canAccessProject(httpReq) && s.cfg.RCI != nil {
+			slugs := []string{hive.SlugifyTarget(bundle.TargetURL, "")}
+			if s.cfg.Hive != nil {
+				slugs = append(slugs, s.cfg.Hive.MatchingProjectSlugs(bundle.TargetURL)...)
+			}
+			for _, slug := range slugs {
+				if pol, ok := s.cfg.RCI.ActivePolicy(slug); ok && pol.RequireBaselineProof {
+					evalOpts.RequireBaselineProof = true
+					break
+				}
+			}
+		}
+		verdict := validator.EvaluateWithOptions(bundle, evalOpts)
 		if s.cfg.Hive != nil && s.canAccessProject(httpReq) {
 			if err := s.cfg.Hive.RecordProofVerdict(bundle.TargetURL, verdict.Accepted, verdict.Reason); err != nil {
 				s.recordEvent(httpReq, "hive_persist_error", "", "validate")
@@ -1244,9 +1257,13 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		if targetURL == "" && proj == "" {
 			return errToolDetail(apperr.New(apperr.CodeMissingTargetURL, "session_id, target_url, or project is required", "Provide session_id, target_url, or project.", false))
 		}
-		var snapPtr *validator.SessionSnapshot
+		var (
+			activeSess *validator.Session
+			snapPtr    *validator.SessionSnapshot
+		)
 		if sid != "" {
 			if sess, ok := s.cfg.Registry.Get(sid); ok {
+				activeSess = sess
 				snap := sess.Snapshot()
 				snapPtr = &snap
 			}
@@ -1273,6 +1290,9 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 					return errToolDetail(apperr.New(apperr.CodeProjectNotFound, err.Error(), "Run copatel_rci_cycle with action=\"cycle\" first.", false))
 				}
 				return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
+			}
+			if activeSess != nil {
+				_ = activeSess.RebalanceWaveCaps(0)
 			}
 			return okTool(st)
 		case "diagnose":
@@ -1307,6 +1327,12 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			})
 			if err != nil {
 				return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
+			}
+			if activeSess != nil {
+				updatedPlan := activeSess.RebalanceWaveCaps(pm.Stats.PendingChains)
+				if pm.Stats.PendingChains > 0 && updatedPlan.EnableChains {
+					rep.RebalancedPlan = &updatedPlan
+				}
 			}
 			if req.AutoBrainstorm && len(rep.Bottlenecks) > 0 {
 				if barID := s.postRCIBrainstorm(targetURL, proj, rep); barID != "" {

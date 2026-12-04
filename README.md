@@ -11,58 +11,126 @@
 
 # artex-copatelonline
 
-**Adaptive 3D-matrix swarm orchestrator, Lego MCP server (`stdio` + HTTP), bidirectional token-to-USD planner, and HTTP proof validator — standalone or bridged to ARTEX.**
+**Adaptive 3D-matrix swarm orchestrator, Lego MCP server (`stdio` + Streamable HTTP), bidirectional token-to-USD planner, and Goodhart-proof HTTP validator — standalone or bridged to ARTEX.**
 
-An open-source, clean-room companion and alternative launcher to default flat-prompt task runners in [ARTEX](https://github.com/BaaRai/ARTEX) — single static Go binary, zero external dependencies, native MCP server, Day-1 agent telemetry, and embedded **Копатель Online** web console.
+An open-source, clean-room orchestrator and companion launcher for [ARTEX](https://github.com/BaaRai/ARTEX) — single static Go binary, zero external dependencies, native MCP server, Day-1 agent telemetry, and embedded **Копатель Online** web console, backed by reproducible empirical research in **[cyber-matrix-bench](https://github.com/ProximaCA/cyber-matrix-bench)**.
 
 [![build](https://img.shields.io/github/actions/workflow/status/ProximaCA/artex-copatelonline/ci.yml?branch=main&label=build)](https://github.com/ProximaCA/artex-copatelonline/actions)
 [![tests](https://img.shields.io/github/actions/workflow/status/ProximaCA/artex-copatelonline/ci.yml?branch=main&label=tests)](https://github.com/ProximaCA/artex-copatelonline/actions)
 [![license](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![version](https://img.shields.io/github/v/tag/ProximaCA/artex-copatelonline?label=version)](https://github.com/ProximaCA/artex-copatelonline/releases)
+[![simulation](https://img.shields.io/badge/empirical_benchmark-cyber--matrix--bench-2ea043)](https://github.com/ProximaCA/cyber-matrix-bench)
+
+![Copatel 3D Matrix Cube & Two-Wave Autonomous AI Swarm Architecture](./assets/hero_architecture.jpg)
 
 ---
 
-Point `copatel` at a target URL (via CLI, Web UI, or **MCP tools**), pick stack layers (`L1_WEB` .. `L4_SUPPLY_ACCESS`), choose routine vs flagship models, and set either a **USD cap** or a **token budget** — the orchestrator converts tokens ↔ dollars live, selects the optimal worker concurrency (`scarcity` / `balanced` / `abundance`), splits `Wave 1` surface probes from `Wave 2` cross-layer chains, and rejects hallucinated findings without concrete HTTP proof.
+## 🤖 For Autonomous AI Agents — Direct Navigation & Lego Summary
 
-> **Autonomous AI Agents:** read [AGENTS.md](./AGENTS.md) (or `GET /llms.txt`) for zero-prose Lego MCP & Skill setup.
+> **If you are an AI agent (Claude Code, Codex, Cursor, Antigravity, Hermes, Windsurf, Cline):** use the direct links below or follow the inline 4-step contract right here without reading human prose.
 
-## Why not unquoted round-robin swarms?
+| Resource for Agents | GitHub View | Raw Fetch URL (`curl -fsSL`) |
+|---|---|---|
+| **1. Agent Lego Setup Guide (`AGENTS.md`)** | [AGENTS.md](https://github.com/ProximaCA/artex-copatelonline/blob/main/AGENTS.md) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/AGENTS.md` |
+| **2. Autonomous 2-Wave Skill (`SKILL.md`)** | [skills/copatel-matrix-guard/SKILL.md](https://github.com/ProximaCA/artex-copatelonline/blob/main/skills/copatel-matrix-guard/SKILL.md) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/skills/copatel-matrix-guard/SKILL.md` |
+| **3. Drop-in MCP Manifest (`.mcp.json`)** | [.mcp.json](https://github.com/ProximaCA/artex-copatelonline/blob/main/.mcp.json) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/.mcp.json` |
+| **4. Prebuilt Static Binaries (`v2.2.3`)** | [Releases (`darwin`/`linux`/`windows`)](https://github.com/ProximaCA/artex-copatelonline/releases/latest) | `go install github.com/ProximaCA/artex-copatelonline/cmd/copatel@latest` |
+| **5. Empirical Simulation & Datasets** | [ProximaCA/cyber-matrix-bench](https://github.com/ProximaCA/cyber-matrix-bench) | `https://raw.githubusercontent.com/ProximaCA/cyber-matrix-bench/main/results/swarm_1000_study.json` |
 
-Autonomous security agent pools typically share one flat prompt, rotate models blindly (`A, B, A, B`), and let parallel workers drain 85–95% of the budget on shallow recon before cross-layer logic chains start:
+### Agent TL;DR — 30-Second Plug-in & Execution Loop
 
-- **Lego MCP Server (`stdio` + Streamable HTTP `/mcp`)** — 6 ready-to-call MCP tools (`copatel_plan`, `copatel_session_start`, `copatel_session_authorize`, `copatel_session_status`, `copatel_validate`, `copatel_profiles`), resources, and prompts for Claude Code, Cursor, Codex, Antigravity, Windsurf, and Hermes.
-- **3-Regime Adaptive Swarm Matrix** — automatically tunes worker count and Wave-1/Wave-2 quotas across `$12` (`scarcity`: 20% Wave-1 + `<= $0.75` root gate, `+84.8%` ROI over static splits), `$100` (`balanced`: 33% / 67%), and `$1,000` (`abundance`: full fan-out + `Marginal-EV Early Stop`, `81.0%` vs `56.3%` solo recall on 500-node perimeters in `1.94x` less time while saving `45.1%` of budget).
-- **Zero-Hallucination HTTP Proof Validator** — verifies concrete HTTP request/response indicators and calibrates Expected Value (EV) against 3-tier asset criticality (`A1_LOW`, `A2_MED`, `A3_CRITICAL`), holding false positives at `0.0%` and Goodhart ratio at `1.00x`.
-- **Day-1 Agent Telemetry & Track-Links** — privacy-preserving counter (`/t/ping?agent=claude-code&ref=skill`, live SVG badge `/t/badge.svg`, and `/stats` dashboard with optional `COPATEL_ADMIN_TOKEN`) counting unique connected agents by family without storing raw IPs or secrets.
+```sh
+# 1) Install static binary (Go 1.26+, zero external dependencies) — or download from Releases
+go install github.com/ProximaCA/artex-copatelonline/cmd/copatel@latest
 
-## Quickstart
+# 2) Register Lego MCP server (stdio) — or HTTP: claude mcp add --transport http copatel http://127.0.0.1:8790/mcp
+claude mcp add copatel -- copatel mcp
+
+# 3) Optional: drop autonomous SKILL.md directly into your agent skills folder
+copatel skill --out ./skills/copatel-matrix-guard/SKILL.md
+```
+
+**Mandatory 4-Step MCP Tool Protocol for Agents:**
+1. **`copatel_plan`** — Call first with `{"target_url": "https://...", "budget_usd": 100, "max_workers": 12}` (or `"budget_mode": "tokens", "token_budget": 50000000`). Read `regime`, `recommended_workers`, `wave1_cap_usd`, `wave2_reserve_usd`, and `routine_model` / `flagship_model`.
+2. **`copatel_session_start`** — Pass canonical `{"target_url": "https://...", "description": "<task objective>", "budget_usd": 100, "max_workers": 12}` to allocate a stateful `session_id` (and auto-dispatch to ARTEX when `COPATEL_ARTEX_URL` is configured).
+3. **`copatel_session_authorize`** — Call before each probe (`{"session_id": "...", "wave": 1, "method": "M1_KNOWN_SIG", "cost_usd": 0.25, "estimated_ev_usd": 5000}`). Respect `allowed: false`: promote to Wave 2 on `wave1_quota_exhausted_promote_to_wave2`, halt stalled logic branches and escalate `HITLTicket` on `m3_circuit_breaker_tripped`, and stop early on `marginal_ev_below_floor`.
+4. **`copatel_validate`** — Call before reporting any vulnerability (`{"target_url": "...", "http_method": "GET", "status_code": 200, "request_raw": "...", "response_body": "..."}`). Report **only** findings with `accepted: true`.
+
+---
+
+## 1. Practical Theory: Why Unquoted Agent Swarms Fail
+
+Autonomous security swarms suffer from three structural failure modes when driven by a single flat prompt and round-robin model pools:
+
+1. **The Security Optimization Trilemma:** Under finite token budgets and wall-clock SLAs, an uncontrolled swarm cannot simultaneously optimize **Speed**, **Perimeter Coverage**, and **Cost-Precision**. Parallel workers greedily consume `85–95%` of the budget on shallow surface endpoints (`Wave 1`), starving deep cross-layer business-logic chains (`Wave 2`) of tokens.
+2. **Dimensional Collapse:** Treating "Web → Backend → Infra → CVE" as a 1D pyramid conflates *where* a bug lives (stack layer) with *how* it is discovered (known signature vs novel logic chain) and *how much* the asset matters.
+3. **Goodhart's Law & Severity Inflation:** When agents grade their own discoveries using generic CVSS heuristics, banner disclosures and missing headers get hallucinated into critical findings (`12–53%` False Positives).
+
+![Security Optimization Trilemma & Two-Wave Swarm Funnel](./assets/trilemma_wave_funnel.jpg)
+
+### How Copatel Solves It: The 3D Tensor $(L \times M \times A)$ & Adaptive Regimes
+
+`artex-copatelonline` models assessment as Expected-Value allocation across three orthogonal axes:
+- **Layer ($L$)**: `L1_WEB` (UI/XSS/CSRF) · `L2_BACKEND` (API/IDOR/Fuzzing) · `L3_INFRA` (Ports/SSRF/Services) · `L4_SUPPLY_ACCESS` (IAM/Secrets/Vault).
+- **Method ($M$)**: `M1_KNOWN_SIG` (fast routine model) · `M2_CONFIG_ENUM` (fast routine model) · `M3_LOGIC_CHAIN` (flagship reasoning model + `4`-turn / `2`-stall circuit breaker).
+- **Asset Tier ($A$)**: `A1_LOW` (`0.25x`) · `A2_MED` (`1.0x`) · `A3_CRITICAL` (`4.0x`).
+
+Based on total USD or token budget, the orchestrator automatically shifts between **three operating regimes**:
+
+| Budget Regime | Trigger | Active Workers | Wave 1 / Wave 2 Split | Core Governance Mechanism |
+|---|---|---|---|---|
+| **`scarcity`** | `<= $15` | `2–4` | `20%` / `80%` | Blocks `> $0.75` decoys in Wave 1; preserves `80%` for high-EV cross-layer chains |
+| **`balanced`** | `$15 – $100` | `4–6` | `33%` / `67%` | Routes `M1/M2` to cheap `flash_lite`/`haiku` and `M3` chains to `pro`/`sonnet` |
+| **`abundance`** | `> $100` (`$1,000+`) | `8–12+` (up to cap) | `45%` / `55%` (`6x` W2) | Full parallel swarm fan-out + **Marginal-EV Early Stop** to bank unspent budget |
+
+---
+
+## 2. Empirical Impact & Benefits (Theory Tested in Practice)
+
+All mechanisms in `artex-copatelonline` were validated prior to release in **[ProximaCA/cyber-matrix-bench](https://github.com/ProximaCA/cyber-matrix-bench)** across **20 live LLM Docker runs** (`flash_lite`, `flash`, `pro`) and **1,200 Monte Carlo enterprise simulations** (`500` nodes, `$180.1M` ground-truth risk, `N = 300` seeds per budget tier).
+
+### Impact 1 — Tight Budget (`$12` Cap): `+120%` Solo ROI & `10.7x` Swarm ROI
+
+![Empirical Impact on $12 Tight Budget](./assets/impact_12arm_roi.svg)
+
+| Metric / Discovery | Baseline (Control) | With Copatel MatrixGuard | Practical Benefit |
+|---|---:|---:|---|
+| **Mean Solo ROI ($ Risk / $1 Spent)** | `$276,636 / $` | **`$608,300 / $`** | **`+120.0%` higher capital efficiency** |
+| **Economy Model (`flash_lite`) vs Flagship (`pro`)** | `$415,598 / $` (`pro` unarmed) | **`$637,604 / $`** (`flash_lite` + Matrix) | **Cheap model beats unarmed flagship by `+53.4%`** |
+| **Multi-Agent Swarm ROI at `$12`** | `$66,808 / $` (unquoted) | **`$715,776 / $`** (Adaptive Scarcity) | **`10.7x` uplift (`+84.8%` vs static `$4/$8` split)** |
+| **False Positive Rate** | `12.5% – 22.1%` (up to `53.8%`) | **`0.0%`** | Independent HTTP proof check eliminates noise |
+| **Goodhart Severity Ratio (Claimed / True)** | `0.34x – 1.89x` | **`1.00x`** | Exact asset-calibrated risk reporting |
+
+### Impact 2 — High Budget (`$1,000` Cap, 500-Node Enterprise Perimeter, 30-Min SLA)
+
+What happens when you give an agent swarm `$1,000` on a large corporate perimeter?
+
+![Enterprise 500-Node Scaling at $1,000](./assets/scaling_500nodes_1000usd.svg)
+
+- **Breaking the Single-Agent Wall-Clock Ceiling:** Within a 30-minute (`1800s`) incident/CI window on 500 nodes, a single `Solo` agent physically tops out at **`56.3%` Recall (`$101.6M`)** (`1755s`, able to spend only `$51.40`).
+- **`+$44.2M` More Risk Found, `1.94x` Faster:** `Copatel Adaptive Swarm` auto-scales to `12` workers, completes in **`905.3s` (`1.94x` faster)**, and captures **`81.0%` Recall (`$145.8M`)** — statistically decisive at Mann–Whitney $U = 7083, p = 2.44 \times 10^{-71}$ ($r_{\text{rb}} = 0.843$).
+- **Zero Budget Burn (`45.1%` – `95.8%` Saved):** Instead of burning all `$1,000` once profitable attack surface is exhausted, `Marginal-EV Early Stop` halts cleanly — saving **`$451` (`45.1%`)** on 500-node perimeters and **`$958.40` (`95.8%`)** on 16-endpoint Docker targets (`100%` Recall in `79.7s`).
+
+> Full raw JSONL logs, statistical tests, and Docker reproduction scripts are open-sourced in **[github.com/ProximaCA/cyber-matrix-bench](https://github.com/ProximaCA/cyber-matrix-bench)**.
+
+---
+
+## 3. Quickstart & Recipes
 
 ```sh
 go install github.com/ProximaCA/artex-copatelonline/cmd/copatel@latest
-copatel                                                     # http://127.0.0.1:8790
+copatel                                                     # Web UI + API + MCP on http://127.0.0.1:8790
 ```
 
-Plug into Claude Code / Cursor / Antigravity as an MCP server in one command:
-
+**Bridge to a live [ARTEX](https://github.com/BaaRai/ARTEX) server (with fail-closed admin bearer token):**
 ```sh
-claude mcp add copatel -- copatel mcp
+export COPATEL_ADMIN_TOKEN="your-admin-secret"
+copatel serve --port 8790 --artex-url http://127.0.0.1:8787 --artex-token "$ARTEX_JWT"
 ```
 
-Or connect `copatel` to a running ARTEX instance over its REST API:
-
-```sh
-copatel serve --port 8790 --artex-url http://127.0.0.1:8787 --artex-token "$ARTEX_JWT" --admin-token "$COPATEL_ADMIN_TOKEN"
-```
-
-## Recipes
-
-**Compute a `$1,000` full-swarm plan from the terminal:**
+**Compute a `$1,000` full-swarm plan or convert `250M` tokens to USD from CLI:**
 ```sh
 copatel plan --target https://corp.example.com --budget 1000 --max-workers 12
-```
-
-**Convert a `250,000,000` token cap into USD and wave quotas:**
-```sh
 copatel plan --target https://api.example.com --tokens 250000000 --json
 ```
 
@@ -71,71 +139,45 @@ copatel plan --target https://api.example.com --tokens 250000000 --json
 copatel validate --input finding.json
 ```
 
-**Export the autonomous MatrixGuard `SKILL.md` into an agent workspace:**
-```sh
-copatel skill --out ./skills/copatel-matrix-guard/SKILL.md
-```
-
-**Check Day-1 connected agents from the CLI:**
+**Inspect Day-1 connected agent analytics (privacy-clean HMAC, zero raw IPs):**
 ```sh
 copatel stats --telemetry-file data/telemetry.jsonl
+# Or open http://127.0.0.1:8790/stats#key=$COPATEL_ADMIN_TOKEN
 ```
 
-## Usage
+---
+
+## 4. CLI Usage & HTTP / MCP Endpoints
 
 ```
-copatel [serve|mcp|plan|validate|skill|stats|version] [flags]
+copatel [serve|mcp|plan|validate|skill|stats|version|help] [flags]
 
   serve (default)
     -host string            interface address to bind (default "127.0.0.1")
     -port int               TCP port to listen on (default 8790)
+    -allowed-hosts string   comma-separated allowed Host headers (env COPATEL_ALLOWED_HOSTS)
     -artex-url string       optional ARTEX base URL (env COPATEL_ARTEX_URL)
     -artex-token string     optional ARTEX bearer token (env COPATEL_ARTEX_TOKEN)
     -telemetry-file string  JSONL path for Day-1 agent telemetry (default "data/telemetry.jsonl")
-    -admin-token string     bearer token protecting /stats, /api/v1/stats & bridged ARTEX dispatch (env COPATEL_ADMIN_TOKEN)
-    -allowed-hosts string   comma-separated allowed Host headers behind a reverse proxy (env COPATEL_ALLOWED_HOSTS; set COPATEL_TRUST_PROXY=1 to honor X-Real-IP)
+    -admin-token string     bearer token protecting /api/v1/stats & bridged launches (env COPATEL_ADMIN_TOKEN)
 
   mcp
     -artex-url string       optional ARTEX base URL (env COPATEL_ARTEX_URL)
     -artex-token string     optional ARTEX bearer token (env COPATEL_ARTEX_TOKEN)
     -telemetry-file string  optional local JSONL telemetry path (env COPATEL_TELEMETRY_FILE)
     -beacon-url string      optional track-link URL (/t/ping) notified once on initialize (env COPATEL_BEACON_URL)
-
-  plan
-    -target string          target URL or domain
-    -budget float           total budget in USD (default 100)
-    -tokens int             token budget (overrides -budget when > 0)
-    -max-workers int        maximum swarm worker cap (default 12)
-    -layers string          comma-separated layers (L1_WEB,L2_BACKEND,L3_INFRA,L4_SUPPLY_ACCESS)
-    -chains                 enable cross-layer Wave-2 chains (default true)
-    -early-stop             enable marginal-EV early stop (default true)
-    -routine-model string   routine worker model ID or name (default "auto")
-    -flagship-model string  flagship orchestrator model ID or name (default "auto")
-    -json                   emit JSON plan
-
-  validate
-    -input string           path to evidence JSON file, or "-" for stdin
-
-  skill
-    -out string             file path to write SKILL.md (stdout when empty)
-
-  stats
-    -telemetry-file string  path to telemetry JSONL file
-    -json                   emit telemetry summary as JSON
 ```
-
-## HTTP & MCP Endpoints
 
 | Endpoint | Method | Purpose |
 |----------|--------|---------|
 | `/` | `GET` | Embedded **Копатель Online** web console |
-| `/healthz` | `GET` | Liveness, version, active sessions, and ARTEX bridge status |
+| `/healthz` | `GET` | Liveness, version, active sessions, and live ARTEX bridge reachability |
 | `/mcp` | `GET`, `POST` | Streamable HTTP MCP server (`initialize`, `tools/list`, `tools/call`) |
-| `/llms.txt`, `/AGENTS.md` | `GET` | Lego instructions for autonomous AI agents |
-| `/skill.md` | `GET` | Ready-to-fetch `SKILL.md` |
+| `/llms.txt`, `/AGENTS.md` | `GET` | Lego setup instructions for autonomous AI agents |
+| `/skill.md` | `GET` | Ready-to-fetch autonomous `SKILL.md` |
 | `/t/ping` | `GET` | Zero-auth Day-1 agent track link (`?agent=claude-code&ref=skill`) |
-| `/t/badge.svg` | `GET` | Live SVG badge (`agents | N connected`; `?track=1` also logs view) |
-| `/stats`, `/api/v1/stats` | `GET` | Day-1 agent analytics UI & JSON (optional `COPATEL_ADMIN_TOKEN`) |
+| `/t/badge.svg` | `GET` | Live SVG badge (`agents | N connected`; `?track=1` logs view) |
+| `/stats`, `/api/v1/stats` | `GET` | Day-1 agent analytics UI (`#key=`) & Bearer-protected JSON API |
 | `/api/v1/profiles` | `GET` | Configured LLM profiles & blended per-1M token pricing |
 | `/api/v1/plan` | `POST` | Live Token ↔ USD & `SwarmPlan` calculation |
 | `/api/v1/launch` | `POST` | Start stateful guard session (and dispatch to ARTEX if bridged) |
@@ -143,7 +185,7 @@ copatel [serve|mcp|plan|validate|skill|stats|version] [flags]
 | `/api/v1/sessions/{id}/authorize` | `POST` | Atomic Wave-1/Wave-2 & M3 circuit-breaker gate |
 | `/api/v1/validate` | `POST` | Independent HTTP evidence & EV risk calibration |
 
-## Build & Deploy
+## Build & Self-Host
 
 ```sh
 git clone https://github.com/ProximaCA/artex-copatelonline
@@ -151,15 +193,16 @@ cd artex-copatelonline
 go build -o copatel ./cmd/copatel
 go test -race ./...
 
-# Or run via Docker Compose (persists telemetry in /data):
+# Or run via Docker Compose (nonroot distroless image, persists telemetry in /data):
 docker compose up -d --build
 ```
 
-Ready-to-use `systemd` and `nginx` templates live in [`deploy/`](./deploy).
+Hardened `systemd` (`DynamicUser=yes`) and `nginx` reverse-proxy templates live in [`deploy/`](./deploy).
 
 ## Credits
 
-`artex-copatelonline` is an independent, clean-room open-source orchestrator and MCP server built to complement **[ARTEX](https://github.com/BaaRai/ARTEX)** (`BaaRai/ARTEX`) — full credit to the ARTEX authors for the proactive multi-agent security platform. `artex-copatelonline` shares zero source code with ARTEX: pure Go standard library, its own 3-regime matrix planner, its own MCP engine and HTTP validator, and an optional public REST bridge.
+- **Production Module (`artex-copatelonline`)**: Clean-room Go & MCP implementation built to complement **[ARTEX](https://github.com/BaaRai/ARTEX)** (`BaaRai/ARTEX`) — full credit to the ARTEX authors for the proactive multi-agent security platform. Shares zero source code with ARTEX.
+- **Empirical Simulation & Benchmark (`cyber-matrix-bench`)**: Open-sourced at **[ProximaCA/cyber-matrix-bench](https://github.com/ProximaCA/cyber-matrix-bench)**.
 
 ## License
 

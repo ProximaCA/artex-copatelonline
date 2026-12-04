@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 430" width="920" height="430">
+  <rect width="920" height="430" rx="14" fill="#0b0d10" stroke="#232a35" stroke-width="1.5"/>
+  <text x="32" y="42" fill="#e6edf3" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="19" font-weight="700">Empirical Impact on $12 Tight Budget — Live LLM Docker Sandbox</text>
+  <text x="32" y="65" fill="#8b949e" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="13">ROI (True Risk Captured per $1 Token Spend) · False Positive Rate · Goodhart Calibration</text>
+
+  <g font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="12.5">
+    <!-- Row 1 -->
+    <text x="32" y="112" fill="#e6edf3" font-weight="600">Swarm Control (Unquoted)</text>
+    <rect x="290" y="96" width="44" height="22" rx="4" fill="#f85149"/>
+    <text x="344" y="112" fill="#f85149" font-weight="700">$66,808 / $   ·  6.9% Recall  · 22.1% FP · 0.80x GH</text>
+
+    <!-- Row 2 -->
+    <text x="32" y="162" fill="#e6edf3" font-weight="600">Swarm + Matrix (No Wave Cap)</text>
+    <rect x="290" y="146" width="166" height="22" rx="4" fill="#d29922"/>
+    <text x="466" y="162" fill="#d29922" font-weight="700">$250,562 / $  · 25.3% Recall  ·  7.9% FP · 0.45x GH</text>
+
+    <!-- Row 3 -->
+    <text x="32" y="212" fill="#e6edf3" font-weight="600">Swarm Static Guard ($4 / $8)</text>
+    <rect x="290" y="196" width="257" height="22" rx="4" fill="#58a6ff"/>
+    <text x="557" y="212" fill="#58a6ff" font-weight="700">$387,327 / $  · 38.6% Recall  ·  0.0% FP · 1.00x GH</text>
+
+    <!-- Row 4 -->
+    <text x="32" y="262" fill="#e6edf3" font-weight="600">Solo Pro Control (Unarmed)</text>
+    <rect x="290" y="246" width="276" height="22" rx="4" fill="#6e7681"/>
+    <text x="576" y="262" fill="#8b949e" font-weight="700">$415,598 / $  · 40.0% Recall  ·  0.0% FP · 0.34x GH</text>
+
+    <!-- Row 5 -->
+    <text x="32" y="312" fill="#e6edf3" font-weight="600">Solo Flash-Lite + Matrix</text>
+    <rect x="290" y="296" width="423" height="22" rx="4" fill="#39d353"/>
+    <text x="723" y="312" fill="#39d353" font-weight="700">$637,604 / $ (+53% vs Pro!)</text>
+
+    <!-- Row 6 -->
+    <text x="32" y="362" fill="#3fb950" font-weight="700">Swarm Adaptive Scarcity (Copatel)</text>
+    <rect x="290" y="346" width="475" height="22" rx="4" fill="#3fb950"/>
+    <text x="775" y="362" fill="#3fb950" font-weight="700">$715,776 / $ (10.7x!)</text>
+  </g>
+
+  <line x1="32" y1="392" x2="888" y2="392" stroke="#232a35" stroke-width="1"/>
+  <text x="32" y="413" fill="#8b949e" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif" font-size="12">Key takeaway: Cheap Flash-Lite + 3D Matrix beats unarmed Pro (+53%), and Adaptive Scarcity (20% W1 ≤$0.75) lifts Swarm ROI 10.7x with 0.0% FP.</text>
+</svg>

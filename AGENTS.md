@@ -1,6 +1,6 @@
 # AGENTS.md — Lego Setup Guide for Autonomous AI Agents
 
-This repository provides **`copatel`** (`artex-copatelonline`) — a zero-dependency Go binary and MCP server for 3D Vulnerability Matrix planning, bidirectional `Token <-> USD` budgeting, Wave-1/Wave-2 swarm quota gating, and zero-hallucination HTTP proof validation.
+This repository provides **`copatel`** (`artex-copatelonline`) — a zero-dependency Go binary and MCP server for 3D Vulnerability Matrix planning, bidirectional `Token <-> USD` budgeting, Wave-1/Wave-2 swarm quota gating, and zero-hallucination HTTP proof validation. Empirical benchmarks and raw datasets live in **[ProximaCA/cyber-matrix-bench](https://github.com/ProximaCA/cyber-matrix-bench)**.
 
 ---
 

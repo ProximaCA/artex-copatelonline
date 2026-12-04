@@ -20,7 +20,10 @@ import (
 	"github.com/ProximaCA/artex-copatelonline/internal/validator"
 )
 
-const maxRequestBytes = 1 << 20 // 1 MiB
+const (
+	maxRequestBytes  = 1 << 20 // 1 MiB
+	maxValidateBytes = 2 << 20 // 2 MiB (matches CLI, MCP, and nginx client_max_body_size)
+)
 
 //go:embed ui.html
 var embeddedUI []byte
@@ -325,7 +328,7 @@ func (e *Engine) handleValidate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var bundle validator.EvidenceBundle
-	if err := decodeBoundedJSON(w, r, &bundle); err != nil {
+	if err := decodeBoundedJSONLimit(w, r, maxValidateBytes, &bundle); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON payload: "+err.Error())
 		return
 	}
@@ -441,7 +444,11 @@ func (e *Engine) checkJSONPostGuard(r *http.Request) (int, string) {
 }
 
 func decodeBoundedJSON(w http.ResponseWriter, r *http.Request, dst any) error {
-	reader := http.MaxBytesReader(w, r.Body, maxRequestBytes)
+	return decodeBoundedJSONLimit(w, r, maxRequestBytes, dst)
+}
+
+func decodeBoundedJSONLimit(w http.ResponseWriter, r *http.Request, limit int64, dst any) error {
+	reader := http.MaxBytesReader(w, r.Body, limit)
 	defer func() { _ = reader.Close() }()
 	dec := json.NewDecoder(reader)
 	if err := dec.Decode(dst); err != nil {

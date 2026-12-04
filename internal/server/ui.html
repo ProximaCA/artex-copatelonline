@@ -231,34 +231,47 @@
     [maxWEl, flagEl, routEl, document.getElementById("enableChains"), document.getElementById("earlyStop")].forEach(el => el.addEventListener("change", refreshPlan));
     document.querySelectorAll("#layersGrid input").forEach(el => el.addEventListener("change", refreshPlan));
 
-    fetch("/api/v1/profiles").then(r => r.json()).then(d => {
-      document.getElementById("bridgeInfo").textContent = d.artex_connected ? "Мост ARTEX подключён" : "Автономный режим (встроенный каталог моделей)";
-      (d.profiles || []).forEach(p => {
-        const o1 = new Option(p.name + " (" + p.model + ")", p.id);
-        const o2 = new Option(p.name + " (" + p.model + ")", p.id);
-        flagEl.add(o1);
-        routEl.add(o2);
-      });
+    (async () => {
+      try {
+        const r = await fetch("/api/v1/profiles");
+        const d = await r.json();
+        document.getElementById("bridgeInfo").textContent = d.artex_connected ? "Мост ARTEX подключён" : "Автономный режим (встроенный каталог моделей)";
+        (d.profiles || []).forEach(p => {
+          const o1 = new Option(p.name + " (" + p.model + ")", p.id);
+          const o2 = new Option(p.name + " (" + p.model + ")", p.id);
+          flagEl.add(o1);
+          routEl.add(o2);
+        });
+      } catch (_) {
+        document.getElementById("bridgeInfo").textContent = "Автономный режим (встроенный каталог моделей)";
+      }
       refreshPlan();
-    });
+    })();
 
     document.getElementById("digForm").addEventListener("submit", async (e) => {
       e.preventDefault();
-      const body = { ...payload(), name: document.getElementById("taskName").value.trim() };
-      const res = await fetch("/api/v1/launch" + (window.location.search || ""), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body)
-      });
-      const out = await res.json();
-      if (!res.ok) {
-        document.getElementById("launchOut").textContent = "Ошибка: " + (out.error || res.status);
-        return;
+      try {
+        const body = { ...payload(), name: document.getElementById("taskName").value.trim() };
+        const res = await fetch("/api/v1/launch" + (window.location.search || ""), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body)
+        });
+        const raw = await res.text();
+        let out = null;
+        try { out = JSON.parse(raw); } catch (_) {}
+        if (!res.ok || !out || !out.plan) {
+          const errMsg = (out && out.error) ? out.error : (raw.trim().slice(0, 160) || String(res.status));
+          document.getElementById("launchOut").textContent = "Ошибка: " + errMsg;
+          return;
+        }
+        document.getElementById("launchOut").textContent =
+          "✓ Сессия запущена: " + out.session_id +
+          (out.dispatched_to_artex ? " · ARTEX Task #" + out.task_id : " · локальный Guard-контроллер") +
+          " · воркеров: " + out.plan.recommended_workers + " · бюджет: $" + out.plan.total_budget_usd.toFixed(2);
+      } catch (err) {
+        document.getElementById("launchOut").textContent = "Ошибка: " + (err && err.message ? err.message : String(err));
       }
-      document.getElementById("launchOut").textContent =
-        "✓ Сессия запущена: " + out.session_id +
-        (out.dispatched_to_artex ? " · ARTEX Task #" + out.task_id : " · локальный Guard-контроллер") +
-        " · воркеров: " + out.plan.recommended_workers + " · бюджет: $" + out.plan.total_budget_usd.toFixed(2);
     });
   </script>
 </body>

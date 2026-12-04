@@ -70,14 +70,19 @@
       return d.innerHTML;
     }
 
-    fetch("/api/v1/stats" + q).then(r => r.json()).then(s => {
-      document.getElementById("uTotal").textContent = s.unique_agents_total ?? 0;
-      document.getElementById("uToday").textContent = s.unique_agents_today ?? 0;
-      document.getElementById("eTotal").textContent = s.total_events ?? 0;
-      document.getElementById("famRows").innerHTML = (s.by_agent_family || []).map(x => `<tr><td>${esc(x.name)}</td><td>${x.count}</td></tr>`).join("") || "<tr><td colspan='2'>пока нет подключений</td></tr>";
-      document.getElementById("evtRows").innerHTML = (s.by_event || []).map(x => `<tr><td>${esc(x.name)}</td><td>${x.count}</td></tr>`).join("") || "<tr><td colspan='2'>—</td></tr>";
-      document.getElementById("dayRows").innerHTML = (s.daily_timeline || []).map(x => `<tr><td>${esc(x.day)}</td><td>${x.unique_agents}</td><td>${x.events}</td></tr>`).join("") || "<tr><td colspan='3'>—</td></tr>";
-    });
+    (async () => {
+      try {
+        const r = await fetch("/api/v1/stats" + q);
+        if (!r.ok) return;
+        const s = await r.json();
+        document.getElementById("uTotal").textContent = s.unique_agents_total ?? 0;
+        document.getElementById("uToday").textContent = s.unique_agents_today ?? 0;
+        document.getElementById("eTotal").textContent = s.total_events ?? 0;
+        document.getElementById("famRows").innerHTML = (s.by_agent_family || []).map(x => `<tr><td>${esc(x.name)}</td><td>${x.count}</td></tr>`).join("") || "<tr><td colspan='2'>пока нет подключений</td></tr>";
+        document.getElementById("evtRows").innerHTML = (s.by_event || []).map(x => `<tr><td>${esc(x.name)}</td><td>${x.count}</td></tr>`).join("") || "<tr><td colspan='2'>—</td></tr>";
+        document.getElementById("dayRows").innerHTML = (s.daily_timeline || []).map(x => `<tr><td>${esc(x.day)}</td><td>${x.unique_agents}</td><td>${x.events}</td></tr>`).join("") || "<tr><td colspan='3'>—</td></tr>";
+      } catch (_) {}
+    })();
   </script>
 </body>
 </html>

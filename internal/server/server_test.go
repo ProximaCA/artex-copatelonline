@@ -202,4 +202,19 @@ func TestServerUIPlanMCPTelemetryAndAdminAuth(t *testing.T) {
 		t.Fatalf("expected 502 fail-fast on /api/v1/launch when ARTEX bridge is down, got %v", launchBrokenResp)
 	}
 	_ = launchBrokenResp.Body.Close()
+
+	// 8. POST /api/v1/validate accepts 1.4 MiB evidence bundles (up to 2 MiB limit).
+	largeBody := `{"vault_token":"s.prod123"}` + strings.Repeat(" ", 1400*1024)
+	valPayload, _ := json.Marshal(validator.EvidenceBundle{
+		TargetURL:    "https://vault.example.com/v1/secret",
+		HTTPMethod:   "GET",
+		StatusCode:   200,
+		RequestRaw:   "GET /v1/secret HTTP/1.1",
+		ResponseBody: largeBody,
+	})
+	valResp, err := http.Post(ts.URL+"/api/v1/validate", "application/json", bytes.NewReader(valPayload))
+	if err != nil || valResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on 1.4 MiB /api/v1/validate payload, got %v (err=%v)", valResp, err)
+	}
+	_ = valResp.Body.Close()
 }

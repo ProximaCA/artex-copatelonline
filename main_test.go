@@ -268,3 +268,30 @@ func TestCLIHiveRCIIncludesGlobalCheatsheetLessons(t *testing.T) {
 		t.Fatalf("expected copatel hive --rci to include recurring global cheat-sheet lessons, got:\n%s", got)
 	}
 }
+
+func TestCLIBoardAndProfileSubcommands(t *testing.T) {
+	projDir := t.TempDir()
+	var out, errBuf bytes.Buffer
+	if err := cli.Run([]string{"board", "--projects-dir", projDir, "--project", "cli-swarm", "--action", "add", "--title", "Verify BOLA chain", "--priority", "P0", "--role", "alchemist", "--json"}, "v2.8.0", &out, &errBuf); err != nil {
+		t.Fatalf("copatel board add: %v (stderr=%s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "TASK-001") {
+		t.Fatalf("expected TASK-001 in board add output, got:\n%s", out.String())
+	}
+
+	out.Reset()
+	if err := cli.Run([]string{"board", "--projects-dir", projDir, "--project", "cli-swarm", "--action", "claim", "--agent", "alch-1", "--role", "alchemist"}, "v2.8.0", &out, &errBuf); err != nil {
+		t.Fatalf("copatel board claim: %v", err)
+	}
+	if !strings.Contains(out.String(), "owner=alch-1") || !strings.Contains(out.String(), "+10 XP") {
+		t.Fatalf("unexpected board claim output:\n%s", out.String())
+	}
+
+	out.Reset()
+	if err := cli.Run([]string{"profile", "--projects-dir", projDir, "--operator", "Commander Rex", "--json"}, "v2.8.0", &out, &errBuf); err != nil {
+		t.Fatalf("copatel profile: %v", err)
+	}
+	if !strings.Contains(out.String(), "Commander Rex") || !strings.Contains(out.String(), "alch-1") {
+		t.Fatalf("unexpected profile JSON output:\n%s", out.String())
+	}
+}

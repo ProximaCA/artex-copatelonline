@@ -161,6 +161,14 @@ func (e *Engine) Handler() http.Handler {
 	mux.HandleFunc("GET /stats", e.handleStatsUI)
 	mux.HandleFunc("GET /api/v1/stats", e.handleStatsJSON)
 
+	// Interactive Pixel-Art Swarm HQ, 3-column Kanban taskbar, RPG profiles & business analytics.
+	mux.HandleFunc("GET /swarm", e.handleSwarmUI)
+	mux.HandleFunc("GET /api/v1/swarm/overview", e.handleSwarmOverview)
+	mux.HandleFunc("GET /api/v1/swarm/profile", e.handleSwarmProfileGet)
+	mux.HandleFunc("POST /api/v1/swarm/profile", e.handleSwarmProfilePost)
+	mux.HandleFunc("GET /api/v1/projects/{slug}/board", e.handleProjectBoardGet)
+	mux.HandleFunc("POST /api/v1/projects/board", e.handleProjectBoardPost)
+
 	// Core Copatel API.
 	mux.HandleFunc("GET /api/v1/profiles", e.handleProfiles)
 	mux.HandleFunc("POST /api/v1/plan", e.handlePlan)

@@ -221,7 +221,9 @@ type ProjectBrief struct {
 	TaskMode           string        `json:"task_mode,omitempty"`
 	ProjectDir         string        `json:"-"`
 	Stats              ProjectStats  `json:"stats"`
+	BoardSummary       *BoardStats   `json:"board_summary,omitempty"`
 	KnownRoutes        []string      `json:"known_routes,omitempty"`
+	TopUnclaimedTasks  []string      `json:"top_unclaimed_tasks,omitempty"`
 	TopPendingChains   []string      `json:"top_pending_chains,omitempty"`
 	TopPendingLeads    []string      `json:"top_pending_leads,omitempty"`
 	LatestConsensus    string        `json:"latest_consensus,omitempty"`
@@ -420,8 +422,12 @@ type Store struct {
 	baseDir        string
 	projects       map[string]*ProjectMemory
 	order          []string
+	boards         map[string]*SwarmBoard
+	boardOrder     []string
 	lessons        []AgentLesson
 	lessonsLoaded  bool
+	fleet          *fleetRecord
+	fleetLoaded    bool
 	lastPersistErr error
 }
 
@@ -447,6 +453,7 @@ func NewStore(baseDir string) (*Store, error) {
 	return &Store{
 		baseDir:  cleanBase,
 		projects: make(map[string]*ProjectMemory),
+		boards:   make(map[string]*SwarmBoard),
 	}, nil
 }
 
@@ -685,13 +692,16 @@ func (s *Store) BriefForSession(targetURL, explicitProject string, workerCount i
 	}
 	roster := AssignColonyRolesForMode(workerCount, resolvedMode)
 	cheatsheet := s.TopCheatsheetLines(5)
+	boardStats, unclaimedTasks := s.BoardBriefSnapshot(targetURL, explicitProject, 4)
 	if err != nil {
 		slug := SlugifyTarget(targetURL, explicitProject)
 		return ProjectBrief{
-			ProjectSlug:      slug,
-			TaskMode:         resolvedMode,
-			GlobalCheatsheet: cheatsheet,
-			ColonyRoster:     SummarizeRoles(roster),
+			ProjectSlug:       slug,
+			TaskMode:          resolvedMode,
+			BoardSummary:      boardStats,
+			TopUnclaimedTasks: unclaimedTasks,
+			GlobalCheatsheet:  cheatsheet,
+			ColonyRoster:      SummarizeRoles(roster),
 		}
 	}
 	routes := pm.KnownRoutes
@@ -703,13 +713,15 @@ func (s *Store) BriefForSession(targetURL, explicitProject string, workerCount i
 		pmCopy.TaskMode = resolvedMode
 	}
 	brief := ProjectBrief{
-		ProjectSlug:      pm.ProjectSlug,
-		TaskMode:         resolvedMode,
-		ProjectDir:       pm.ProjectDir,
-		Stats:            pm.Stats,
-		KnownRoutes:      slices.Clone(routes),
-		GlobalCheatsheet: cheatsheet,
-		ColonyRoster:     SummarizeRoles(roster),
+		ProjectSlug:       pm.ProjectSlug,
+		TaskMode:          resolvedMode,
+		ProjectDir:        pm.ProjectDir,
+		Stats:             pm.Stats,
+		BoardSummary:      boardStats,
+		KnownRoutes:       slices.Clone(routes),
+		TopUnclaimedTasks: unclaimedTasks,
+		GlobalCheatsheet:  cheatsheet,
+		ColonyRoster:      SummarizeRoles(roster),
 	}
 	for _, c := range sortedPendingChains(pm.Chains) {
 		if len(brief.TopPendingChains) < 3 {

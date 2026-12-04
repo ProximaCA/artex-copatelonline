@@ -403,7 +403,7 @@ func normalizeLessonScope(explicit, errCode string) string {
 		return "network"
 	case upper == "UNAUTHORIZED" || upper == "FORBIDDEN":
 		return "auth"
-	case upper == "PROJECT_NOT_FOUND" || upper == "BRAINSTORM_NOT_FOUND" || upper == "ALREADY_SPOKE_IN_ROUND" || upper == "SESSION_NOT_FOUND":
+	case upper == "PROJECT_NOT_FOUND" || upper == "BRAINSTORM_NOT_FOUND" || upper == "ALREADY_SPOKE_IN_ROUND" || upper == "SESSION_NOT_FOUND" || upper == "TASK_ALREADY_CLAIMED" || upper == "TASK_NOT_FOUND":
 		return "workflow"
 	default:
 		return "tool_call"
@@ -429,10 +429,14 @@ func canonicalLessonFix(tool, errCode string) string {
 		return "Each agent proposes once per brainstorm round; wait for peers or pass advance_round=true to open the next round."
 	case "BRAINSTORM_NOT_FOUND":
 		return "Call copatel_hive_brainstorm(action=\"open\") before propose, vote, or converge."
+	case "TASK_ALREADY_CLAIMED":
+		return "Another agent already claimed that Kanban task; call copatel_swarm_board(action=\"claim\") without task_id to auto-assign the next unclaimed task."
+	case "TASK_NOT_FOUND":
+		return "Task ID not found on this project board; call copatel_swarm_board(action=\"sync\") or action=\"status\" to list active task IDs."
 	case "ARTEX_UNREACHABLE", "ARTEX_TIMEOUT", "ARTEX_DISPATCH_FAILED", "ARTEX_BAD_GATEWAY":
 		return "ARTEX bridge is degraded or unreachable; pass fallback_local=true on copatel_session_start to keep running locally without stalling."
 	case "UNKNOWN_TOOL":
-		return "Check tools/list for the 13 canonical copatel_* tools (shorthand aliases like plan, session_start, rci_cycle, cheatsheet are accepted)."
+		return "Check tools/list for the 15 canonical copatel_* tools (shorthand aliases like plan, session_start, rci_cycle, cheatsheet, swarm_board, agent_profile are accepted)."
 	case "INVALID_JSON":
 		return "Send a valid single JSON object matching the tool inputSchema (avoid trailing text or malformed quotes)."
 	default:

@@ -62,6 +62,36 @@ func (r *Registry) Count() int {
 	return len(r.sessions)
 }
 
+// Snapshots returns up to limit most recent SessionSnapshots without holding nested locks.
+func (r *Registry) Snapshots(limit int) []SessionSnapshot {
+	if r == nil || limit <= 0 {
+		return []SessionSnapshot{}
+	}
+	r.mu.RLock()
+	n := len(r.order)
+	if n == 0 {
+		r.mu.RUnlock()
+		return []SessionSnapshot{}
+	}
+	start := 0
+	if n > limit {
+		start = n - limit
+	}
+	list := make([]*Session, 0, n-start)
+	for i := n - 1; i >= start; i-- {
+		if sess, ok := r.sessions[r.order[i]]; ok && sess != nil {
+			list = append(list, sess)
+		}
+	}
+	r.mu.RUnlock()
+
+	out := make([]SessionSnapshot, 0, len(list))
+	for _, sess := range list {
+		out = append(out, sess.Snapshot())
+	}
+	return out
+}
+
 func generateSessionID() string {
 	var buf [6]byte
 	_, _ = rand.Read(buf[:])

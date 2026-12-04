@@ -57,6 +57,12 @@ const CodeProjectNotFound = "PROJECT_NOT_FOUND"
 // CodeAlreadySpokeInRound indicates that an agent attempted to speak twice in the same brainstorm round.
 const CodeAlreadySpokeInRound = "ALREADY_SPOKE_IN_ROUND"
 
+// CodeTaskAlreadyClaimed indicates that a swarm Kanban task is already claimed by another agent.
+const CodeTaskAlreadyClaimed = "TASK_ALREADY_CLAIMED"
+
+// CodeTaskNotFound indicates that the requested swarm Kanban task ID does not exist on the project board.
+const CodeTaskNotFound = "TASK_NOT_FOUND"
+
 // CodeInternalError indicates an internal server-side storage or runtime failure.
 const CodeInternalError = "INTERNAL_ERROR"
 

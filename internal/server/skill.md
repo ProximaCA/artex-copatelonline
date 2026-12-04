@@ -21,9 +21,10 @@ When `copatel` MCP tools or CLI (`copatel`) are available, every solo agent and 
 4. **Compose Accumulated `Low` + `Medium` Clues into `Critical` Chains**
    - Never treat `low` and `medium` findings as isolated endpoints. Whenever `2+` `low`/`medium` signals accumulate (e.g. config/route disclosure + IDOR/auth weakness, or callback primitive + internal surface), promote to Wave 2 (`M3_LOGIC_CHAIN`) and investigate every synthesized `CHAIN-xxx` candidate until verified or ruled out.
 
-5. **Colony Roles & Turn-Based "Bar Brainstorm" (`copatel_hive_brainstorm`)**
+5. **Colony Roles, Shared 3-Column Swarm Kanban (`copatel_swarm_board`) & "Bar Brainstorm" (`copatel_hive_brainstorm`)**
    - Organize swarms like a bee/ant colony across 5 castes: `scout` (surface mapping), `forager` (sibling route trails), `alchemist` (medium->critical synthesis), `critic` (false-positive skeptic), and `guard` (HTTP proof verifier).
-   - For complex targets or shared swarm tasks (`shared_task: true`), open a Bar Brainstorm (`action: "open"`, `participants: 10`), have each agent `propose` once per round **without interrupting**, deposit stigmergic pheromone via `vote` (`support` / `challenge`), and `converge` to execute a single high-EV plan together.
+   - **Zero-Collision Atomic Taskbar:** Before working on any `CHAIN-xxx` or `LEAD-xxx`, call `copatel_swarm_board(action="claim", agent_id=..., role=...)` (omit `task_id` to auto-sync and atomically lease the highest-priority unclaimed task for your role). Use `action="handoff"` or `action="post"` to pass context to peers, and `action="complete"` with `tokens_used`, `cost_usd`, `duration_sec`, and `resolution` to resolve linked items and earn RPG XP (`copatel_agent_profile`, visual `/swarm` HQ).
+   - For complex targets or shared swarm tasks (`shared_task: true`), open a Bar Brainstorm (`action: "open"`, `participants: 10`), have each agent `propose` once per round **without interrupting**, deposit stigmergic pheromone via `vote` (`support` / `challenge`), and `converge` (consensus role slices auto-sync straight onto the 3-column Kanban board).
 
 6. **Never Stop Prematurely (`copatel_finish_check` Mandatory Gate)**
    - Do **NOT** stop after finding `1–3` `low`/`medium` issues while budget and time remain.

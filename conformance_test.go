@@ -36,7 +36,7 @@ type conformanceSuite struct {
 }
 
 func TestOpenProtocolConformanceVectors(t *testing.T) {
-	// 1. Protocol manifest parses cleanly and lists all 13 canonical MCP tools.
+	// 1. Protocol manifest parses cleanly and lists all 15 canonical MCP tools.
 	protoRaw, err := os.ReadFile("spec/copatel-protocol.v1.json")
 	if err != nil {
 		t.Fatalf("read spec/copatel-protocol.v1.json: %v", err)
@@ -51,8 +51,8 @@ func TestOpenProtocolConformanceVectors(t *testing.T) {
 	if err := json.Unmarshal(protoRaw, &manifest); err != nil {
 		t.Fatalf("parse protocol manifest: %v", err)
 	}
-	if manifest.SpecVersion != "copatel-protocol/1.0" || len(manifest.MCPTools) != 13 {
-		t.Fatalf("expected copatel-protocol/1.0 with 13 MCP tools, got %+v", manifest)
+	if manifest.SpecVersion != "copatel-protocol/1.0" || len(manifest.MCPTools) != 15 {
+		t.Fatalf("expected copatel-protocol/1.0 with 15 MCP tools, got %+v", manifest)
 	}
 	seenAliases := make(map[string]string)
 	for _, tool := range manifest.MCPTools {
@@ -73,6 +73,7 @@ func TestOpenProtocolConformanceVectors(t *testing.T) {
 		"copatel_list_profiles", "copatel_authorize", "copatel_authorize_probe",
 		"copatel_start_session", "copatel_session_create", "copatel_status",
 		"copatel_get_session", "copatel_validate_evidence",
+		"kanban", "taskbar", "claim_task", "gamification", "leaderboard",
 	} {
 		if _, ok := seenAliases[requiredAlias]; !ok {
 			t.Fatalf("expected implemented alias %q documented in spec/copatel-protocol.v1.json", requiredAlias)

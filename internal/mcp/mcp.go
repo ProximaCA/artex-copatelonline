@@ -810,6 +810,10 @@ func CanonicalToolName(name string) string {
 		return "copatel_rci_cycle"
 	case "copatel_lesson_record", "lesson_record", "record_lesson", "cheatsheet", "gotcha", "agent_lessons", "lessons":
 		return "copatel_lesson_record"
+	case "copatel_swarm_board", "swarm_board", "taskbar", "kanban", "todo", "swarm_chat", "claim_task":
+		return "copatel_swarm_board"
+	case "copatel_agent_profile", "agent_profile", "gamification", "xp", "achievements", "swarm_stats", "leaderboard":
+		return "copatel_agent_profile"
 	default:
 		return strings.TrimSpace(name)
 	}
@@ -918,6 +922,14 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			if err := s.cfg.Hive.RecordProofVerdict(bundle.TargetURL, verdict.Accepted, verdict.Reason); err != nil {
 				s.recordEvent(httpReq, "hive_persist_error", "", "validate")
 			}
+			if verdict.Accepted {
+				s.recordMCPAgentActivity(httpReq, hive.AgentActivityInput{
+					Role:           hive.RoleGuard,
+					ProjectSlug:    hive.SlugifyTarget(bundle.TargetURL, ""),
+					Status:         "working",
+					VerifiedProofs: 1,
+				})
+			}
 		}
 		return okTool(verdict)
 
@@ -960,6 +972,12 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 				res.Plan = plan
 				res.ARTEXBridge = &bs
 				res.ProjectBrief = brief
+				s.recordMCPAgentActivity(httpReq, hive.AgentActivityInput{
+					Role:             hive.RoleScout,
+					ProjectSlug:      hive.SlugifyTarget(req.TargetURL, req.Name),
+					Status:           "working",
+					SessionsLaunched: 1,
+				})
 				return okTool(res)
 			}
 			plan := planner.Compute(req, pool)
@@ -976,6 +994,12 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 				res.Plan = plan
 				res.ARTEXBridge = &bs
 				res.ProjectBrief = brief
+				s.recordMCPAgentActivity(httpReq, hive.AgentActivityInput{
+					Role:             hive.RoleScout,
+					ProjectSlug:      hive.SlugifyTarget(req.TargetURL, req.Name),
+					Status:           "working",
+					SessionsLaunched: 1,
+				})
 				return okTool(res)
 			}
 			sess := s.cfg.Registry.Create(plan)
@@ -996,6 +1020,12 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 				TaskState:    "dispatched",
 				CheckedAtUTC: nowUTC,
 			}
+			s.recordMCPAgentActivity(httpReq, hive.AgentActivityInput{
+				Role:             hive.RoleScout,
+				ProjectSlug:      hive.SlugifyTarget(req.TargetURL, req.Name),
+				Status:           "working",
+				SessionsLaunched: 1,
+			})
 			return okTool(res)
 		}
 		plan := planner.Compute(req, planner.DefaultCatalog())
@@ -1003,6 +1033,12 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		res.SessionID = sess.ID
 		res.Plan = plan
 		res.ProjectBrief = s.attachProjectBrief(sess, req, plan, httpReq)
+		s.recordMCPAgentActivity(httpReq, hive.AgentActivityInput{
+			Role:             hive.RoleScout,
+			ProjectSlug:      hive.SlugifyTarget(req.TargetURL, req.Name),
+			Status:           "working",
+			SessionsLaunched: 1,
+		})
 		return okTool(res)
 
 	case "copatel_session_authorize":
@@ -1025,6 +1061,15 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			dec := sess.AuthorizeWithContext(req.Wave, req.Method, req.AssetTier, branch, req.resolvedCost(), req.resolvedEV(), req.Tokens, req.MadeProgress, req.Hypothesis, pctx)
 			if s.cfg.Hive != nil && (targetURL != "" || projSlug != "") {
 				s.cfg.Hive.RecordProbeOutcome(targetURL, projSlug, ep, dec.Wave, dec.Allowed)
+			}
+			if dec.Allowed {
+				toks := int(min(max(int64(0), req.Tokens), int64(math.MaxInt32)))
+				s.recordMCPAgentActivity(httpReq, hive.AgentActivityInput{
+					ProjectSlug: projSlug,
+					Status:      "working",
+					TokensUsed:  toks,
+					CostUSD:     req.resolvedCost(),
+				})
 			}
 			return okTool(dec)
 		}
@@ -1164,6 +1209,23 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		recRes, err := s.cfg.Hive.Record(in)
 		if err != nil {
 			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "Check memory record inputs.", false))
+		}
+		xpDelta := 0
+		chainsVerified := 0
+		if recRes.RecordedFinding != nil {
+			xpDelta += hive.FindingXP(recRes.RecordedFinding.Severity)
+		}
+		if strings.HasPrefix(strings.ToUpper(recRes.ResolvedItemID), "CHAIN-") && strings.EqualFold(strings.TrimSpace(in.Resolution), "verified") {
+			chainsVerified = 1
+		}
+		if xpDelta > 0 || chainsVerified > 0 {
+			s.recordMCPAgentActivity(httpReq, hive.AgentActivityInput{
+				AgentID:        in.AgentID,
+				ProjectSlug:    recRes.ProjectSlug,
+				Status:         "working",
+				ChainsVerified: chainsVerified,
+				XPDelta:        xpDelta,
+			})
 		}
 		return okTool(recRes)
 
@@ -1379,6 +1441,12 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			if req.AutoBrainstorm {
 				rci.PostCycleBrainstorm(s.cfg.Hive, s.cfg.RCI, targetURL, proj, &rep)
 			}
+			s.recordMCPAgentActivity(httpReq, hive.AgentActivityInput{
+				Role:        hive.RoleAlchemist,
+				ProjectSlug: pm.ProjectSlug,
+				Status:      "working",
+				RCICycles:   1,
+			})
 			return okTool(rep)
 		default:
 			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, "invalid action: "+req.Action, "Expected cycle, diagnose, status, or reset.", false))
@@ -1419,6 +1487,12 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 				}
 				return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "Provide mistake (or error) and correct_usage (or fix/hint).", false))
 			}
+			s.recordMCPAgentActivity(httpReq, hive.AgentActivityInput{
+				AgentID:            in.AgentID,
+				Role:               hive.RoleCritic,
+				Status:             "working",
+				LessonsContributed: 1,
+			})
 			return okTool(map[string]any{
 				"lesson":     saved,
 				"cheatsheet": s.cfg.Hive.TopCheatsheetLines(10),
@@ -1427,8 +1501,14 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, "invalid action: "+in.Action, "Expected list or record.", false))
 		}
 
+	case "copatel_swarm_board":
+		return s.executeSwarmBoardTool(rawArgs, httpReq)
+
+	case "copatel_agent_profile":
+		return s.executeAgentProfileTool(rawArgs, httpReq)
+
 	default:
-		return errToolDetail(apperr.New(apperr.CodeUnknownTool, "unknown tool: "+name, "Available tools: copatel_plan, copatel_session_start, copatel_session_authorize, copatel_session_status, copatel_validate, copatel_profiles, copatel_project_context, copatel_memory_record, copatel_finish_check, copatel_hive_brainstorm, copatel_rci_propose, copatel_rci_cycle, copatel_lesson_record.", false))
+		return errToolDetail(apperr.New(apperr.CodeUnknownTool, "unknown tool: "+name, "Available tools: copatel_plan, copatel_session_start, copatel_session_authorize, copatel_session_status, copatel_validate, copatel_profiles, copatel_project_context, copatel_memory_record, copatel_finish_check, copatel_hive_brainstorm, copatel_rci_propose, copatel_rci_cycle, copatel_lesson_record, copatel_swarm_board, copatel_agent_profile.", false))
 	}
 }
 
@@ -1552,7 +1632,7 @@ func mustMarshal(v any) []byte {
 }
 
 func toolDefinitions() []map[string]any {
-	return []map[string]any{
+	defs := []map[string]any{
 		{
 			"name":        "copatel_plan",
 			"description": "Compute a 3-regime Adaptive Swarm Matrix plan (scarcity / balanced / abundance), optimal worker count, Wave-1/Wave-2 USD caps, and bidirectional Token <-> USD conversion. Tool alias: plan.",
@@ -1854,4 +1934,5 @@ func toolDefinitions() []map[string]any {
 			},
 		},
 	}
+	return append(defs, swarmToolDefinitions()...)
 }

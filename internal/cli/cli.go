@@ -77,6 +77,10 @@ func dispatchCLI(args []string, version string, stdin io.Reader, stdout, stderr 
 		return runRCI(args[1:], stdout, stderr)
 	case "lessons":
 		return runLessons(args[1:], stdout, stderr)
+	case "board":
+		return runBoard(args[1:], stdout, stderr)
+	case "profile":
+		return runProfile(args[1:], stdout, stderr)
 	case "version":
 		_, _ = fmt.Fprintf(stdout, "artex-copatelonline %s\n", version)
 		return nil
@@ -84,12 +88,12 @@ func dispatchCLI(args []string, version string, stdin io.Reader, stdout, stderr 
 		printUsage(stdout, version)
 		return nil
 	default:
-		return fmt.Errorf("unknown subcommand %q (expected serve, mcp, plan, validate, hive, rci, lessons, skill, stats, version, or help)", args[0])
+		return fmt.Errorf("unknown subcommand %q (expected serve, mcp, plan, validate, hive, rci, lessons, board, profile, skill, stats, version, or help)", args[0])
 	}
 }
 
 func printUsage(w io.Writer, version string) {
-	_, _ = fmt.Fprintf(w, "copatel %s — adaptive 3D-matrix swarm orchestrator & MCP server\n\nUsage:\n  copatel [serve|mcp|plan|validate|hive|rci|lessons|skill|stats|version|help] [flags]\n", version)
+	_, _ = fmt.Fprintf(w, "copatel %s — adaptive 3D-matrix swarm orchestrator & MCP server\n\nUsage:\n  copatel [serve|mcp|plan|validate|hive|rci|lessons|board|profile|skill|stats|version|help] [flags]\n", version)
 }
 
 func runServe(args []string, version string, stdout, stderr io.Writer) error {

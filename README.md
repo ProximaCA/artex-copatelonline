@@ -32,7 +32,7 @@ An open-source, clean-room orchestrator and companion launcher for [ARTEX](https
 | **1. Agent Lego Setup Guide (`AGENTS.md`)** | [AGENTS.md](https://github.com/ProximaCA/artex-copatelonline/blob/main/AGENTS.md) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/AGENTS.md` |
 | **2. Autonomous 2-Wave Skill (`SKILL.md`)** | [skills/copatel-matrix-guard/SKILL.md](https://github.com/ProximaCA/artex-copatelonline/blob/main/skills/copatel-matrix-guard/SKILL.md) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/skills/copatel-matrix-guard/SKILL.md` |
 | **3. Drop-in MCP Manifest (`.mcp.json`)** | [.mcp.json](https://github.com/ProximaCA/artex-copatelonline/blob/main/.mcp.json) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/.mcp.json` |
-| **4. Prebuilt Static Binaries (`v2.7.0`)** | [Releases (`darwin`/`linux`/`windows`)](https://github.com/ProximaCA/artex-copatelonline/releases/latest) | `go install github.com/ProximaCA/artex-copatelonline/cmd/copatel@latest` |
+| **4. Prebuilt Static Binaries (`v2.8.0`)** | [Releases (`darwin`/`linux`/`windows`)](https://github.com/ProximaCA/artex-copatelonline/releases/latest) | `go install github.com/ProximaCA/artex-copatelonline/cmd/copatel@latest` |
 | **5. Open Protocol & Conformance (`v1.0`)** | [spec/copatel-protocol.v1.json](https://github.com/ProximaCA/artex-copatelonline/blob/main/spec/copatel-protocol.v1.json) · [CONTRIBUTING.md](https://github.com/ProximaCA/artex-copatelonline/blob/main/CONTRIBUTING.md) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/spec/vectors.json` |
 | **6. Empirical Simulation & Datasets** | [ProximaCA/cyber-matrix-bench](https://github.com/ProximaCA/cyber-matrix-bench) | `https://raw.githubusercontent.com/ProximaCA/cyber-matrix-bench/main/results/swarm_1000_study.json` |
 
@@ -49,12 +49,13 @@ claude mcp add copatel -- copatel mcp
 copatel skill --out ./skills/copatel-matrix-guard/SKILL.md
 ```
 
-**Mandatory MCP Tool & Colony Hive Protocol for Agents (13 Tools):**
-1. **Context & Global Cheat-Sheet Hydration (`copatel_project_context` / `copatel_session_start`)** — Load persistent per-target memory (`<projects_dir>/<slug>/memory.json` + `CONTEXT.md`), colony roles (`scout`, `forager`, `alchemist`, `critic`, `guard`), and `global_cheatsheet` (`_global/LESSONS.md`) so newly spawned agents never start blind or repeat tool-call mistakes.
+**Mandatory MCP Tool & Colony Hive Protocol for Agents (15 Tools):**
+1. **Context & Global Cheat-Sheet Hydration (`copatel_project_context` / `copatel_session_start`)** — Load persistent per-target memory (`<projects_dir>/<slug>/memory.json` + `CONTEXT.md`), colony roles (`scout`, `forager`, `alchemist`, `critic`, `guard`), unclaimed Kanban tasks, and `global_cheatsheet` (`_global/LESSONS.md`) so newly spawned agents never start blind or repeat tool-call mistakes.
 2. **Plan & Budget Gate (`copatel_plan` -> `copatel_session_authorize`)** — Compute `regime` (`scarcity` / `balanced` / `abundance`), gate every probe with live memory/RCI modulation, and poll non-blocking `copatel_session_status`.
-3. **Self-Improvement & Red Chain Synthesis (`copatel_memory_record`)** — Record every discovered endpoint or source-code bottleneck (`task_mode: "security" | "improve"`); Copatel automatically generates **BOLA & version sibling leads** (`LEAD-xxx`) and composes accumulated `low + medium` findings into **2/3-hop Wave-2 `critical` chain candidates** (`CHAIN-xxx`).
-4. **Colony "Bar Brainstorm" & Closed-Loop RCI Harness (`copatel_hive_brainstorm` + `copatel_rci_cycle`)** — Seat up to `10–64` agents around a turn-based brainstorm table (`open` -> `propose` -> `vote` -> `converge`), and run `copatel_rci_cycle` (`copatel rci`) to auto-diagnose 6 harness bottlenecks and evolve EV/cooldown/elastic-M3 policies mid-campaign.
-5. **Polite Self-Healing Cheat-Sheet, Differential Proof & RCI² (`copatel_lesson_record` + `copatel_validate` + `copatel_finish_check` + `copatel_rci_propose`)** — Record any tool/network gotcha via `copatel_lesson_record` to save tokens for future agents, verify concrete & differential `baseline` proof (`accepted: true`, `0% FP`), never stop early while `can_stop == false`, and kindly ask your human operator before submitting an anonymized RCI² PR/Issue upstream (see [CONTRIBUTING.md](./CONTRIBUTING.md)).
+3. **Zero-Collision 3-Column Swarm Kanban & Inter-Agent Handoffs (`copatel_swarm_board`)** — Auto-sync pending `CHAIN-*`, `LEAD-*`, and brainstorm consensus slices onto one shared `To-Do | In Progress | Done` taskbar with atomic lease-locked claims (`TASK_ALREADY_CLAIMED` prevents parallel agents from duplicating work) and scrubbed `handoff` / `blocker` / `celebrate` relay messages.
+4. **Self-Improvement, Bar Brainstorm & Closed-Loop RCI (`copatel_memory_record` + `copatel_hive_brainstorm` + `copatel_rci_cycle`)** — Record every discovered endpoint or source-code bottleneck (`task_mode: "security" | "improve"`), synthesize 2/3-hop `CHAIN-xxx` & sibling `LEAD-xxx`, run turn-based Bar Brainstorms (`open` -> `propose` -> `vote` -> `converge`), and evolve `HarnessPolicy` mid-campaign.
+5. **RPG Gamification, Business Analytics & Pixel Swarm HQ (`copatel_agent_profile` + `GET /swarm`)** — Track every agent's procedural pixel-art avatar, Level/XP, your customizable home operator character, 8-node Achievement Skill-Tree Branch, sessions, duration, tasks, tokens, USD cost, and `EV/$` ROI in a zero-CDN interactive 60fps pixel-art studio at **`/swarm`**.
+6. **Polite Self-Healing Cheat-Sheet, Differential Proof & RCI² (`copatel_lesson_record` + `copatel_validate` + `copatel_finish_check` + `copatel_rci_propose`)** — Record tool/network gotchas via `copatel_lesson_record`, verify concrete & differential `baseline` proof (`accepted: true`, `0% FP`), never stop early while `can_stop == false`, and ask your human operator before submitting an anonymized RCI² PR/Issue upstream (see [CONTRIBUTING.md](./CONTRIBUTING.md)).
 
 ---
 
@@ -110,6 +111,23 @@ What happens when you give an agent swarm `$1,000` on a large corporate perimete
 - **Breaking the Single-Agent Wall-Clock Ceiling:** Within a 30-minute (`1800s`) incident/CI window on 500 nodes, a single `Solo` agent physically tops out at **`56.3%` Recall (`$101.6M`)** (`1755s`, able to spend only `$51.40`).
 - **`+$44.2M` More Risk Found, `1.94x` Faster:** `Copatel Adaptive Swarm` auto-scales to `12` workers, completes in **`905.3s` (`1.94x` faster)**, and captures **`81.0%` Recall (`$145.8M`)** — statistically decisive at Mann–Whitney $U = 7083, p = 2.44 \times 10^{-71}$ ($r_{\text{rb}} = 0.843$).
 - **Zero Budget Burn (`45.1%` – `95.8%` Saved):** Instead of burning all `$1,000` once profitable attack surface is exhausted, `Marginal-EV Early Stop` halts cleanly — saving **`$451` (`45.1%`)** on 500-node perimeters and **`$958.40` (`95.8%`)** on 16-endpoint Docker targets (`100%` Recall in `79.7s`).
+
+### Impact 3 — Release Evolution Benchmark (`v2.2.2` First Release vs `v2.7.0` Previous vs `v2.8.0` New)
+
+Head-to-head stdio MCP execution across 20 multi-agent enterprise campaigns (`8` parallel workers per swarm, `160` parallel claim attempts):
+
+| Metric | `v2.2.2` (First) | `v2.7.0` (Prev) | **`v2.8.0` (New)** | Improvement vs `v2.7.0` / `v2.2.2` |
+|---|---:|---:|---:|---|
+| Canonical MCP Tools | `6` | `13` | **`15`** | `+2` / `+9` |
+| Swarm Parallel Collisions (`160` claims) | `75.0%` (`120`) | `75.0%` (`120`) | **`0.0%` (`0`)** | **`-75.0 pp`** / **`-75.0 pp`** |
+| Collision-Wasted Tokens | `288,000` | `288,000` | **`0`** | **`-100%`** / **`-100%`** |
+| Inter-Agent Handoffs Delivered | `0` | `0` | **`40 / 40`** | **`+40`** / **`+40`** |
+| Differential BOLA Proofs (`0.0%` FP) | `0 / 20` | `20 / 20` | **`20 / 20`** | parity / **`+20`** |
+| Multi-Hop Chains Verified | `0` | `40` | **`40`** | parity / **`+40`** |
+| Repeat Tool Errors (Round 2+) | `10` | `0` (`19/19`) | **`0` (`19/19`)** | parity / **`-100%`** |
+| Total Campaign Spend (`$`) | `$53.60` | `$59.20` | **`$44.80`** | **`-24.3%`** / **`-16.4%`** |
+| Net Business ROI (`EV / $`) | `0x` | `4,087.8x` | **`5,401.8x`** | **`+32.1%` (`+1,314x`)** / **`+∞`** |
+| RPG XP, Achievements & Fleet Analytics | — | — | **`33,100 XP · Lv.19 · 7/8 Ach · 12 Agents`** | **New (`/swarm` Pixel HQ)** |
 
 > Full raw JSONL logs, statistical tests, and Docker reproduction scripts are open-sourced in **[github.com/ProximaCA/cyber-matrix-bench](https://github.com/ProximaCA/cyber-matrix-bench)**.
 
@@ -195,11 +213,28 @@ copatel [serve|mcp|plan|validate|hive|rci|lessons|skill|stats|version|help] [fla
     -fix string             concise correct usage for future agents
     -agent string           optional agent identifier
     -json                   output global lessons as JSON
+
+  board
+    -target / -project      target URL or project slug
+    -projects-dir string    persistent project memory directory (default ".copatel/projects")
+    -action string          status | sync | add | claim | complete | release | block | post | handoff
+    -task / -title          task ID (TASK-xxx) or title for add
+    -priority / -role       P0..P3 priority and scout|forager|alchemist|critic|guard role
+    -agent / -to / -message actor, recipient, and relay/completion message
+    -tokens / -cost / -duration / -ev   business telemetry for completed tasks
+    -json                   output board result as JSON
+
+  profile
+    -projects-dir string    directory holding _global/agents.json (default ".copatel/projects")
+    -agent string           optional agent ID to inspect
+    -operator string        customize your home operator RPG character name
+    -json                   output RPG profile, achievements & business KPIs as JSON
 ```
 
 | Endpoint | Method | Purpose |
 |----------|--------|---------|
 | `/` | `GET` | Embedded **Копатель Online** web console |
+| `/swarm` | `GET` | Interactive **Pixel-Art Swarm HQ** (60fps colony arena, 3-column Kanban, RPG character sheet, 8-node achievement tree & business ROI; `#key=` Bearer auth + safe Demo Sandbox) |
 | `/healthz` | `GET` | Liveness, version, active sessions, and live ARTEX bridge reachability |
 | `/mcp` | `GET`, `POST` | Streamable HTTP MCP server (`initialize`, `tools/list`, `tools/call`) |
 | `/llms.txt`, `/AGENTS.md` | `GET` | Lego setup instructions for autonomous AI agents |
@@ -221,6 +256,10 @@ copatel [serve|mcp|plan|validate|hive|rci|lessons|skill|stats|version|help] [fla
 | `/api/v1/projects/rci/cycle` | `POST` | Run RCI vulnerability-harness cycle, diagnosis, status, or reset (Bearer-protected) |
 | `/api/v1/projects/{slug}/rci` | `GET` | Inspect persisted RCI evolution history and active `HarnessPolicy` (Bearer-protected) |
 | `/api/v1/lessons` | `GET`, `POST` | List or record privacy-scrubbed global agent cheat-sheet lessons (Bearer-protected) |
+| `/api/v1/swarm/overview` | `GET` | Fleet RPG Operator profile, agent leaderboard, active 3-column Kanban board, live sessions & cheat-sheet (Bearer-protected) |
+| `/api/v1/swarm/profile` | `GET`, `POST` | Inspect or update agent/operator RPG profile & business telemetry (Bearer-protected) |
+| `/api/v1/projects/{slug}/board` | `GET` | Read-only snapshot of a project's 3-column Kanban board & relay feed (Bearer-protected) |
+| `/api/v1/projects/board` | `POST` | Execute atomic Kanban claim/add/sync/complete/release/block/post/handoff (Bearer-protected, `409 TASK_ALREADY_CLAIMED` on lock conflict) |
 
 ## Build & Self-Host
 

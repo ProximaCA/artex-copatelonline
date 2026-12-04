@@ -1,7 +1,7 @@
 {
   "spec_version": "copatel-protocol/1.0",
   "reference_implementation": "https://github.com/ProximaCA/artex-copatelonline",
-  "reference_release": "v2.7.0",
+  "reference_release": "v2.8.0",
   "empirical_benchmark": "https://github.com/ProximaCA/cyber-matrix-bench",
   "design_principles": [
     "single-static-binary-zero-deps",
@@ -9,7 +9,8 @@
     "language-agnostic-mcp-and-json-cli",
     "zero-false-positive-http-evidence",
     "closed-loop-rci-harness-evolution",
-    "self-healing-global-agent-cheatsheets"
+    "self-healing-global-agent-cheatsheets",
+    "atomic-3-column-swarm-kanban-and-rpg-telemetry"
   ],
   "architecture_dag": [
     "internal/apperr",
@@ -27,8 +28,9 @@
   "transports": {
     "mcp_stdio": "copatel mcp",
     "mcp_http": "POST /mcp (JSON-RPC 2.0 Streamable HTTP)",
-    "cli_json": "copatel <plan|validate|hive|rci|lessons|stats> --json",
-    "rest_http": "/api/v1/*"
+    "cli_json": "copatel <plan|validate|hive|rci|lessons|board|profile|stats> --json",
+    "rest_http": "/api/v1/*",
+    "swarm_hq_ui": "GET /swarm"
   },
   "mcp_tools": [
     {"name": "copatel_project_context", "aliases": ["project_context", "memory_load", "project_memory", "load_context"]},
@@ -43,7 +45,9 @@
     {"name": "copatel_validate", "aliases": ["validate", "validate_evidence", "copatel_validate_evidence"]},
     {"name": "copatel_lesson_record", "aliases": ["lesson_record", "record_lesson", "cheatsheet", "gotcha", "agent_lessons", "lessons"]},
     {"name": "copatel_rci_propose", "aliases": ["rci_propose", "propose_upgrade", "rci_bundle"]},
-    {"name": "copatel_profiles", "aliases": ["profiles", "list_profiles", "copatel_list_profiles"]}
+    {"name": "copatel_profiles", "aliases": ["profiles", "list_profiles", "copatel_list_profiles"]},
+    {"name": "copatel_swarm_board", "aliases": ["swarm_board", "taskbar", "kanban", "todo", "swarm_chat", "claim_task"]},
+    {"name": "copatel_agent_profile", "aliases": ["agent_profile", "gamification", "xp", "achievements", "swarm_stats", "leaderboard"]}
   ],
   "regimes": {
     "scarcity": {"max_budget_usd": 15.0, "wave1_share": 0.20, "wave1_max_item_usd": 0.75, "marginal_ev_floor_usd": 5000.0},

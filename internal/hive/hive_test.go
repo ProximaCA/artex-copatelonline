@@ -948,6 +948,44 @@ func TestRootSourceSiblingAndModeImproveCategoryAndChainPriority(t *testing.T) {
 	}
 }
 
+func TestTransactionalRollbackOnPersistFailureAcrossLoadRecordAndBrainstorm(t *testing.T) {
+	baseDir := t.TempDir()
+	store, _ := NewStore(baseDir)
+
+	// 1. Brand-new project failing persistLocked (blocked by non-empty directory at CONTEXT.md) evicts unpersisted entry from RAM & disk!
+	newTarget := "https://newfail.example.com"
+	newSlug := SlugifyTarget(newTarget, "")
+	if err := os.MkdirAll(filepath.Join(baseDir, newSlug, "CONTEXT.md", "blocker"), 0o700); err != nil {
+		t.Fatalf("mkdir blocker: %v", err)
+	}
+	if _, err := store.LoadOrInitWithMode(newTarget, "", ModeImprove); err == nil || store.LastPersistError() == nil {
+		t.Fatalf("expected LoadOrInitWithMode to fail and record LastPersistError")
+	}
+	if _, err := store.LoadExisting(newTarget, ""); !errors.Is(err, ErrProjectNotFound) {
+		t.Fatalf("expected failed new project evicted from RAM cache, got %v", err)
+	}
+
+	// 2. Existing project rolls back Record and Brainstorm mutations when persistLocked fails!
+	okTarget := "https://tx.example.com"
+	if _, err := store.Record(RecordInput{TargetURL: okTarget, Endpoint: "/api/v1/ok", Severity: "low", Summary: "initial"}); err != nil {
+		t.Fatalf("initial Record: %v", err)
+	}
+	pmInit, _ := store.LoadExisting(okTarget, "")
+	_ = os.Remove(filepath.Join(pmInit.ProjectDir, "CONTEXT.md"))
+	_ = os.MkdirAll(filepath.Join(pmInit.ProjectDir, "CONTEXT.md", "blocker"), 0o700)
+
+	if _, err := store.Record(RecordInput{TargetURL: okTarget, Endpoint: "/api/v1/second", Severity: "medium", Summary: "should rollback"}); err == nil {
+		t.Fatalf("expected Record to fail when CONTEXT.md rename is blocked")
+	}
+	if _, err := store.Brainstorm(BrainstormInput{TargetURL: okTarget, Action: "open", Participants: 4}); err == nil {
+		t.Fatalf("expected Brainstorm(open) to fail when CONTEXT.md rename is blocked")
+	}
+	pmAfter, _ := store.LoadExisting(okTarget, "")
+	if len(pmAfter.Findings) != 1 || len(pmAfter.Brainstorms) != 0 {
+		t.Fatalf("expected failed Record and Brainstorm rolled back in RAM, got findings=%d brainstorms=%d", len(pmAfter.Findings), len(pmAfter.Brainstorms))
+	}
+}
+
 func BenchmarkConcurrentColonyRecordAndBrainstorm(b *testing.B) {
 	store, err := NewStore(b.TempDir())
 	if err != nil {

@@ -713,9 +713,7 @@ func (s *Store) LoadOrInitWithMode(targetURL, explicitProject, explicitTaskMode 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	slug := SlugifyTarget(targetURL, explicitProject)
-	_, existedInMem := s.projects[slug]
-	pm, err := s.getOrLoadLocked(targetURL, explicitProject)
+	pm, existedBefore, rollback, err := s.beginTxLocked(targetURL, explicitProject)
 	if err != nil {
 		return ProjectMemory{}, err
 	}
@@ -729,14 +727,15 @@ func (s *Store) LoadOrInitWithMode(targetURL, explicitProject, explicitTaskMode 
 		}
 	}
 	if s.baseDir != "" && pm.ProjectDir != "" {
-		needCreate := false
-		if !existedInMem {
+		needCreate := !existedBefore
+		if !needCreate {
 			if _, statErr := os.Stat(filepath.Join(pm.ProjectDir, "memory.json")); os.IsNotExist(statErr) {
 				needCreate = true
 			}
 		}
 		if modeDirty || needCreate {
 			if err := s.persistLocked(pm); err != nil {
+				rollback()
 				return ProjectMemory{}, err
 			}
 		}
@@ -816,7 +815,7 @@ func (s *Store) Record(in RecordInput) (RecordResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	pm, err := s.getOrLoadLocked(in.TargetURL, in.Project)
+	pm, existedBefore, rollback, err := s.beginTxLocked(in.TargetURL, in.Project)
 	if err != nil {
 		return RecordResult{}, err
 	}
@@ -926,8 +925,11 @@ func (s *Store) Record(in RecordInput) (RecordResult, error) {
 		pm.UpdatedUTC = nowUTC
 		recomputeStats(pm)
 		if err := s.persistLocked(pm); err != nil {
+			rollback()
 			return RecordResult{}, err
 		}
+	} else if !existedBefore && s.baseDir != "" {
+		rollback()
 	}
 	res.Stats = pm.Stats
 	res.NextDirectives = computeDirectives(pm)
@@ -1096,11 +1098,12 @@ func (s *Store) Brainstorm(in BrainstormInput) (BarSession, error) {
 	}
 
 	var (
-		pm  *ProjectMemory
-		err error
+		pm       *ProjectMemory
+		rollback func()
+		err      error
 	)
 	if action == "open" {
-		pm, err = s.getOrLoadLocked(in.TargetURL, in.Project)
+		pm, _, rollback, err = s.beginTxLocked(in.TargetURL, in.Project)
 		if err != nil {
 			return BarSession{}, err
 		}
@@ -1112,6 +1115,8 @@ func (s *Store) Brainstorm(in BrainstormInput) (BarSession, error) {
 		if err != nil {
 			return BarSession{}, err
 		}
+		backup := cloneProjectMemory(pm)
+		rollback = func() { *pm = backup }
 	}
 
 	switch action {
@@ -1157,6 +1162,7 @@ func (s *Store) Brainstorm(in BrainstormInput) (BarSession, error) {
 		pm.Brainstorms = append(pm.Brainstorms, bar)
 		recomputeStats(pm)
 		if err := s.persistLocked(pm); err != nil {
+			rollback()
 			return BarSession{}, err
 		}
 		return cloneBarSession(&bar), nil
@@ -1229,10 +1235,12 @@ func (s *Store) Brainstorm(in BrainstormInput) (BarSession, error) {
 		advanceSpeakingSeat(bar)
 		bar.UpdatedUTC = nowUTC
 		sortProposalsByPheromone(bar.Proposals)
-		if err := s.appendBrainstormEventLocked(pm, action, bar); err != nil {
+		if err := s.persistLocked(pm); err != nil {
+			rollback()
 			return BarSession{}, err
 		}
-		if err := s.persistLocked(pm); err != nil {
+		if err := s.appendBrainstormEventLocked(pm, action, bar); err != nil {
+			rollback()
 			return BarSession{}, err
 		}
 		return cloneBarSession(bar), nil
@@ -1293,6 +1301,7 @@ func (s *Store) Brainstorm(in BrainstormInput) (BarSession, error) {
 		sortProposalsByPheromone(bar.Proposals)
 		bar.UpdatedUTC = nowUTC
 		if err := s.persistLocked(pm); err != nil {
+			rollback()
 			return BarSession{}, err
 		}
 		return cloneBarSession(bar), nil
@@ -1310,10 +1319,12 @@ func (s *Store) Brainstorm(in BrainstormInput) (BarSession, error) {
 		bar.Status = "converged"
 		bar.UpdatedUTC = nowUTC
 		recomputeStats(pm)
-		if err := s.appendBrainstormEventLocked(pm, "converge", bar); err != nil {
+		if err := s.persistLocked(pm); err != nil {
+			rollback()
 			return BarSession{}, err
 		}
-		if err := s.persistLocked(pm); err != nil {
+		if err := s.appendBrainstormEventLocked(pm, "converge", bar); err != nil {
+			rollback()
 			return BarSession{}, err
 		}
 		return cloneBarSession(bar), nil
@@ -1442,21 +1453,61 @@ func (s *Store) getOrLoadLocked(targetURL, explicitProject string) (*ProjectMemo
 	return created, nil
 }
 
+func (s *Store) beginTxLocked(targetURL, explicitProject string) (*ProjectMemory, bool, func(), error) {
+	cleanTarget := sanitizeSingleLine(targetURL, 512)
+	slug := SlugifyTarget(cleanTarget, explicitProject)
+	_, hadInCache := s.projects[slug]
+	hadOnDisk := false
+	if !hadInCache && s.baseDir != "" {
+		if _, statErr := os.Stat(filepath.Join(s.baseDir, slug, "memory.json")); statErr == nil {
+			hadOnDisk = true
+		}
+	}
+	pm, err := s.getOrLoadLocked(cleanTarget, explicitProject)
+	if err != nil {
+		return nil, false, nil, err
+	}
+	existedBefore := hadInCache || hadOnDisk
+	var backup ProjectMemory
+	if existedBefore {
+		backup = cloneProjectMemory(pm)
+	}
+	rollback := func() {
+		if existedBefore {
+			*pm = backup
+		} else {
+			delete(s.projects, slug)
+			s.order = slices.DeleteFunc(s.order, func(item string) bool { return item == slug })
+			if pm.ProjectDir != "" {
+				_ = os.Remove(filepath.Join(pm.ProjectDir, "memory.json"))
+			}
+		}
+	}
+	return pm, existedBefore, rollback, nil
+}
+
 func (s *Store) persistLocked(pm *ProjectMemory) error {
 	if s.baseDir == "" || pm.ProjectDir == "" {
 		return nil
 	}
 	if err := s.ensureProjectDirLocked(pm.ProjectDir); err != nil {
+		s.lastPersistErr = err
 		return err
 	}
 	memBytes, err := json.MarshalIndent(pm, "", "  ")
 	if err != nil {
+		s.lastPersistErr = err
 		return err
 	}
 	if err := writeFileAtomic(filepath.Join(pm.ProjectDir, "memory.json"), append(memBytes, '\n')); err != nil {
+		s.lastPersistErr = err
 		return err
 	}
-	return writeFileAtomic(filepath.Join(pm.ProjectDir, "CONTEXT.md"), []byte(renderContextMarkdown(pm)))
+	if err := writeFileAtomic(filepath.Join(pm.ProjectDir, "CONTEXT.md"), []byte(renderContextMarkdown(pm))); err != nil {
+		s.lastPersistErr = err
+		return err
+	}
+	return nil
 }
 
 func (s *Store) appendBrainstormEventLocked(pm *ProjectMemory, action string, bar *BarSession) error {
@@ -1464,6 +1515,7 @@ func (s *Store) appendBrainstormEventLocked(pm *ProjectMemory, action string, ba
 		return nil
 	}
 	if err := s.ensureProjectDirLocked(pm.ProjectDir); err != nil {
+		s.lastPersistErr = err
 		return err
 	}
 	entry := map[string]any{
@@ -1477,6 +1529,7 @@ func (s *Store) appendBrainstormEventLocked(pm *ProjectMemory, action string, ba
 	}
 	line, err := json.Marshal(entry)
 	if err != nil {
+		s.lastPersistErr = err
 		return err
 	}
 	logPath := filepath.Join(pm.ProjectDir, "brainstorm.jsonl")
@@ -1485,11 +1538,15 @@ func (s *Store) appendBrainstormEventLocked(pm *ProjectMemory, action string, ba
 	}
 	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
+		s.lastPersistErr = err
 		return err
 	}
 	defer func() { _ = f.Close() }()
-	_, err = f.Write(append(line, '\n'))
-	return err
+	if _, err := f.Write(append(line, '\n')); err != nil {
+		s.lastPersistErr = err
+		return err
+	}
+	return nil
 }
 
 func writeFileAtomic(targetPath string, content []byte) error {

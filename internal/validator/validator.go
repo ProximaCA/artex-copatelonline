@@ -431,6 +431,7 @@ type Session struct {
 
 // NewSession constructs a thread-safe runtime guard session from a computed SwarmPlan.
 func NewSession(id string, plan planner.SwarmPlan) *Session {
+	plan.ActiveLayers = slices.Clone(plan.ActiveLayers)
 	return &Session{
 		ID:       id,
 		Plan:     plan,
@@ -503,14 +504,18 @@ func (s *Session) Snapshot() SessionSnapshot {
 	defer s.mu.Unlock()
 
 	esc := make([]HITLTicket, len(s.Escalations))
-	copy(esc, s.Escalations)
+	for i, e := range s.Escalations {
+		esc[i] = cloneHITLTicket(e)
+	}
+	planCopy := s.Plan
+	planCopy.ActiveLayers = slices.Clone(s.Plan.ActiveLayers)
 	remTotal := roundMicro(math.Max(0, s.Plan.TotalBudgetUSD-(s.Wave1Spent+s.Wave2Spent)))
 	remW1 := roundMicro(math.Min(remTotal, math.Max(0, s.Plan.Wave1CapUSD-s.Wave1Spent)))
 
 	return SessionSnapshot{
 		ID:                s.ID,
 		ProjectSlug:       s.ProjectSlug,
-		Plan:              s.Plan,
+		Plan:              planCopy,
 		DispatchedToARTEX: s.DispatchedToARTEX,
 		ARTEXTaskID:       s.ARTEXTaskID,
 		Wave1SpentUSD:     s.Wave1Spent,
@@ -520,6 +525,11 @@ func (s *Session) Snapshot() SessionSnapshot {
 		ActiveBranches:    len(s.Branches),
 		Escalations:       esc,
 	}
+}
+
+func cloneHITLTicket(t HITLTicket) HITLTicket {
+	t.Hypotheses = slices.Clone(t.Hypotheses)
+	return t
 }
 
 // Authorize checks whether a proposed worker step may execute under Wave 1/2 caps, EV floor, and M3 circuit limits.
@@ -630,6 +640,11 @@ func (s *Session) Authorize(wave int, method, assetTier, branchKey string, costU
 			s.Branches[cleanBranch] = st
 		}
 		if st.tripped {
+			var escCopy *HITLTicket
+			if st.ticket != nil {
+				cp := cloneHITLTicket(*st.ticket)
+				escCopy = &cp
+			}
 			return ProbeDecision{
 				Allowed:         false,
 				Wave:            normWave,
@@ -637,7 +652,7 @@ func (s *Session) Authorize(wave int, method, assetTier, branchKey string, costU
 				RemainingWave1:  remW1,
 				RemainingTotal:  remTotal,
 				RecommendedPool: route,
-				Escalation:      st.ticket,
+				Escalation:      escCopy,
 			}
 		}
 
@@ -667,8 +682,10 @@ func (s *Session) Authorize(wave int, method, assetTier, branchKey string, costU
 				Hypotheses: append([]string(nil), st.hypotheses...),
 			}
 			st.tripped = true
-			st.ticket = &ticket
-			s.Escalations = append(s.Escalations, ticket)
+			storedTicket := cloneHITLTicket(ticket)
+			st.ticket = &storedTicket
+			s.Escalations = append(s.Escalations, cloneHITLTicket(ticket))
+			retTicket := cloneHITLTicket(ticket)
 			return ProbeDecision{
 				Allowed:         false,
 				Wave:            normWave,
@@ -676,7 +693,7 @@ func (s *Session) Authorize(wave int, method, assetTier, branchKey string, costU
 				RemainingWave1:  remW1,
 				RemainingTotal:  remTotal,
 				RecommendedPool: route,
-				Escalation:      &ticket,
+				Escalation:      &retTicket,
 			}
 		}
 		st.turns = nextTurns

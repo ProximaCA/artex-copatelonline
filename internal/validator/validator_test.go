@@ -197,4 +197,19 @@ func TestSessionConcurrentWaveQuotaAndCircuitBreaker(t *testing.T) {
 	if len(boundDec.Escalation.Hypotheses) != 1 || len(boundDec.Escalation.Hypotheses[0]) > maxHypothesisBytes || !utf8.ValidString(boundDec.Escalation.Hypotheses[0]) {
 		t.Fatalf("expected bounded valid UTF-8 hypothesis, got %+v", boundDec.Escalation.Hypotheses)
 	}
+
+	// Returned Escalation pointers and Snapshot slices must be deep-cloned (mutating caller copies never corrupts Session state).
+	boundDec.Escalation.BranchKey = "mutated-by-caller"
+	boundDec.Escalation.Hypotheses[0] = "mutated-hyp"
+	snap1 := s2.Snapshot()
+	snap1.Plan.ActiveLayers[0] = "MUTATED_LAYER"
+	snap1.Escalations[len(snap1.Escalations)-1].Hypotheses[0] = "mutated-snap-hyp"
+	snap2 := s2.Snapshot()
+	if snap2.Plan.ActiveLayers[0] == "MUTATED_LAYER" || snap2.Escalations[len(snap2.Escalations)-1].Hypotheses[0] == "mutated-hyp" || snap2.Escalations[len(snap2.Escalations)-1].Hypotheses[0] == "mutated-snap-hyp" {
+		t.Fatalf("expected deep-cloned Plan.ActiveLayers and Escalations.Hypotheses in Snapshot/Authorize, got %+v", snap2)
+	}
+	retryBound := s2.Authorize(2, MethodLogicChain, TierCritical, hugeBranch, 0.10, 100000, 100, true, "")
+	if retryBound.Escalation == nil || retryBound.Escalation.BranchKey == "mutated-by-caller" {
+		t.Fatalf("expected internal st.ticket isolated from caller mutation, got %+v", retryBound.Escalation)
+	}
 }

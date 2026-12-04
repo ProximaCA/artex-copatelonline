@@ -66,6 +66,13 @@ func TestPersistentProjectMemoryChainSynthesisFinishGateAndBarBrainstorm(t *test
 	if r3.Stats.PendingChains < 2 {
 		t.Fatalf("expected >=2 critical chains synthesized from 2 low + 1 medium, got stats=%+v chains=%+v", r3.Stats, r3.NewChains)
 	}
+	// Mutating returned RecordResult.NewChains[0].SourceFindings must not corrupt internal store state.
+	origSrc := r3.NewChains[0].SourceFindings[0]
+	r3.NewChains[0].SourceFindings[0] = "MUTATED-FID"
+	pmCheck, _ := store.LoadExisting(target, "")
+	if pmCheck.Chains[0].SourceFindings[0] != origSrc {
+		t.Fatalf("expected RecordResult.NewChains SourceFindings cloned, got %+v", pmCheck.Chains[0].SourceFindings)
+	}
 
 	// 3. Anti-premature-stop gate MUST block early exit when budget remains ($9.50 of $12.00) and chains/mediums/leads are open.
 	gateBlocked, err := store.EvaluateFinishGate(target, "", SessionBudgetState{

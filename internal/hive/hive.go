@@ -1487,7 +1487,9 @@ func synthesizeChains(pm *ProjectMemory, nowUTC string) []ChainCandidate {
 			CreatedUTC:     nowUTC,
 		}
 		pm.Chains = append(pm.Chains, cand)
-		added = append(added, cand)
+		retCand := cand
+		retCand.SourceFindings = slices.Clone(cand.SourceFindings)
+		added = append(added, retCand)
 	}
 
 	// 1. Disclosure + Access Weakness: pair every access weakness with its highest-affinity disclosure (preferring same microservice).

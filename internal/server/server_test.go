@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -39,7 +40,19 @@ func TestServerUIPlanMCPTelemetryAndAdminAuth(t *testing.T) {
 	}
 	_ = notFoundResp.Body.Close()
 
-	// 2. /stats and /api/v1/stats enforce AdminToken via Authorization: Bearer (and reject ?key= query leaks).
+	// 2. /stats serves the static HTML shell on browser navigation even when AdminToken is set,
+	// while /api/v1/stats enforces Authorization: Bearer strictly (rejecting ?key= and ambient cookies).
+	statsShell, err := http.Get(ts.URL + "/stats")
+	if err != nil || statsShell.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 static HTML shell on GET /stats with AdminToken set, got %v (err=%v)", statsShell, err)
+	}
+	statsHTMLBytes, _ := io.ReadAll(statsShell.Body)
+	_ = statsShell.Body.Close()
+	statsHTML := string(statsHTMLBytes)
+	if !strings.Contains(statsShell.Header.Get("Content-Type"), "text/html") || !strings.Contains(statsHTML, "hashchange") || !strings.Contains(statsHTML, "authNotice") {
+		t.Fatalf("expected /stats HTML shell with hashchange + authNotice support, got Content-Type=%q", statsShell.Header.Get("Content-Type"))
+	}
+
 	unauth, err := http.Get(ts.URL + "/api/v1/stats")
 	if err != nil || unauth.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401 on /api/v1/stats without token, got %v", unauth)
@@ -51,6 +64,14 @@ func TestServerUIPlanMCPTelemetryAndAdminAuth(t *testing.T) {
 		t.Fatalf("expected 401 when passing admin token via ?key= query string, got %v", queryLeak)
 	}
 	_ = queryLeak.Body.Close()
+
+	cookieReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/stats", nil)
+	cookieReq.AddCookie(&http.Cookie{Name: "copatel_admin", Value: "secret-admin-key"})
+	cookieResp, err := http.DefaultClient.Do(cookieReq)
+	if err != nil || cookieResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when passing ambient copatel_admin cookie without Authorization: Bearer, got %v", cookieResp)
+	}
+	_ = cookieResp.Body.Close()
 
 	statsReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/stats", nil)
 	statsReq.Header.Set("Authorization", "Bearer secret-admin-key")
@@ -206,6 +227,15 @@ func TestServerUIPlanMCPTelemetryAndAdminAuth(t *testing.T) {
 		t.Fatalf("expected /api/v1/plan to fall back to default catalog when ARTEX is down, got %v", planFallback)
 	}
 	_ = planFallback.Body.Close()
+
+	launchCookieReq, _ := http.NewRequest(http.MethodPost, brokenTS.URL+"/api/v1/launch", strings.NewReader(`{"target_url":"https://corp.example.com","budget_usd":12}`))
+	launchCookieReq.Header.Set("Content-Type", "application/json")
+	launchCookieReq.AddCookie(&http.Cookie{Name: "copatel_admin", Value: "admin-ok"})
+	launchCookieResp, err := http.DefaultClient.Do(launchCookieReq)
+	if err != nil || launchCookieResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on bridged /api/v1/launch with ambient copatel_admin cookie, got %v", launchCookieResp)
+	}
+	_ = launchCookieResp.Body.Close()
 
 	launchBrokenReq, _ := http.NewRequest(http.MethodPost, brokenTS.URL+"/api/v1/launch", strings.NewReader(`{"target_url":"https://corp.example.com","budget_usd":12}`))
 	launchBrokenReq.Header.Set("Content-Type", "application/json")

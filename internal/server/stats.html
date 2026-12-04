@@ -36,6 +36,8 @@
       MCP HTTP endpoint: <code id="mcpUrl">/mcp</code>
     </div>
 
+    <div id="authNotice" class="card" style="display:none;border-color:#f85149;color:#ff7b72;font-family:var(--mono);font-size:12px;"></div>
+
     <div class="grid">
       <div class="card"><div class="k">Уникальных агентов (всего)</div><div class="v" id="uTotal">0</div></div>
       <div class="card"><div class="k">Уникальных за сегодня (UTC)</div><div class="v" id="uToday" style="color:var(--cyan);">0</div></div>
@@ -61,14 +63,21 @@
 
   <script>
     let adminToken = "";
-    try {
-      const hashParams = new URLSearchParams((window.location.hash || "").replace(/^#/, ""));
-      if (hashParams.get("key")) {
-        sessionStorage.setItem("copatel_admin_token", hashParams.get("key"));
-        history.replaceState(null, "", window.location.pathname);
-      }
-      adminToken = sessionStorage.getItem("copatel_admin_token") || "";
-    } catch (_) {}
+    function syncAdminToken() {
+      try {
+        const hashParams = new URLSearchParams((window.location.hash || "").replace(/^#/, ""));
+        const hashKey = hashParams.get("key");
+        if (hashKey) {
+          adminToken = hashKey;
+          try { sessionStorage.setItem("copatel_admin_token", hashKey); } catch (_) {}
+          history.replaceState(null, "", window.location.pathname + window.location.search);
+        } else {
+          try { adminToken = sessionStorage.getItem("copatel_admin_token") || adminToken; } catch (_) {}
+        }
+      } catch (_) {}
+      return adminToken;
+    }
+
     document.getElementById("pingUrl").textContent = window.location.origin + "/t/ping?agent=claude-code&ref=skill";
     document.getElementById("mcpUrl").textContent = window.location.origin + "/mcp";
 
@@ -78,20 +87,56 @@
       return d.innerHTML;
     }
 
-    (async () => {
+    let statsSeq = 0;
+    async function loadStats() {
+      const seq = ++statsSeq;
+      const noticeEl = document.getElementById("authNotice");
+      const token = syncAdminToken();
       try {
-        const headers = adminToken ? { "Authorization": "Bearer " + adminToken } : {};
+        const headers = token ? { "Authorization": "Bearer " + token } : {};
         const r = await fetch("/api/v1/stats", { headers });
-        if (!r.ok) return;
+        if (seq !== statsSeq) return;
+        if (!r.ok) {
+          let errMsg = "HTTP " + r.status;
+          try {
+            const errObj = await r.json();
+            if (errObj && errObj.error) errMsg = errObj.error;
+          } catch (_) {}
+          if (seq !== statsSeq) return;
+          document.getElementById("uTotal").textContent = "—";
+          document.getElementById("uToday").textContent = "—";
+          document.getElementById("eTotal").textContent = "—";
+          document.getElementById("famRows").innerHTML = "<tr><td colspan='2'>—</td></tr>";
+          document.getElementById("evtRows").innerHTML = "<tr><td colspan='2'>—</td></tr>";
+          document.getElementById("dayRows").innerHTML = "<tr><td colspan='3'>—</td></tr>";
+          noticeEl.textContent = r.status === 401
+            ? "401 Unauthorized: " + errMsg + " — добавьте #key=<COPATEL_ADMIN_TOKEN> к URL страницы"
+            : "Ошибка загрузки статистики: " + errMsg;
+          noticeEl.style.display = "block";
+          return;
+        }
         const s = await r.json();
+        if (seq !== statsSeq) return;
+        noticeEl.style.display = "none";
+        noticeEl.textContent = "";
         document.getElementById("uTotal").textContent = s.unique_agents_total ?? 0;
         document.getElementById("uToday").textContent = s.unique_agents_today ?? 0;
         document.getElementById("eTotal").textContent = s.total_events ?? 0;
         document.getElementById("famRows").innerHTML = (s.by_agent_family || []).map(x => `<tr><td>${esc(x.name)}</td><td>${x.count}</td></tr>`).join("") || "<tr><td colspan='2'>пока нет подключений</td></tr>";
         document.getElementById("evtRows").innerHTML = (s.by_event || []).map(x => `<tr><td>${esc(x.name)}</td><td>${x.count}</td></tr>`).join("") || "<tr><td colspan='2'>—</td></tr>";
         document.getElementById("dayRows").innerHTML = (s.daily_timeline || []).map(x => `<tr><td>${esc(x.day)}</td><td>${x.unique_agents}</td><td>${x.events}</td></tr>`).join("") || "<tr><td colspan='3'>—</td></tr>";
-      } catch (_) {}
-    })();
+      } catch (err) {
+        if (seq !== statsSeq) return;
+        document.getElementById("uTotal").textContent = "—";
+        document.getElementById("uToday").textContent = "—";
+        document.getElementById("eTotal").textContent = "—";
+        noticeEl.textContent = "Ошибка сети: " + (err && err.message ? err.message : String(err));
+        noticeEl.style.display = "block";
+      }
+    }
+
+    window.addEventListener("hashchange", () => { loadStats(); });
+    loadStats();
   </script>
 </body>
 </html>

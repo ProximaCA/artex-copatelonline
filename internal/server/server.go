@@ -228,13 +228,9 @@ func (e *Engine) handleBadgeSVG(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.WriteString(w, e.telemetry.BadgeSVG())
 }
 
-func (e *Engine) handleStatsUI(w http.ResponseWriter, r *http.Request) {
+func (e *Engine) handleStatsUI(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if !e.authorizedAdmin(r) {
-		writeError(w, http.StatusUnauthorized, "admin token required (Authorization: Bearer)")
-		return
-	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	_, _ = w.Write(embeddedStatsUI)
 }
@@ -252,16 +248,14 @@ func (e *Engine) authorizedAdmin(r *http.Request) bool {
 	if e.adminToken == "" {
 		return true
 	}
-	var candidate string
+	if r == nil {
+		return false
+	}
 	auth := strings.TrimSpace(r.Header.Get("Authorization"))
-	if strings.HasPrefix(strings.ToLower(auth), "bearer ") {
-		candidate = strings.TrimSpace(auth[7:])
+	if !strings.HasPrefix(strings.ToLower(auth), "bearer ") {
+		return false
 	}
-	if candidate == "" {
-		if c, err := r.Cookie("copatel_admin"); err == nil {
-			candidate = strings.TrimSpace(c.Value)
-		}
-	}
+	candidate := strings.TrimSpace(auth[7:])
 	if candidate == "" {
 		return false
 	}

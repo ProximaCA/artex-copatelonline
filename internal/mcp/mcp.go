@@ -596,7 +596,7 @@ func (s *Server) handleMethod(ctx context.Context, method string, params json.Ra
 		canonical := CanonicalToolName(call.Name)
 		s.recordEvent(httpReq, "mcp_tool_call", s.clientFor(httpReq), canonical)
 		res := s.executeTool(ctx, canonical, call.Arguments, httpReq)
-		if res.IsError && s.cfg.Hive != nil && s.canAccessProject(httpReq) {
+		if res.IsError && canonical != "copatel_lesson_record" && s.cfg.Hive != nil && s.canAccessProject(httpReq) {
 			if env, ok := res.StructuredContent.(map[string]any); ok {
 				if detail, ok := env["error"].(apperr.Detail); ok {
 					lessonTool := canonical

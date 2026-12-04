@@ -268,3 +268,45 @@ func TestRecordLessonPartialUpdatePreservesExistingCuratedFields(t *testing.T) {
 		t.Fatalf("expected CorrectUsage preserved and Mistake updated, got %+v", u2)
 	}
 }
+
+func TestInvalidArgumentLessonsDoNotCollideAcrossDistinctMistakes(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	_, err = store.RecordLesson(LessonInput{
+		Tool:         "copatel_hive_brainstorm",
+		ErrorCode:    "INVALID_ARGUMENT",
+		Mistake:      "missing hypothesis on propose",
+		CorrectUsage: "Include a non-empty hypothesis when proposing.",
+	})
+	if err != nil {
+		t.Fatalf("record 1: %v", err)
+	}
+	_, err = store.RecordLesson(LessonInput{
+		Tool:         "copatel_hive_brainstorm",
+		ErrorCode:    "INVALID_ARGUMENT",
+		Mistake:      "missing proposal_id on vote",
+		CorrectUsage: "Pass proposal_id when voting.",
+	})
+	if err != nil {
+		t.Fatalf("record 2: %v", err)
+	}
+	// Repeating the same mistake still deduplicates and increments hits.
+	dup, err := store.RecordLesson(LessonInput{
+		Tool:         "copatel_hive_brainstorm",
+		ErrorCode:    "INVALID_ARGUMENT",
+		Mistake:      "missing hypothesis on propose",
+		CorrectUsage: "Include a non-empty hypothesis when proposing.",
+	})
+	if err != nil {
+		t.Fatalf("record dup: %v", err)
+	}
+	lessons, err := store.ListLessons()
+	if err != nil || len(lessons) != 2 {
+		t.Fatalf("expected 2 distinct INVALID_ARGUMENT lessons, got %d (%+v, err=%v)", len(lessons), lessons, err)
+	}
+	if dup.Hits != 2 {
+		t.Fatalf("expected duplicate mistake to increment hits to 2, got %+v", dup)
+	}
+}

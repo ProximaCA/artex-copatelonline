@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -565,5 +567,53 @@ func TestAliasesStandardizedErrorsAndDegradedSessionStatus(t *testing.T) {
 	}
 	if !strings.Contains(string(afterUnknownRaw), `"tool":"unknown_tool"`) {
 		t.Fatalf("expected normalized unknown_tool entry, got %s", string(afterUnknownRaw))
+	}
+}
+
+func TestAutoCaptureSkipsLessonRecordErrorsAndCollapsesUnknownTools(t *testing.T) {
+	baseDir := t.TempDir()
+	store, err := hive.NewStore(baseDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	srv := New(Config{
+		Version: "v2.6.0",
+		Hive:    store,
+	})
+	invoke := func(name, argsJSON string) toolResult {
+		t.Helper()
+		rawReq := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":%q,"arguments":%s}}`, name, argsJSON)
+		respBytes, ok := srv.dispatchBytes(context.Background(), []byte(rawReq), nil)
+		if !ok {
+			t.Fatalf("expected JSON-RPC reply for %s", name)
+		}
+		var env struct {
+			Result toolResult `json:"result"`
+		}
+		if err := json.Unmarshal(respBytes, &env); err != nil {
+			t.Fatalf("unmarshal %s: %v", name, err)
+		}
+		return env.Result
+	}
+
+	// Invalid copatel_lesson_record call must NOT self-capture or create _global/.
+	badRec := invoke("copatel_lesson_record", `{"action":"ls"}`)
+	if !badRec.IsError {
+		t.Fatalf("expected invalid action on copatel_lesson_record to error")
+	}
+	if _, statErr := os.Stat(filepath.Join(baseDir, "_global")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected invalid copatel_lesson_record not to create _global dir, statErr=%v", statErr)
+	}
+
+	// Many distinct unknown tool names collapse into a single unknown_tool/UNKNOWN_TOOL lesson.
+	for i := range 5 {
+		res := invoke(fmt.Sprintf("typo_tool_%d", i), `{}`)
+		if !res.IsError {
+			t.Fatalf("expected unknown tool %d to error", i)
+		}
+	}
+	lessons, err := store.ListLessons()
+	if err != nil || len(lessons) != 1 || lessons[0].Tool != "unknown_tool" || lessons[0].Hits != 5 {
+		t.Fatalf("expected 1 collapsed unknown_tool lesson with hits=5, got %+v (err=%v)", lessons, err)
 	}
 }

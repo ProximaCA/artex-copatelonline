@@ -427,12 +427,16 @@ func sanitizeLessonText(raw string, maxBytes int) string {
 	return sanitizeSingleLine(redactSensitiveText(raw, maxBytes), maxBytes)
 }
 
+func isGenericLessonErrorCode(errCode string) bool {
+	return errCode == "INVALID_ARGUMENT" || errCode == "INVALID_JSON"
+}
+
 func findMatchingLessonIndex(lessons []AgentLesson, scope, tool, errCode, mistake string) int {
 	for i, l := range lessons {
-		if tool != "" && errCode != "" && l.Tool == tool && l.ErrorCode == errCode {
+		if tool != "" && errCode != "" && !isGenericLessonErrorCode(errCode) && l.Tool == tool && l.ErrorCode == errCode {
 			return i
 		}
-		if l.Scope == scope && l.Tool == tool && strings.EqualFold(l.Mistake, mistake) {
+		if l.Scope == scope && l.Tool == tool && mistake != "" && strings.EqualFold(l.Mistake, mistake) {
 			return i
 		}
 	}

@@ -1,6 +1,7 @@
 package telemetry
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -64,5 +65,17 @@ func TestTrackerPersistenceUniquenessAndSanitization(t *testing.T) {
 	}
 	if ClassifyAgent("", "root proof magyar") != "custom-agent" {
 		t.Fatalf("false positive agent classification on substring")
+	}
+
+	// Startup must fail when telemetry path points at an existing directory or unwritable parent file.
+	blockerFile := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blockerFile, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write blocker file: %v", err)
+	}
+	if _, err := New(filepath.Join(blockerFile, "telemetry.jsonl")); err == nil {
+		t.Fatalf("expected New to propagate filesystem error when parent is a regular file")
+	}
+	if _, err := New(t.TempDir()); err == nil {
+		t.Fatalf("expected New to fail when telemetry file path is a directory")
 	}
 }

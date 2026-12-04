@@ -72,18 +72,19 @@ type daySet struct {
 
 // Tracker stores anonymized agent telemetry in memory with optional bounded JSONL persistence.
 type Tracker struct {
-	mu          sync.Mutex
-	salt        []byte
-	filePath    string
-	trustProxy  bool
-	firstSeen   string
-	totalEvents int64
-	uniqueAll   map[string]struct{}
-	byFamily    map[string]int64
-	byEvent     map[string]int64
-	byDetail    map[string]int64
-	byDay       map[string]*daySet
-	recent      []Record
+	mu           sync.Mutex
+	salt         []byte
+	filePath     string
+	trustProxy   bool
+	lastWriteErr error
+	firstSeen    string
+	totalEvents  int64
+	uniqueAll    map[string]struct{}
+	byFamily     map[string]int64
+	byEvent      map[string]int64
+	byDetail     map[string]int64
+	byDay        map[string]*daySet
+	recent       []Record
 }
 
 // New creates a Tracker and replays existing JSONL records when filePath is non-empty.
@@ -98,16 +99,39 @@ func NewReadOnly(filePath string) (*Tracker, error) {
 
 func newTracker(filePath string, readOnly bool) (*Tracker, error) {
 	salt := make([]byte, 32)
-	_, _ = rand.Read(salt)
+	if _, err := rand.Read(salt); err != nil {
+		return nil, fmt.Errorf("generate telemetry salt: %w", err)
+	}
 
 	cleanPath := strings.TrimSpace(filePath)
 	if cleanPath != "" {
 		saltPath := cleanPath + ".salt"
-		if raw, err := os.ReadFile(saltPath); err == nil && len(raw) >= 16 {
-			salt = raw
-		} else if !readOnly {
-			if err := os.MkdirAll(filepath.Dir(cleanPath), 0o755); err == nil {
-				_ = os.WriteFile(saltPath, salt, 0o600)
+		if readOnly {
+			if raw, err := os.ReadFile(saltPath); err == nil && len(raw) >= 16 {
+				salt = raw
+			} else if err != nil && !os.IsNotExist(err) {
+				return nil, fmt.Errorf("read telemetry salt: %w", err)
+			}
+		} else {
+			if err := os.MkdirAll(filepath.Dir(cleanPath), 0o755); err != nil {
+				return nil, fmt.Errorf("create telemetry directory: %w", err)
+			}
+			raw, readErr := os.ReadFile(saltPath)
+			if readErr == nil && len(raw) >= 16 {
+				salt = raw
+			} else if readErr != nil && !os.IsNotExist(readErr) {
+				return nil, fmt.Errorf("read telemetry salt: %w", readErr)
+			} else {
+				if err := os.WriteFile(saltPath, salt, 0o600); err != nil {
+					return nil, fmt.Errorf("write telemetry salt: %w", err)
+				}
+			}
+			probe, err := os.OpenFile(cleanPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+			if err != nil {
+				return nil, fmt.Errorf("open telemetry file: %w", err)
+			}
+			if closeErr := probe.Close(); closeErr != nil {
+				return nil, fmt.Errorf("close telemetry file: %w", closeErr)
 			}
 		}
 	}
@@ -281,18 +305,40 @@ func (t *Tracker) appendDiskLocked(rec Record) {
 		return
 	}
 	if err := os.MkdirAll(filepath.Dir(t.filePath), 0o755); err != nil {
+		t.lastWriteErr = err
 		return
 	}
 	f, err := os.OpenFile(t.filePath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
+		t.lastWriteErr = err
 		return
 	}
-	defer func() { _ = f.Close() }()
 	raw, err := json.Marshal(rec)
 	if err != nil {
+		_ = f.Close()
+		t.lastWriteErr = err
 		return
 	}
-	_, _ = f.Write(append(raw, '\n'))
+	if _, err := f.Write(append(raw, '\n')); err != nil {
+		_ = f.Close()
+		t.lastWriteErr = err
+		return
+	}
+	if err := f.Close(); err != nil {
+		t.lastWriteErr = err
+		return
+	}
+	t.lastWriteErr = nil
+}
+
+// LastWriteError returns the most recent disk persistence error encountered during event appends, if any.
+func (t *Tracker) LastWriteError() error {
+	if t == nil {
+		return nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.lastWriteErr
 }
 
 // Snapshot returns a thread-safe Summary of all recorded telemetry.

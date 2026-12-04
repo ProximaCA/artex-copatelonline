@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/bridge"
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
@@ -721,19 +722,32 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		if req.BudgetUSD < 0 || req.TokenBudget < 0 || req.MaxWorkers < 0 {
 			return errTool("budget_usd, token_budget, and max_workers must be non-negative")
 		}
-		plan := planner.Compute(req, s.fetchPool(ctx))
-		var res bridge.LaunchResult
+		var (
+			pool []planner.ModelProfile
+			res  bridge.LaunchResult
+		)
 		if s.cfg.Bridge != nil && s.cfg.Bridge.Enabled() {
 			if httpReq != nil && (s.cfg.AdminAuth == nil || !s.cfg.AdminAuth(httpReq)) {
 				return errTool("admin token required to dispatch tasks to bridged ARTEX server")
 			}
+			var err error
+			pool, err = s.cfg.Bridge.FetchProfiles(ctx)
+			if err != nil {
+				return errTool("ARTEX bridge unreachable: " + err.Error())
+			}
+			plan := planner.Compute(req, pool)
 			taskID, err := s.cfg.Bridge.DispatchTask(ctx, req.Name, req, plan)
 			if err != nil {
 				return errTool("ARTEX bridge dispatch failed: " + err.Error())
 			}
 			res.DispatchedToARTEX = true
 			res.TaskID = taskID
+			sess := s.cfg.Registry.Create(plan)
+			res.SessionID = sess.ID
+			res.Plan = plan
+			return okTool(res)
 		}
+		plan := planner.Compute(req, planner.DefaultCatalog())
 		sess := s.cfg.Registry.Create(plan)
 		res.SessionID = sess.ID
 		res.Plan = plan
@@ -776,11 +790,30 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		return okTool(sess.Snapshot())
 
 	case "copatel_profiles":
-		pool := s.fetchPool(ctx)
-		return okTool(map[string]any{
-			"artex_connected": s.cfg.Bridge != nil && s.cfg.Bridge.Enabled(),
-			"profiles":        pool,
-		})
+		configured := s.cfg.Bridge != nil && s.cfg.Bridge.Enabled()
+		var (
+			pool []planner.ModelProfile
+			err  error
+		)
+		if configured {
+			pctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			pool, err = s.cfg.Bridge.FetchProfiles(pctx)
+			cancel()
+			if err != nil || len(pool) == 0 {
+				pool = planner.DefaultCatalog()
+			}
+		} else {
+			pool = planner.DefaultCatalog()
+		}
+		out := map[string]any{
+			"artex_configured": configured,
+			"artex_connected":  configured && err == nil,
+			"profiles":         pool,
+		}
+		if err != nil {
+			out["bridge_error"] = err.Error()
+		}
+		return okTool(out)
 
 	default:
 		return errTool("unknown tool: " + name)
@@ -789,7 +822,10 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 
 func (s *Server) fetchPool(ctx context.Context) []planner.ModelProfile {
 	if s.cfg.Bridge != nil && s.cfg.Bridge.Enabled() {
-		if profs, err := s.cfg.Bridge.FetchProfiles(ctx); err == nil && len(profs) > 0 {
+		pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		profs, err := s.cfg.Bridge.FetchProfiles(pctx)
+		cancel()
+		if err == nil && len(profs) > 0 {
 			return profs
 		}
 	}

@@ -2,6 +2,7 @@
 package server
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	_ "embed"
@@ -10,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/bridge"
 	"github.com/ProximaCA/artex-copatelonline/internal/mcp"
@@ -165,13 +167,31 @@ func (e *Engine) handleUI(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(embeddedUI)
 }
 
-func (e *Engine) handleHealth(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":              true,
-		"version":         e.version,
-		"artex_connected": e.artex.Enabled(),
-		"active_sessions": e.registry.Count(),
-	})
+func (e *Engine) handleHealth(w http.ResponseWriter, r *http.Request) {
+	configured := e.artex.Enabled()
+	connected := false
+	var bridgeErr string
+	if configured {
+		pctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		_, err := e.artex.FetchProfiles(pctx)
+		cancel()
+		if err != nil {
+			bridgeErr = err.Error()
+		} else {
+			connected = true
+		}
+	}
+	payload := map[string]any{
+		"ok":               true,
+		"version":          e.version,
+		"artex_configured": configured,
+		"artex_connected":  connected,
+		"active_sessions":  e.registry.Count(),
+	}
+	if bridgeErr != "" {
+		payload["bridge_error"] = bridgeErr
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (e *Engine) handleAgentsDoc(eventName string) http.HandlerFunc {
@@ -254,14 +274,18 @@ func (e *Engine) authorizedBridgeDispatch(r *http.Request) bool {
 }
 
 func (e *Engine) handleProfiles(w http.ResponseWriter, r *http.Request) {
+	configured := e.artex.Enabled()
 	profiles, err := e.artex.FetchProfiles(r.Context())
+	resp := map[string]any{
+		"artex_configured": configured,
+		"artex_connected":  configured && err == nil,
+	}
 	if err != nil {
 		profiles = planner.DefaultCatalog()
+		resp["bridge_error"] = err.Error()
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"artex_connected": e.artex.Enabled(),
-		"profiles":        profiles,
-	})
+	resp["profiles"] = profiles
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (e *Engine) handlePlan(w http.ResponseWriter, r *http.Request) {
@@ -281,9 +305,13 @@ func (e *Engine) handlePlan(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("source") != "ui" {
 		e.telemetry.TrackHTTP(r, "api_plan", "", req.BudgetMode)
 	}
-	profiles, err := e.artex.FetchProfiles(r.Context())
-	if err != nil {
-		profiles = planner.DefaultCatalog()
+	profiles := planner.DefaultCatalog()
+	if e.artex.Enabled() {
+		pctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		if fetched, err := e.artex.FetchProfiles(pctx); err == nil && len(fetched) > 0 {
+			profiles = fetched
+		}
+		cancel()
 	}
 	plan := planner.Compute(req, profiles)
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -328,8 +356,15 @@ func (e *Engine) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	profiles, err := e.artex.FetchProfiles(r.Context())
-	if err != nil {
+	var profiles []planner.ModelProfile
+	if e.artex.Enabled() {
+		var err error
+		profiles, err = e.artex.FetchProfiles(r.Context())
+		if err != nil {
+			writeError(w, http.StatusBadGateway, "ARTEX bridge unreachable: "+err.Error())
+			return
+		}
+	} else {
 		profiles = planner.DefaultCatalog()
 	}
 	plan := planner.Compute(req, profiles)

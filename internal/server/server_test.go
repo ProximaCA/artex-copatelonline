@@ -161,4 +161,45 @@ func TestServerUIPlanMCPTelemetryAndAdminAuth(t *testing.T) {
 	if !mcpErrCheck.Result.IsError {
 		t.Fatalf("expected isError=true on bridged copatel_session_start when AdminToken is empty")
 	}
+
+	// 7. When bridged ARTEX returns 401/error, /api/v1/profiles and /healthz report artex_configured=true, artex_connected=false.
+	unauthBridgeServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "expired token", http.StatusUnauthorized)
+	}))
+	defer unauthBridgeServer.Close()
+
+	brokenBridgeEng := NewWithOptions(Options{
+		AdminToken: "admin-ok",
+		Bridge:     bridge.NewClient(unauthBridgeServer.URL, "bad-jwt"),
+	})
+	brokenTS := httptest.NewServer(brokenBridgeEng.Handler())
+	defer brokenTS.Close()
+
+	for _, ep := range []string{"/api/v1/profiles", "/healthz"} {
+		rResp, rErr := http.Get(brokenTS.URL + ep)
+		if rErr != nil || rResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s failed: %v", ep, rErr)
+		}
+		var body map[string]any
+		_ = json.NewDecoder(rResp.Body).Decode(&body)
+		_ = rResp.Body.Close()
+		if body["artex_configured"] != true || body["artex_connected"] != false || body["bridge_error"] == "" {
+			t.Fatalf("expected artex_configured=true artex_connected=false with bridge_error on %s, got %+v", ep, body)
+		}
+	}
+
+	planFallback, err := http.Post(brokenTS.URL+"/api/v1/plan", "application/json", strings.NewReader(`{"budget_usd":12}`))
+	if err != nil || planFallback.StatusCode != http.StatusOK {
+		t.Fatalf("expected /api/v1/plan to fall back to default catalog when ARTEX is down, got %v", planFallback)
+	}
+	_ = planFallback.Body.Close()
+
+	launchBrokenReq, _ := http.NewRequest(http.MethodPost, brokenTS.URL+"/api/v1/launch", strings.NewReader(`{"target_url":"https://corp.example.com","budget_usd":12}`))
+	launchBrokenReq.Header.Set("Content-Type", "application/json")
+	launchBrokenReq.Header.Set("Authorization", "Bearer admin-ok")
+	launchBrokenResp, err := http.DefaultClient.Do(launchBrokenReq)
+	if err != nil || launchBrokenResp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("expected 502 fail-fast on /api/v1/launch when ARTEX bridge is down, got %v", launchBrokenResp)
+	}
+	_ = launchBrokenResp.Body.Close()
 }

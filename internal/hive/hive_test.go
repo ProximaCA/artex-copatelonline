@@ -730,6 +730,96 @@ func TestAutoVisitedSiblingExpandsMediumSubDollarGateAndScopedHighExpansion(t *t
 	}
 }
 
+func TestRecursiveSelfImprovementEngineeringMode(t *testing.T) {
+	if got := InferTaskMode("", "Улучшить архитектуру и оптимизировать плагин"); got != ModeImprove {
+		t.Fatalf("expected ModeImprove from Russian improvement objective, got %q", got)
+	}
+	if got := InferTaskMode("", "Find IDOR and SSRF vulnerabilities"); got != ModeSecurity {
+		t.Fatalf("expected ModeSecurity for vulnerability objective, got %q", got)
+	}
+
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	target := "https://github.com/ProximaCA/artex-copatelonline"
+	r1, err := store.Record(RecordInput{
+		TargetURL: target,
+		Project:   "copatel-self-improve",
+		TaskMode:  ModeImprove,
+		Endpoint:  "/internal/hive/hive.go",
+		Severity:  "low",
+		Category:  "perf_bottleneck",
+		Summary:   "Global mutex serializes disk persistence",
+		Verified:  true,
+	})
+	if err != nil {
+		t.Fatalf("Record perf_bottleneck: %v", err)
+	}
+	hasTestSibling := false
+	for _, ld := range r1.NewLeads {
+		if ld.Kind == "test_sibling" && ld.SuggestedPath == "/internal/hive/hive_test.go" {
+			hasTestSibling = true
+		}
+		if strings.Contains(ld.SuggestedPath, "{settings|admin") {
+			t.Fatalf("expected source file path NOT to generate web endpoint leads, got %+v", ld)
+		}
+	}
+	if !hasTestSibling {
+		t.Fatalf("expected /internal/hive/hive_test.go test_sibling lead, got %+v", r1.NewLeads)
+	}
+
+	r2, err := store.Record(RecordInput{
+		TargetURL: target,
+		Project:   "copatel-self-improve",
+		Endpoint:  "/internal/cli/cli.go",
+		Severity:  "medium",
+		Category:  "domain_coupling",
+		Summary:   "Cross-module coupling across CLI and Hive",
+		Verified:  true,
+	})
+	if err != nil {
+		t.Fatalf("Record domain_coupling: %v", err)
+	}
+	if len(r2.NewChains) == 0 || r2.NewChains[0].Rule != "perf_architecture_upgrade" {
+		t.Fatalf("expected perf_architecture_upgrade chain synthesized in ModeImprove, got %+v", r2.NewChains)
+	}
+
+	bar, err := store.Brainstorm(BrainstormInput{
+		TargetURL:    target,
+		Project:      "copatel-self-improve",
+		Action:       "open",
+		Participants: 10,
+		SharedTask:   true,
+	})
+	if err != nil {
+		t.Fatalf("Brainstorm open: %v", err)
+	}
+	if !strings.Contains(bar.Seats[0].Mandate, "source files") {
+		t.Fatalf("expected ModeImprove seat mandate on Scout, got %q", bar.Seats[0].Mandate)
+	}
+	_, _ = store.Brainstorm(BrainstormInput{
+		TargetURL:  target,
+		Project:    "copatel-self-improve",
+		Action:     "propose",
+		BarID:      bar.ID,
+		AgentID:    "alchemist-7",
+		Role:       RoleAlchemist,
+		Hypothesis: "Unify engineering mode and CLI hive inspector",
+		FindingIDs: []string{"F-001", "F-002"},
+		Confidence: 0.9,
+	})
+	conv, err := store.Brainstorm(BrainstormInput{
+		TargetURL: target,
+		Project:   "copatel-self-improve",
+		Action:    "converge",
+		BarID:     bar.ID,
+	})
+	if err != nil || conv.Consensus == nil || !strings.Contains(conv.Consensus.RoleSlices[4].Directive, "golangci-lint") {
+		t.Fatalf("expected ModeImprove Guard directive referencing golangci-lint, got %+v (err=%v)", conv.Consensus, err)
+	}
+}
+
 func BenchmarkConcurrentColonyRecordAndBrainstorm(b *testing.B) {
 	store, err := NewStore(b.TempDir())
 	if err != nil {

@@ -80,4 +80,27 @@ func TestCLISubcommandsStatsAndValidationBounds(t *testing.T) {
 	if !strings.Contains(out.String(), `"unique_agents_total": 1`) {
 		t.Fatalf("expected persisted unique_agents_total=1 from copatel mcp, got %s", out.String())
 	}
+
+	// Verify copatel hive CLI subcommand is read-only on missing directory and inspects persisted project memory.
+	missingProjDir := filepath.Join(tmp, "missing-projects")
+	if err := cli.Run([]string{"hive", "--project", "demo", "--projects-dir", missingProjDir}, "v2.4.0", &out, &errBuf); err == nil {
+		t.Fatalf("expected copatel hive to fail cleanly on nonexistent projects dir")
+	}
+	if _, statErr := os.Stat(missingProjDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected copatel hive not to create missing directory")
+	}
+
+	liveProjDir := filepath.Join(tmp, "live-projects")
+	mcpHiveInput := strings.NewReader("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"memory_record\",\"arguments\":{\"target\":\"https://github.com/ProximaCA/artex-copatelonline\",\"project\":\"self-improve\",\"mode\":\"improve\",\"path\":\"/internal/hive/hive.go\",\"severity\":\"medium\",\"category\":\"perf_bottleneck\",\"summary\":\"test cli hive\"}}}\n")
+	out.Reset()
+	if err := cli.RunWithStdin([]string{"mcp", "--projects-dir", liveProjDir}, "v2.4.0", mcpHiveInput, &out, &errBuf); err != nil {
+		t.Fatalf("mcp memory_record failed: %v", err)
+	}
+	out.Reset()
+	if err := cli.Run([]string{"hive", "--project", "self-improve", "--projects-dir", liveProjDir}, "v2.4.0", &out, &errBuf); err != nil {
+		t.Fatalf("copatel hive failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "mode=improve") {
+		t.Fatalf("expected copatel hive summary to show mode=improve, got %s", out.String())
+	}
 }

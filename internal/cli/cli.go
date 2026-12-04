@@ -70,6 +70,8 @@ func dispatchCLI(args []string, version string, stdin io.Reader, stdout, stderr 
 		return runSkill(args[1:], stdout, stderr)
 	case "stats":
 		return runStats(args[1:], stdout, stderr)
+	case "hive":
+		return runHive(args[1:], stdout, stderr)
 	case "version":
 		_, _ = fmt.Fprintf(stdout, "artex-copatelonline %s\n", version)
 		return nil
@@ -77,12 +79,12 @@ func dispatchCLI(args []string, version string, stdin io.Reader, stdout, stderr 
 		printUsage(stdout, version)
 		return nil
 	default:
-		return fmt.Errorf("unknown subcommand %q (expected serve, mcp, plan, validate, skill, stats, version, or help)", args[0])
+		return fmt.Errorf("unknown subcommand %q (expected serve, mcp, plan, validate, hive, skill, stats, version, or help)", args[0])
 	}
 }
 
 func printUsage(w io.Writer, version string) {
-	_, _ = fmt.Fprintf(w, "copatel %s — adaptive 3D-matrix swarm orchestrator & MCP server\n\nUsage:\n  copatel [serve|mcp|plan|validate|skill|stats|version|help] [flags]\n", version)
+	_, _ = fmt.Fprintf(w, "copatel %s — adaptive 3D-matrix swarm orchestrator & MCP server\n\nUsage:\n  copatel [serve|mcp|plan|validate|hive|skill|stats|version|help] [flags]\n", version)
 }
 
 func runServe(args []string, version string, stdout, stderr io.Writer) error {
@@ -351,6 +353,58 @@ func runSkill(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	_, _ = fmt.Fprintf(stdout, "wrote %s\n", *outPath)
+	return nil
+}
+
+func runHive(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("hive", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	target := fs.String("target", "", "target URL or repository URL")
+	project := fs.String("project", "", "explicit project slug or key")
+	projectsDir := fs.String("projects-dir", envOrDefault("COPATEL_PROJECTS_DIR", "data/projects"), "directory containing persistent project memory folders")
+	asJSON := fs.Bool("json", false, "output full project memory as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*target) == "" && strings.TrimSpace(*project) == "" {
+		return errors.New("hive requires --target or --project")
+	}
+	if strings.TrimSpace(*projectsDir) == "" {
+		return errors.New("hive requires a non-empty --projects-dir")
+	}
+	if info, statErr := os.Stat(*projectsDir); statErr != nil || !info.IsDir() {
+		return fmt.Errorf("project memory not found in %s", *projectsDir)
+	}
+	store, err := hive.NewStore(*projectsDir)
+	if err != nil {
+		return err
+	}
+	pm, err := store.LoadExisting(*target, *project)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(pm)
+	}
+	mode := pm.TaskMode
+	if mode == "" {
+		mode = hive.ModeSecurity
+	}
+	_, _ = fmt.Fprintf(stdout, "Project:         %s (mode=%s)\n", pm.ProjectSlug, mode)
+	_, _ = fmt.Fprintf(stdout, "Target:          %s\n", pm.TargetURL)
+	_, _ = fmt.Fprintf(stdout, "Known Paths:     %d\n", pm.Stats.TotalRoutes)
+	_, _ = fmt.Fprintf(stdout, "Findings:        %d low · %d medium (%d unexpanded) · %d high/critical\n",
+		pm.Stats.LowCount, pm.Stats.MediumCount, pm.Stats.UnexpandedMediums, pm.Stats.HighCriticalCount)
+	_, _ = fmt.Fprintf(stdout, "Pending Chains:  %d\n", pm.Stats.PendingChains)
+	_, _ = fmt.Fprintf(stdout, "Pending Leads:   %d\n", pm.Stats.PendingLeads)
+	for i := len(pm.Brainstorms) - 1; i >= 0; i-- {
+		if pm.Brainstorms[i].Consensus != nil {
+			_, _ = fmt.Fprintf(stdout, "Consensus (%s): %s\n", pm.Brainstorms[i].ID, pm.Brainstorms[i].Consensus.SharedHypothesis)
+			break
+		}
+	}
 	return nil
 }
 

@@ -467,7 +467,8 @@ func (e *Engine) attachProjectBrief(sess *validator.Session, req planner.PlanReq
 	if e.hive == nil || !e.authorizedProjectAccess(r) {
 		return nil
 	}
-	brief := e.hive.BriefForLaunch(req.TargetURL, req.Project, plan.RecommendedWorkers)
+	mode := hive.InferTaskMode(req.TaskMode, req.Description)
+	brief := e.hive.BriefForLaunchWithMode(req.TargetURL, req.Project, plan.RecommendedWorkers, mode)
 	return &brief
 }
 
@@ -591,9 +592,13 @@ func (e *Engine) handleProjectGet(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
 		return
 	}
+	mode := strings.TrimSpace(r.URL.Query().Get("mode"))
+	if mode == "" {
+		mode = pm.TaskMode
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"memory":       pm,
-		"colony_roles": hive.AssignColonyRoles(workers),
+		"colony_roles": hive.AssignColonyRolesForMode(workers, mode),
 	})
 }
 

@@ -1053,6 +1053,8 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		var req struct {
 			Project   string `json:"project"`
 			ProjectID string `json:"project_id"`
+			TaskMode  string `json:"task_mode"`
+			Mode      string `json:"mode"`
 			TargetURL string `json:"target_url"`
 			Target    string `json:"target"`
 			URL       string `json:"url"`
@@ -1075,56 +1077,25 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		if workers <= 0 {
 			workers = 10
 		}
+		mode := firstNonEmpty(req.TaskMode, req.Mode, pm.TaskMode)
 		return okTool(map[string]any{
 			"memory":       pm,
-			"colony_roles": hive.AssignColonyRoles(workers),
+			"colony_roles": hive.AssignColonyRolesForMode(workers, mode),
 		})
 
 	case "copatel_memory_record":
 		if httpReq != nil && (s.cfg.ProjectAuth == nil || !s.cfg.ProjectAuth(httpReq)) {
 			return errToolDetail(apperr.New(apperr.CodeUnauthorized, "admin token required to modify project memory over HTTP", "Provide header Authorization: Bearer <COPATEL_ADMIN_TOKEN>.", false))
 		}
-		var req struct {
-			Project    string `json:"project"`
-			ProjectID  string `json:"project_id"`
-			TargetURL  string `json:"target_url"`
-			Target     string `json:"target"`
-			URL        string `json:"url"`
-			SessionID  string `json:"session_id"`
-			ID         string `json:"id"`
-			Endpoint   string `json:"endpoint"`
-			Route      string `json:"route"`
-			Path       string `json:"path"`
-			Severity   string `json:"severity"`
-			Category   string `json:"category"`
-			Layer      string `json:"layer"`
-			Summary    string `json:"summary"`
-			Title      string `json:"title"`
-			AgentID    string `json:"agent_id"`
-			Verified   bool   `json:"verified"`
-			ResolveID  string `json:"resolve_id"`
-			Resolution string `json:"resolution"`
-		}
-		if err := json.Unmarshal(rawArgs, &req); err != nil {
+		var in hive.RecordInput
+		if err := json.Unmarshal(rawArgs, &in); err != nil {
 			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass target_url (or project/session_id) plus finding or resolve_id fields.", false))
 		}
-		targetURL, proj := s.resolveProjectTarget(firstNonEmpty(req.TargetURL, req.Target, req.URL), firstNonEmpty(req.Project, req.ProjectID), firstNonEmpty(req.SessionID, req.ID))
-		if targetURL == "" && proj == "" {
+		in.TargetURL, in.Project = s.resolveProjectTarget(in.TargetURL, in.Project, in.SessionID)
+		if in.TargetURL == "" && in.Project == "" {
 			return errToolDetail(apperr.New(apperr.CodeMissingTargetURL, "target_url, project, or session_id is required", "Provide target_url (or target/project/session_id).", false))
 		}
-		recRes, err := s.cfg.Hive.Record(hive.RecordInput{
-			Project:    proj,
-			TargetURL:  targetURL,
-			Endpoint:   firstNonEmpty(req.Endpoint, req.Route, req.Path),
-			Severity:   req.Severity,
-			Category:   req.Category,
-			Layer:      req.Layer,
-			Summary:    firstNonEmpty(req.Summary, req.Title),
-			AgentID:    req.AgentID,
-			Verified:   req.Verified,
-			ResolveID:  req.ResolveID,
-			Resolution: req.Resolution,
-		})
+		recRes, err := s.cfg.Hive.Record(in)
 		if err != nil {
 			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "Check memory record inputs.", false))
 		}
@@ -1174,62 +1145,15 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		if httpReq != nil && (s.cfg.ProjectAuth == nil || !s.cfg.ProjectAuth(httpReq)) {
 			return errToolDetail(apperr.New(apperr.CodeUnauthorized, "admin token required over HTTP", "Provide header Authorization: Bearer <COPATEL_ADMIN_TOKEN>.", false))
 		}
-		var req struct {
-			Project        string   `json:"project"`
-			ProjectID      string   `json:"project_id"`
-			TargetURL      string   `json:"target_url"`
-			Target         string   `json:"target"`
-			URL            string   `json:"url"`
-			SessionID      string   `json:"session_id"`
-			ID             string   `json:"id"`
-			Action         string   `json:"action"`
-			BarID          string   `json:"bar_id"`
-			Topic          string   `json:"topic"`
-			SharedTask     bool     `json:"shared_task"`
-			Participants   int      `json:"participants"`
-			AdvanceRound   bool     `json:"advance_round"`
-			AgentID        string   `json:"agent_id"`
-			Role           string   `json:"role"`
-			Hypothesis     string   `json:"hypothesis"`
-			Proposal       string   `json:"proposal"`
-			FindingIDs     []string `json:"finding_ids"`
-			Confidence     float64  `json:"confidence"`
-			EstimatedEVUSD float64  `json:"estimated_ev_usd"`
-			EV             float64  `json:"ev"`
-			ProposalID     string   `json:"proposal_id"`
-			Verdict        string   `json:"verdict"`
-			Note           string   `json:"note"`
-		}
-		if err := json.Unmarshal(rawArgs, &req); err != nil {
+		var in hive.BrainstormInput
+		if err := json.Unmarshal(rawArgs, &in); err != nil {
 			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass action (open|propose|vote|converge|status) and target_url/project/session_id.", false))
 		}
-		targetURL, proj := s.resolveProjectTarget(firstNonEmpty(req.TargetURL, req.Target, req.URL), firstNonEmpty(req.Project, req.ProjectID), firstNonEmpty(req.SessionID, req.ID))
-		if targetURL == "" && proj == "" {
+		in.TargetURL, in.Project = s.resolveProjectTarget(in.TargetURL, in.Project, in.SessionID)
+		if in.TargetURL == "" && in.Project == "" {
 			return errToolDetail(apperr.New(apperr.CodeMissingTargetURL, "target_url, project, or session_id is required", "Provide target_url, project, or session_id for the brainstorm board.", false))
 		}
-		ev := req.EstimatedEVUSD
-		if ev == 0 && req.EV != 0 {
-			ev = req.EV
-		}
-		bar, err := s.cfg.Hive.Brainstorm(hive.BrainstormInput{
-			Project:        proj,
-			TargetURL:      targetURL,
-			Action:         req.Action,
-			BarID:          req.BarID,
-			Topic:          req.Topic,
-			SharedTask:     req.SharedTask,
-			Participants:   req.Participants,
-			AdvanceRound:   req.AdvanceRound,
-			AgentID:        req.AgentID,
-			Role:           req.Role,
-			Hypothesis:     firstNonEmpty(req.Hypothesis, req.Proposal),
-			FindingIDs:     req.FindingIDs,
-			Confidence:     req.Confidence,
-			EstimatedEVUSD: ev,
-			ProposalID:     req.ProposalID,
-			Verdict:        req.Verdict,
-			Note:           req.Note,
-		})
+		bar, err := s.cfg.Hive.Brainstorm(in)
 		if err != nil {
 			switch {
 			case errors.Is(err, hive.ErrBrainstormNotFound):
@@ -1256,7 +1180,8 @@ func (s *Server) attachProjectBrief(sess *validator.Session, req planner.PlanReq
 	if httpReq != nil && (s.cfg.ProjectAuth == nil || !s.cfg.ProjectAuth(httpReq)) {
 		return nil
 	}
-	brief := s.cfg.Hive.BriefForLaunch(req.TargetURL, req.Project, plan.RecommendedWorkers)
+	mode := hive.InferTaskMode(req.TaskMode, req.Description)
+	brief := s.cfg.Hive.BriefForLaunchWithMode(req.TargetURL, req.Project, plan.RecommendedWorkers, mode)
 	return &brief
 }
 
@@ -1352,6 +1277,8 @@ func toolDefinitions() []map[string]any {
 					"url":                 map[string]any{"type": "string", "description": "Alias for target_url"},
 					"project":             map[string]any{"type": "string", "description": "Optional explicit project key (alias: project_id)"},
 					"project_id":          map[string]any{"type": "string", "description": "Alias for project"},
+					"task_mode":           map[string]any{"type": "string", "enum": []string{"security", "improve"}, "description": "Task domain: security (default) or improve (engineering/refactoring; alias: mode)"},
+					"mode":                map[string]any{"type": "string", "description": "Alias for task_mode"},
 					"description":         map[string]any{"type": "string", "description": "Optional assessment focus (aliases: objective, goal)"},
 					"objective":           map[string]any{"type": "string", "description": "Alias for description"},
 					"goal":                map[string]any{"type": "string", "description": "Alias for description"},
@@ -1408,6 +1335,8 @@ func toolDefinitions() []map[string]any {
 					"url":                 map[string]any{"type": "string", "description": "Alias for target_url"},
 					"project":             map[string]any{"type": "string", "description": "Optional explicit project key (alias: project_id)"},
 					"project_id":          map[string]any{"type": "string", "description": "Alias for project"},
+					"task_mode":           map[string]any{"type": "string", "enum": []string{"security", "improve"}, "description": "Task domain: security (default) or improve (engineering/refactoring; alias: mode)"},
+					"mode":                map[string]any{"type": "string", "description": "Alias for task_mode"},
 					"name":                map[string]any{"type": "string"},
 					"description":         map[string]any{"type": "string", "description": "Task objective or focus (aliases: objective, goal)"},
 					"objective":           map[string]any{"type": "string", "description": "Alias for description"},
@@ -1486,6 +1415,8 @@ func toolDefinitions() []map[string]any {
 					"project_id": map[string]any{"type": "string", "description": "Alias for project"},
 					"session_id": map[string]any{"type": "string", "description": "Optional active session ID (alias: id)"},
 					"id":         map[string]any{"type": "string", "description": "Alias for session_id"},
+					"task_mode":  map[string]any{"type": "string", "enum": []string{"security", "improve"}, "description": "Optional task mode (alias: mode)"},
+					"mode":       map[string]any{"type": "string", "description": "Alias for task_mode"},
 					"workers":    map[string]any{"type": "integer", "description": "Swarm worker count for colony role assignment (default 10)"},
 				},
 			},
@@ -1503,7 +1434,9 @@ func toolDefinitions() []map[string]any {
 					"project_id": map[string]any{"type": "string", "description": "Alias for project"},
 					"session_id": map[string]any{"type": "string", "description": "Optional active session ID (alias: id)"},
 					"id":         map[string]any{"type": "string", "description": "Alias for session_id"},
-					"endpoint":   map[string]any{"type": "string", "description": "Discovered HTTP route/path, e.g. /api/v1/users/export (aliases: route, path)"},
+					"task_mode":  map[string]any{"type": "string", "enum": []string{"security", "improve"}, "description": "Optional task mode (alias: mode)"},
+					"mode":       map[string]any{"type": "string", "description": "Alias for task_mode"},
+					"endpoint":   map[string]any{"type": "string", "description": "Discovered HTTP route or source-code path, e.g. /api/v1/users/export or /internal/hive/hive.go (aliases: route, path)"},
 					"route":      map[string]any{"type": "string", "description": "Alias for endpoint"},
 					"path":       map[string]any{"type": "string", "description": "Alias for endpoint"},
 					"severity":   map[string]any{"type": "string", "description": "info | low | medium | high | critical"},
@@ -1548,6 +1481,8 @@ func toolDefinitions() []map[string]any {
 					"project_id":       map[string]any{"type": "string", "description": "Alias for project"},
 					"session_id":       map[string]any{"type": "string", "description": "Optional guard session ID (alias: id)"},
 					"id":               map[string]any{"type": "string", "description": "Alias for session_id"},
+					"task_mode":        map[string]any{"type": "string", "enum": []string{"security", "improve"}, "description": "Optional task mode (alias: mode)"},
+					"mode":             map[string]any{"type": "string", "description": "Alias for task_mode"},
 					"bar_id":           map[string]any{"type": "string", "description": "Brainstorm session ID (defaults to latest active bar)"},
 					"topic":            map[string]any{"type": "string", "description": "Problem or objective for the swarm bar table (for action=open)"},
 					"shared_task":      map[string]any{"type": "boolean", "description": "True when the entire swarm collaborates on one unified task"},

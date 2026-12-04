@@ -34,7 +34,7 @@ An open-source, clean-room orchestrator and companion launcher for [ARTEX](https
 | **1. Agent Lego Setup Guide (`AGENTS.md`)** | [AGENTS.md](https://github.com/ProximaCA/artex-copatelonline/blob/main/AGENTS.md) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/AGENTS.md` |
 | **2. Autonomous 2-Wave Skill (`SKILL.md`)** | [skills/copatel-matrix-guard/SKILL.md](https://github.com/ProximaCA/artex-copatelonline/blob/main/skills/copatel-matrix-guard/SKILL.md) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/skills/copatel-matrix-guard/SKILL.md` |
 | **3. Drop-in MCP Manifest (`.mcp.json`)** | [.mcp.json](https://github.com/ProximaCA/artex-copatelonline/blob/main/.mcp.json) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/.mcp.json` |
-| **4. Prebuilt Static Binaries (`v2.3.1`)** | [Releases (`darwin`/`linux`/`windows`)](https://github.com/ProximaCA/artex-copatelonline/releases/latest) | `go install github.com/ProximaCA/artex-copatelonline/cmd/copatel@latest` |
+| **4. Prebuilt Static Binaries (`v2.4.0`)** | [Releases (`darwin`/`linux`/`windows`)](https://github.com/ProximaCA/artex-copatelonline/releases/latest) | `go install github.com/ProximaCA/artex-copatelonline/cmd/copatel@latest` |
 | **5. Empirical Simulation & Datasets** | [ProximaCA/cyber-matrix-bench](https://github.com/ProximaCA/cyber-matrix-bench) | `https://raw.githubusercontent.com/ProximaCA/cyber-matrix-bench/main/results/swarm_1000_study.json` |
 
 ### Agent TL;DR — 30-Second Plug-in & Execution Loop
@@ -151,7 +151,7 @@ copatel stats --telemetry-file data/telemetry.jsonl
 ## 4. CLI Usage & HTTP / MCP Endpoints
 
 ```
-copatel [serve|mcp|plan|validate|skill|stats|version|help] [flags]
+copatel [serve|mcp|plan|validate|hive|skill|stats|version|help] [flags]
 
   serve (default)
     -host string            interface address to bind (default "127.0.0.1")
@@ -169,6 +169,12 @@ copatel [serve|mcp|plan|validate|skill|stats|version|help] [flags]
     -telemetry-file string  optional local JSONL telemetry path (env COPATEL_TELEMETRY_FILE)
     -projects-dir string    persistent project memory directory (default ".copatel/projects", env COPATEL_PROJECTS_DIR)
     -beacon-url string      optional track-link URL (/t/ping) notified once on initialize (env COPATEL_BEACON_URL)
+
+  hive
+    -target string          target URL or repository URL
+    -project string         explicit project slug or key
+    -projects-dir string    persistent project memory directory (default "data/projects", env COPATEL_PROJECTS_DIR)
+    -json                   output full project memory as JSON
 ```
 
 | Endpoint | Method | Purpose |

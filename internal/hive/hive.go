@@ -36,6 +36,12 @@ const RoleCritic = "critic"
 // RoleGuard verifies concrete HTTP evidence and enforces completion gates before reporting.
 const RoleGuard = "guard"
 
+// ModeSecurity denotes standard vulnerability assessment and HTTP proof validation.
+const ModeSecurity = "security"
+
+// ModeImprove denotes engineering self-improvement, architecture refactoring, and performance optimization tasks.
+const ModeImprove = "improve"
+
 const (
 	maxCachedProjects     = 512
 	maxDiskProjects       = 512
@@ -183,6 +189,7 @@ type ProjectStats struct {
 type ProjectMemory struct {
 	ProjectSlug string           `json:"project_slug"`
 	TargetURL   string           `json:"target_url"`
+	TaskMode    string           `json:"task_mode,omitempty"`
 	ProjectDir  string           `json:"-"`
 	CreatedUTC  string           `json:"created_utc"`
 	UpdatedUTC  string           `json:"updated_utc"`
@@ -197,6 +204,7 @@ type ProjectMemory struct {
 // ProjectBrief is a compact onboarding summary attached automatically to copatel_session_start responses.
 type ProjectBrief struct {
 	ProjectSlug        string        `json:"project_slug"`
+	TaskMode           string        `json:"task_mode,omitempty"`
 	ProjectDir         string        `json:"-"`
 	Stats              ProjectStats  `json:"stats"`
 	KnownRoutes        []string      `json:"known_routes,omitempty"`
@@ -217,6 +225,7 @@ type RoleSummary struct {
 type RecordInput struct {
 	Project    string `json:"project"`
 	TargetURL  string `json:"target_url"`
+	TaskMode   string `json:"task_mode,omitempty"`
 	SessionID  string `json:"session_id,omitempty"`
 	Endpoint   string `json:"endpoint"`
 	Severity   string `json:"severity"`
@@ -241,6 +250,7 @@ func (r *RecordInput) UnmarshalJSON(data []byte) error {
 		Route     string `json:"route"`
 		Path      string `json:"path"`
 		Title     string `json:"title"`
+		Mode      string `json:"mode"`
 	}{
 		alias: (*alias)(r),
 	}
@@ -269,6 +279,9 @@ func (r *RecordInput) UnmarshalJSON(data []byte) error {
 	}
 	if strings.TrimSpace(r.Summary) == "" && strings.TrimSpace(aux.Title) != "" {
 		r.Summary = aux.Title
+	}
+	if strings.TrimSpace(r.TaskMode) == "" && strings.TrimSpace(aux.Mode) != "" {
+		r.TaskMode = aux.Mode
 	}
 	return nil
 }
@@ -308,6 +321,7 @@ type FinishVerdict struct {
 type BrainstormInput struct {
 	Project        string   `json:"project"`
 	TargetURL      string   `json:"target_url"`
+	TaskMode       string   `json:"task_mode,omitempty"`
 	SessionID      string   `json:"session_id,omitempty"`
 	Action         string   `json:"action"` // open | propose | vote | converge | status
 	BarID          string   `json:"bar_id"`
@@ -337,6 +351,7 @@ func (b *BrainstormInput) UnmarshalJSON(data []byte) error {
 		ID        string   `json:"id"`
 		Proposal  string   `json:"proposal"`
 		EV        *float64 `json:"ev"`
+		Mode      string   `json:"mode"`
 	}{
 		alias: (*alias)(b),
 	}
@@ -361,6 +376,9 @@ func (b *BrainstormInput) UnmarshalJSON(data []byte) error {
 	}
 	if b.EstimatedEVUSD == 0 && aux.EV != nil {
 		b.EstimatedEVUSD = *aux.EV
+	}
+	if strings.TrimSpace(b.TaskMode) == "" && strings.TrimSpace(aux.Mode) != "" {
+		b.TaskMode = aux.Mode
 	}
 	return nil
 }
@@ -531,14 +549,42 @@ func isCanonicalSlug(s string) bool {
 	return !prevDash
 }
 
-// AssignColonyRoles distributes workerCount slots across bee/ant colony castes (scout, forager, alchemist, critic, guard).
+// InferTaskMode resolves whether a task operates in security assessment mode or engineering self-improvement mode.
+func InferTaskMode(explicitMode, objective string) string {
+	switch strings.ToLower(strings.TrimSpace(explicitMode)) {
+	case ModeImprove, "engineering", "refactor", "optimize", "self-improve", "self_improve", "code":
+		return ModeImprove
+	case ModeSecurity, "audit", "pentest", "vuln":
+		return ModeSecurity
+	}
+	lower := strings.ToLower(objective)
+	hasSecurity := strings.Contains(lower, "vuln") || strings.Contains(lower, "уязв") || strings.Contains(lower, "pentest") ||
+		strings.Contains(lower, "idor") || strings.Contains(lower, "xss") || strings.Contains(lower, "ssrf")
+	if hasSecurity {
+		return ModeSecurity
+	}
+	if strings.Contains(lower, "улучш") || strings.Contains(lower, "рефактор") || strings.Contains(lower, "оптимиз") ||
+		strings.Contains(lower, "самоулучш") || strings.Contains(lower, "improve") || strings.Contains(lower, "refactor") ||
+		strings.Contains(lower, "optimize") || strings.Contains(lower, "ergonom") || strings.Contains(lower, "bottleneck") {
+		return ModeImprove
+	}
+	return ModeSecurity
+}
+
+// AssignColonyRoles distributes workerCount slots across bee/ant colony castes using standard security mandates.
 func AssignColonyRoles(workerCount int) []RoleAssignment {
+	return AssignColonyRolesForMode(workerCount, ModeSecurity)
+}
+
+// AssignColonyRolesForMode distributes workerCount slots across colony castes with mandates tailored to security or engineering improvement.
+func AssignColonyRolesForMode(workerCount int, taskMode string) []RoleAssignment {
 	if workerCount <= 0 {
 		workerCount = 6
 	}
 	if workerCount > 64 {
 		workerCount = 64
 	}
+	isImprove := InferTaskMode(taskMode, "") == ModeImprove
 
 	roles := make([]string, 0, workerCount)
 	switch workerCount {
@@ -579,23 +625,38 @@ func AssignColonyRoles(workerCount int) []RoleAssignment {
 		tier := "routine"
 		wave := 1
 		mandate := "Map exposed endpoints, parameters, and trust boundaries; record all routes and low/medium clues."
+		if isImprove {
+			mandate = "Map hot paths, module dependencies, and bottlenecks across source files; record factual low/medium improvement clues."
+		}
 		switch role {
 		case RoleForager:
 			tier = "routine"
 			wave = 1
 			mandate = "Follow high-pheromone trails and inspect sibling endpoints derived from prior discoveries."
+			if isImprove {
+				mandate = "Inspect sibling source and *_test.go files plus adjacent callers across package boundaries."
+			}
 		case RoleAlchemist:
 			tier = "flagship"
 			wave = 2
 			mandate = "Synthesize accumulated low and medium findings into verified cross-layer critical risk chains."
+			if isImprove {
+				mandate = "Synthesize accumulated low and medium bottlenecks/DX gaps into unified high-leverage architectural upgrades."
+			}
 		case RoleCritic:
 			tier = "flagship"
 			wave = 2
 			mandate = "Challenge weak assumptions in Bar Brainstorm rounds and filter false-positive traps early."
+			if isImprove {
+				mandate = "Challenge over-engineered proposals (YAGNI, unnecessary external dependencies, API breakage) in Bar Brainstorm."
+			}
 		case RoleGuard:
 			tier = "routine"
 			wave = 2
 			mandate = "Verify concrete HTTP request/response evidence via copatel_validate and enforce copatel_finish_check."
+			if isImprove {
+				mandate = "Verify zero regressions via go test -race, benchmarks, golangci-lint (0 issues), and copatel_finish_check."
+			}
 		}
 		out = append(out, RoleAssignment{
 			Seat:      i + 1,
@@ -660,12 +721,22 @@ func (s *Store) LoadOrInit(targetURL, explicitProject string) (ProjectMemory, er
 
 // BriefForLaunch loads existing project memory (if any) and returns a compact onboarding brief for newly spawned agents.
 func (s *Store) BriefForLaunch(targetURL, explicitProject string, workerCount int) ProjectBrief {
-	roster := AssignColonyRoles(workerCount)
+	return s.BriefForLaunchWithMode(targetURL, explicitProject, workerCount, "")
+}
+
+// BriefForLaunchWithMode loads existing project memory (if any) and returns a mode-aware onboarding brief for newly spawned agents.
+func (s *Store) BriefForLaunchWithMode(targetURL, explicitProject string, workerCount int, taskMode string) ProjectBrief {
 	pm, err := s.LoadExisting(targetURL, explicitProject)
+	resolvedMode := InferTaskMode(taskMode, "")
+	if err == nil && pm.TaskMode != "" && strings.TrimSpace(taskMode) == "" {
+		resolvedMode = pm.TaskMode
+	}
+	roster := AssignColonyRolesForMode(workerCount, resolvedMode)
 	if err != nil {
 		slug := SlugifyTarget(targetURL, explicitProject)
 		return ProjectBrief{
 			ProjectSlug:  slug,
+			TaskMode:     resolvedMode,
 			ColonyRoster: SummarizeRoles(roster),
 		}
 	}
@@ -675,6 +746,7 @@ func (s *Store) BriefForLaunch(targetURL, explicitProject string, workerCount in
 	}
 	brief := ProjectBrief{
 		ProjectSlug:  pm.ProjectSlug,
+		TaskMode:     effectiveMode(&pm),
 		ProjectDir:   pm.ProjectDir,
 		Stats:        pm.Stats,
 		KnownRoutes:  slices.Clone(routes),
@@ -716,6 +788,13 @@ func (s *Store) Record(in RecordInput) (RecordResult, error) {
 	res.ProjectDir = pm.ProjectDir
 	dirty := false
 
+	if strings.TrimSpace(in.TaskMode) != "" {
+		if m := InferTaskMode(in.TaskMode, ""); pm.TaskMode != m {
+			pm.TaskMode = m
+			dirty = true
+		}
+	}
+
 	cleanEndpoint := normalizeEndpoint(in.Endpoint, in.TargetURL)
 	if cleanEndpoint != "" {
 		if addRouteIfMissing(pm, cleanEndpoint) {
@@ -741,6 +820,10 @@ func (s *Store) Record(in RecordInput) (RecordResult, error) {
 			cleanSev = "low"
 		}
 		cat := inferCategory(in.Category, cleanSummary, cleanEndpoint)
+		if pm.TaskMode == "" && (isEngineeringCategory(cat) || isSourceCodePath(cleanEndpoint)) {
+			pm.TaskMode = ModeImprove
+			dirty = true
+		}
 		layer := normalizeLayer(in.Layer, cleanEndpoint, cat)
 
 		if dupIdx := findDuplicateFindingIndex(pm, cleanEndpoint, cat, cleanSummary); dupIdx >= 0 {
@@ -997,8 +1080,18 @@ func (s *Store) Brainstorm(in BrainstormInput) (BarSession, error) {
 			participants = 64
 		}
 		topic := sanitizeSingleLine(in.Topic, 256)
+		if strings.TrimSpace(in.TaskMode) != "" {
+			pm.TaskMode = InferTaskMode(in.TaskMode, topic)
+		} else if pm.TaskMode == "" && InferTaskMode("", topic) == ModeImprove {
+			pm.TaskMode = ModeImprove
+		}
+		mode := effectiveMode(pm)
 		if topic == "" {
-			topic = "Synthesize accumulated low/medium clues into a unified critical verification plan"
+			if mode == ModeImprove {
+				topic = "Synthesize accumulated bottlenecks and DX gaps into a unified architectural upgrade plan"
+			} else {
+				topic = "Synthesize accumulated low/medium clues into a unified critical verification plan"
+			}
 		}
 		barID := nextBrainstormID(pm)
 		bar := BarSession{
@@ -1009,7 +1102,7 @@ func (s *Store) Brainstorm(in BrainstormInput) (BarSession, error) {
 			Round:        1,
 			CurrentSeat:  1,
 			Status:       "open",
-			Seats:        AssignColonyRoles(participants),
+			Seats:        AssignColonyRolesForMode(participants, mode),
 			Proposals:    []BarProposal{},
 			CreatedUTC:   nowUTC,
 			UpdatedUTC:   nowUTC,
@@ -1454,6 +1547,7 @@ func renderContextMarkdown(pm *ProjectMemory) string {
 
 func synthesizeChains(pm *ProjectMemory, nowUTC string) []ChainCandidate {
 	var disclosures, accessWeaknesses, callbacks, mutations, mediums []FindingSignal
+	var perfSignals, concurrencyAndBounds, archAndReliab, dxAndTests []FindingSignal
 	layerSet := make(map[string]string)
 
 	for _, f := range pm.Findings {
@@ -1479,6 +1573,14 @@ func synthesizeChains(pm *ProjectMemory, nowUTC string) []ChainCandidate {
 			callbacks = append(callbacks, f)
 		case "state_mutation", "business_logic":
 			mutations = append(mutations, f)
+		case "perf_bottleneck", "io_amplification":
+			perfSignals = append(perfSignals, f)
+		case "concurrency_hazard", "lock_contention", "resource_bound":
+			concurrencyAndBounds = append(concurrencyAndBounds, f)
+		case "domain_coupling", "reliability_gap", "arch_coupling":
+			archAndReliab = append(archAndReliab, f)
+		case "dx_friction", "test_gap":
+			dxAndTests = append(dxAndTests, f)
 		}
 	}
 
@@ -1580,6 +1682,34 @@ func synthesizeChains(pm *ProjectMemory, nowUTC string) []ChainCandidate {
 				fmt.Sprintf("Compose medium signals %s (%s) and %s (%s) across shared workflow state to test whether combined impact reaches critical severity.", m1.ID, fallbackStr(m1.Endpoint, m1.Category), m2.ID, fallbackStr(m2.Endpoint, m2.Category)),
 				[]string{m1.ID, m2.ID},
 				0.91,
+			)
+		}
+	}
+
+	// 5. Engineering Self-Improvement: Performance/I/O + Concurrency/Resource Bounds or Architecture.
+	engPool := append(slices.Clone(concurrencyAndBounds), archAndReliab...)
+	for _, pf := range perfSignals {
+		if bestPeer, score, ok := bestPartnerFor(pf, engPool, true); ok {
+			tryAdd(
+				"perf_architecture_upgrade",
+				"Performance & Concurrency Architecture Upgrade Chain",
+				fmt.Sprintf("Unify bottleneck %s (%s) with structural constraint %s (%s) into one atomic refactor verified by go test -race and benchmarks.", pf.ID, fallbackStr(pf.Endpoint, pf.Category), bestPeer.ID, fallbackStr(bestPeer.Endpoint, bestPeer.Category)),
+				[]string{pf.ID, bestPeer.ID},
+				score,
+			)
+		}
+	}
+
+	// 6. Engineering Self-Improvement: Domain/Reliability Coupling + DX/CLI/Test Ergonomics across modules.
+	dxPeerPool := append(slices.Clone(archAndReliab), dxAndTests...)
+	for _, dx := range dxAndTests {
+		if bestPeer, score, ok := bestPartnerFor(dx, dxPeerPool, true); ok {
+			tryAdd(
+				"cross_module_dx_upgrade",
+				"Cross-Module Architecture & Ergonomics Upgrade Chain",
+				fmt.Sprintf("Combine %s (%s) and %s (%s) into a cohesive end-to-end capability with full CLI/MCP parity and regression tests.", bestPeer.ID, fallbackStr(bestPeer.Endpoint, bestPeer.Category), dx.ID, fallbackStr(dx.Endpoint, dx.Category)),
+				[]string{bestPeer.ID, dx.ID},
+				score,
 			)
 		}
 	}
@@ -1739,6 +1869,31 @@ func deriveSiblingLeads(pm *ProjectMemory, endpoint, sourceFindingID, nowUTC str
 		added = append(added, lead)
 	}
 
+	// Source-code engineering sibling leads (e.g. /internal/hive/hive.go -> /internal/hive/hive_test.go + package boundary).
+	if isSourceCodePath(trimmed) {
+		pkgScope := "/" + strings.Join(segments[:max(1, len(segments)-1)], "/")
+		lastSeg := segments[len(segments)-1]
+		if testCand := deriveTestSiblingPath(trimmed, lastSeg); testCand != "" {
+			addLead(
+				"test_sibling",
+				testCand,
+				testCand,
+				fmt.Sprintf("Source file %s flagged; verify unit, -race, and benchmark coverage in %s.", trimmed, testCand),
+			)
+		}
+		modHint := pkgScope + "/*.go"
+		if !strings.HasSuffix(strings.ToLower(lastSeg), ".go") {
+			modHint = pkgScope + "/*"
+		}
+		addLead(
+			"module_sibling",
+			pkgScope,
+			modHint,
+			fmt.Sprintf("File %s modified or flagged; inspect sibling declarations and callers across %s.", trimmed, pkgScope),
+		)
+		return added
+	}
+
 	// 1. API version sibling (e.g. /api/v1/orders -> /api/v2/orders).
 	for i, seg := range segments {
 		switch strings.ToLower(seg) {
@@ -1784,7 +1939,7 @@ func markMatchingLeadsVisited(pm *ProjectMemory, endpoint string) bool {
 			changed = true
 			continue
 		}
-		if pm.OpenLeads[i].Kind == "sibling_surface" && strings.HasPrefix(endpoint, pm.OpenLeads[i].ResourceScope+"/") {
+		if (pm.OpenLeads[i].Kind == "sibling_surface" || pm.OpenLeads[i].Kind == "module_sibling") && strings.HasPrefix(endpoint, pm.OpenLeads[i].ResourceScope+"/") {
 			// Visiting a second distinct route under the same resource scope satisfies sibling exploration!
 			countInScope := 0
 			for _, r := range pm.KnownRoutes {
@@ -2191,6 +2346,23 @@ func buildConsensus(bar *BarSession, pm *ProjectMemory, nowUTC string) *Consensu
 		}
 	}
 
+	slices := []SwarmTaskSlice{
+		{Role: RoleScout, ModelTier: "routine", Directive: "Enumerate prerequisite endpoints, headers, and trust boundaries referenced by: " + winHyp},
+		{Role: RoleForager, ModelTier: "routine", Directive: "Audit sibling routes and adjacent state transitions under the target resource scope."},
+		{Role: RoleAlchemist, ModelTier: "flagship", Directive: "Execute Wave-2 multi-step chain verification linking accumulated low/medium signals."},
+		{Role: RoleCritic, ModelTier: "flagship", Directive: "Verify response invariants to rule out reflection, mock data, or benign error envelopes."},
+		{Role: RoleGuard, ModelTier: "routine", Directive: "Validate raw HTTP request/response proof via copatel_validate and run copatel_finish_check."},
+	}
+	if effectiveMode(pm) == ModeImprove {
+		slices = []SwarmTaskSlice{
+			{Role: RoleScout, ModelTier: "routine", Directive: "Map affected source files, call graphs, and hot paths for: " + winHyp},
+			{Role: RoleForager, ModelTier: "routine", Directive: "Update sibling callers, CLI/MCP entrypoints, and *_test.go suites across affected packages."},
+			{Role: RoleAlchemist, ModelTier: "flagship", Directive: "Implement the unified Wave-2 architectural upgrade resolving all linked bottlenecks atomically."},
+			{Role: RoleCritic, ModelTier: "flagship", Directive: "Audit diff for YAGNI, lock safety, resource bounds, and backward compatibility."},
+			{Role: RoleGuard, ModelTier: "routine", Directive: "Verify go test -race, benchmarks, golangci-lint (0 issues), and copatel_finish_check."},
+		}
+	}
+
 	return &ConsensusDecision{
 		WinningProposalID: winID,
 		WinningAgentID:    winAgent,
@@ -2198,13 +2370,7 @@ func buildConsensus(bar *BarSession, pm *ProjectMemory, nowUTC string) *Consensu
 		PheromoneScore:    winScore,
 		SourceFindings:    src,
 		DecidedUTC:        nowUTC,
-		RoleSlices: []SwarmTaskSlice{
-			{Role: RoleScout, ModelTier: "routine", Directive: "Enumerate prerequisite endpoints, headers, and trust boundaries referenced by: " + winHyp},
-			{Role: RoleForager, ModelTier: "routine", Directive: "Audit sibling routes and adjacent state transitions under the target resource scope."},
-			{Role: RoleAlchemist, ModelTier: "flagship", Directive: "Execute Wave-2 multi-step chain verification linking accumulated low/medium signals."},
-			{Role: RoleCritic, ModelTier: "flagship", Directive: "Verify response invariants to rule out reflection, mock data, or benign error envelopes."},
-			{Role: RoleGuard, ModelTier: "routine", Directive: "Validate raw HTTP request/response proof via copatel_validate and run copatel_finish_check."},
-		},
+		RoleSlices:        slices,
 	}
 }
 
@@ -2353,8 +2519,75 @@ func inferCategory(explicit, summary, endpoint string) string {
 		return "config_exposure"
 	case strings.Contains(joined, "update") || strings.Contains(joined, "delete") || strings.Contains(joined, "transfer") || strings.Contains(joined, "checkout"):
 		return "state_mutation"
+	case strings.Contains(joined, "perf") || strings.Contains(joined, "latency") || strings.Contains(joined, "alloc") || strings.Contains(joined, "bottleneck") || strings.Contains(joined, "amplification"):
+		return "perf_bottleneck"
+	case strings.Contains(joined, "race") || strings.Contains(joined, "deadlock") || strings.Contains(joined, "mutex") || strings.Contains(joined, "contention"):
+		return "lock_contention"
+	case strings.Contains(joined, "unbounded") || strings.Contains(joined, "evict") || strings.Contains(joined, "memory leak") || strings.Contains(joined, "oom"):
+		return "resource_bound"
+	case strings.Contains(joined, "coupling") || strings.Contains(joined, "refactor"):
+		return "domain_coupling"
+	case strings.Contains(joined, "ergonom") || strings.Contains(joined, "cli") || strings.Contains(joined, "alias") || strings.Contains(joined, "ux"):
+		return "dx_friction"
+	case strings.Contains(joined, "coverage") || strings.Contains(joined, "benchmark") || (isSourceCodePath(endpoint) && strings.Contains(joined, "test")):
+		return "test_gap"
 	default:
 		return "route_disclosure"
+	}
+}
+
+func effectiveMode(pm *ProjectMemory) string {
+	if pm != nil && pm.TaskMode == ModeImprove {
+		return ModeImprove
+	}
+	if pm != nil {
+		for _, f := range pm.Findings {
+			if isEngineeringCategory(f.Category) || isSourceCodePath(f.Endpoint) {
+				return ModeImprove
+			}
+		}
+	}
+	return ModeSecurity
+}
+
+func isEngineeringCategory(cat string) bool {
+	switch cat {
+	case "perf_bottleneck", "io_amplification", "concurrency_hazard", "lock_contention", "resource_bound", "domain_coupling", "reliability_gap", "arch_coupling", "dx_friction", "test_gap":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSourceCodePath(ep string) bool {
+	lower := strings.ToLower(strings.TrimSpace(ep))
+	for _, ext := range []string{".go", ".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".java", ".c", ".cpp", ".rb"} {
+		if strings.HasSuffix(lower, ext) {
+			return true
+		}
+	}
+	for _, pref := range []string{"/internal/", "/cmd/", "/pkg/", "/src/"} {
+		if strings.HasPrefix(lower, pref) {
+			return true
+		}
+	}
+	return false
+}
+
+func deriveTestSiblingPath(trimmed, lastSeg string) string {
+	lower := strings.ToLower(lastSeg)
+	switch {
+	case strings.HasSuffix(lower, "_test.go") || strings.HasPrefix(lower, "test_") || strings.Contains(lower, ".test."):
+		return ""
+	case strings.HasSuffix(lower, ".go"):
+		return trimmed[:len(trimmed)-3] + "_test.go"
+	case strings.HasSuffix(lower, ".py"):
+		dir := trimmed[:len(trimmed)-len(lastSeg)]
+		return dir + "test_" + lastSeg
+	case strings.HasSuffix(lower, ".ts"):
+		return trimmed[:len(trimmed)-3] + ".test.ts"
+	default:
+		return ""
 	}
 }
 

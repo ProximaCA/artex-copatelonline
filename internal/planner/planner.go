@@ -49,6 +49,7 @@ type ModelProfile struct {
 type PlanRequest struct {
 	Name              string   `json:"name,omitempty"`
 	Project           string   `json:"project,omitempty"`
+	TaskMode          string   `json:"task_mode,omitempty"`
 	TargetURL         string   `json:"target_url"`
 	Description       string   `json:"description,omitempty"`
 	Layers            []string `json:"layers"`
@@ -71,6 +72,7 @@ func (r *PlanRequest) UnmarshalJSON(data []byte) error {
 		Target       string   `json:"target"`
 		URL          string   `json:"url"`
 		ProjectID    string   `json:"project_id"`
+		Mode         string   `json:"mode"`
 		Objective    string   `json:"objective"`
 		Goal         string   `json:"goal"`
 		Budget       *float64 `json:"budget"`
@@ -94,6 +96,9 @@ func (r *PlanRequest) UnmarshalJSON(data []byte) error {
 	}
 	if strings.TrimSpace(r.Project) == "" && strings.TrimSpace(aux.ProjectID) != "" {
 		r.Project = aux.ProjectID
+	}
+	if strings.TrimSpace(r.TaskMode) == "" && strings.TrimSpace(aux.Mode) != "" {
+		r.TaskMode = aux.Mode
 	}
 	if strings.TrimSpace(r.Description) == "" {
 		switch {

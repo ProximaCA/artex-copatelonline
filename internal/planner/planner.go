@@ -128,7 +128,7 @@ func CatalogFallbackRates(model string) (inPerM, outPerM float64) {
 		return 0.10, 0.40
 	case strings.Contains(m, "flash") || strings.Contains(m, "mini"):
 		return 0.30, 2.50
-	case strings.Contains(m, "pro") || strings.Contains(m, "gpt-4") || strings.Contains(m, "gpt-5") || strings.Contains(m, "o3"):
+	case hasModelToken(m, "pro") || strings.Contains(m, "gpt-4") || strings.Contains(m, "gpt-5") || hasModelToken(m, "o3"):
 		return 1.25, 10.00
 	default:
 		return 0.50, 2.00
@@ -168,7 +168,8 @@ func AutoPickProfiles(pool []ModelProfile) (routine, flagship ModelProfile) {
 		}
 		score := blend
 		lower := strings.ToLower(p.Model + " " + p.Name)
-		if strings.Contains(lower, "pro") || strings.Contains(lower, "sonnet") || strings.Contains(lower, "opus") || strings.Contains(lower, "o3") {
+		isCompact := hasModelToken(lower, "mini") || hasModelToken(lower, "nano") || hasModelToken(lower, "lite")
+		if !isCompact && (hasModelToken(lower, "pro") || strings.Contains(lower, "sonnet") || strings.Contains(lower, "opus") || hasModelToken(lower, "o3") || strings.Contains(lower, "gpt-4") || strings.Contains(lower, "gpt-5")) {
 			score += 100.0
 		}
 		if score > bestFlagshipScore {
@@ -382,4 +383,10 @@ func round4(v float64) float64 {
 
 func roundMicro(v float64) float64 {
 	return math.Round(v*1_000_000.0) / 1_000_000.0
+}
+
+func hasModelToken(s, token string) bool {
+	return slices.Contains(strings.FieldsFunc(s, func(r rune) bool {
+		return (r < 'a' || r > 'z') && (r < '0' || r > '9')
+	}), token)
 }

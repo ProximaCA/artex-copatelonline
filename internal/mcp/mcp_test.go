@@ -146,6 +146,29 @@ func TestStdioAndStreamableHTTPMCPFullLifecycle(t *testing.T) {
 		_ = bResp.Body.Close()
 	}
 
+	// 6b. prompts/get accepts numeric budget_usd and rejects missing required target_url with -32602.
+	numPromptReq := `{"jsonrpc":"2.0","id":77,"method":"prompts/get","params":{"name":"matrix-audit","arguments":{"target_url":"https://api.example.com","budget_usd":12}}}`
+	pResp, err := http.Post(ts.URL, "application/json", strings.NewReader(numPromptReq))
+	if err != nil || pResp.StatusCode != http.StatusOK {
+		t.Fatalf("prompts/get HTTP call failed: %v", err)
+	}
+	pBody, _ := io.ReadAll(pResp.Body)
+	_ = pResp.Body.Close()
+	if !strings.Contains(string(pBody), "scarcity") {
+		t.Fatalf("expected scarcity prompt for numeric budget_usd=12, got %s", string(pBody))
+	}
+
+	missingTargetPrompt := `{"jsonrpc":"2.0","id":78,"method":"prompts/get","params":{"name":"matrix-audit","arguments":{"budget_usd":12}}}`
+	mpResp, err := http.Post(ts.URL, "application/json", strings.NewReader(missingTargetPrompt))
+	if err != nil || mpResp.StatusCode != http.StatusOK {
+		t.Fatalf("prompts/get missing target HTTP call failed: %v", err)
+	}
+	mpBody, _ := io.ReadAll(mpResp.Body)
+	_ = mpResp.Body.Close()
+	if !strings.Contains(string(mpBody), "-32602") {
+		t.Fatalf("expected -32602 error when target_url is omitted in prompts/get, got %s", string(mpBody))
+	}
+
 	// 7. ServeStdio exits promptly on context cancellation even while blocked on idle stdin.
 	pr, pw := io.Pipe()
 	defer func() { _ = pw.Close() }()

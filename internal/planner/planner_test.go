@@ -108,4 +108,13 @@ func TestComputeThreeRegimesAndBidirectionalTokens(t *testing.T) {
 	if clampedTok.TotalBudgetUSD != maxBudgetUSD || clampedTok.TokenBudget >= maxTokenBudget {
 		t.Fatalf("expected TokenBudget resynchronized to maxBudgetUSD ceiling, got %+v", clampedTok)
 	}
+
+	// AutoPickProfiles must not treat "Prod" / "Proxy" as flagship "pro" and must recognize gpt-5 flagship.
+	rout, flag := AutoPickProfiles([]ModelProfile{
+		{ID: "1", Name: "Prod Proxy Fast", Model: "custom-small", InputPerMillion: 0.2, OutPerMillion: 0.8},
+		{ID: "2", Name: "Reasoning", Model: "gpt-5", InputPerMillion: 1.25, OutPerMillion: 10.0},
+	})
+	if rout.ID != "1" || flag.ID != "2" {
+		t.Fatalf("expected routine=1 and flagship=2 (gpt-5), got routine=%+v flagship=%+v", rout, flag)
+	}
 }

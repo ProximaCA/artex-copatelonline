@@ -643,19 +643,45 @@ func (s *Server) handleMethod(ctx context.Context, method string, params json.Ra
 
 	case "prompts/get":
 		var pg struct {
-			Name      string            `json:"name"`
-			Arguments map[string]string `json:"arguments"`
+			Name      string         `json:"name"`
+			Arguments map[string]any `json:"arguments"`
 		}
-		if err := json.Unmarshal(params, &pg); err != nil || pg.Name != "matrix-audit" {
-			return nil, &rpcError{Code: -32602, Message: "unknown prompt"}
+		if err := json.Unmarshal(params, &pg); err != nil {
+			return nil, &rpcError{Code: -32602, Message: "invalid prompts/get parameters"}
 		}
-		target := strings.TrimSpace(pg.Arguments["target_url"])
+		if pg.Name != "matrix-audit" {
+			return nil, &rpcError{Code: -32602, Message: "unknown prompt: " + pg.Name}
+		}
+		var target string
+		if rawTarget, ok := pg.Arguments["target_url"]; ok && rawTarget != nil {
+			sTarget, isStr := rawTarget.(string)
+			if !isStr {
+				return nil, &rpcError{Code: -32602, Message: "target_url must be a string"}
+			}
+			target = strings.TrimSpace(sTarget)
+		}
 		if target == "" {
-			target = "https://target.example.com"
+			return nil, &rpcError{Code: -32602, Message: "missing required argument: target_url"}
 		}
 		budget := 100.0
-		if v, err := strconv.ParseFloat(pg.Arguments["budget_usd"], 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0 {
-			budget = v
+		if rawBudget, ok := pg.Arguments["budget_usd"]; ok && rawBudget != nil {
+			switch v := rawBudget.(type) {
+			case float64:
+				if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+					return nil, &rpcError{Code: -32602, Message: "budget_usd must be a positive number"}
+				}
+				budget = v
+			case string:
+				if trimmed := strings.TrimSpace(v); trimmed != "" {
+					parsed, err := strconv.ParseFloat(trimmed, 64)
+					if err != nil || math.IsNaN(parsed) || math.IsInf(parsed, 0) || parsed <= 0 {
+						return nil, &rpcError{Code: -32602, Message: "budget_usd must be a positive number"}
+					}
+					budget = parsed
+				}
+			default:
+				return nil, &rpcError{Code: -32602, Message: "budget_usd must be a positive number"}
+			}
 		}
 		plan := planner.Compute(planner.PlanRequest{
 			TargetURL:    target,

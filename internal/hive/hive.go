@@ -3302,6 +3302,11 @@ func addRouteIfMissing(pm *ProjectMemory, route string) bool {
 	return true
 }
 
+// NormalizeRoute canonicalizes an HTTP route or file path using the same rules as ProjectMemory.KnownRoutes.
+func NormalizeRoute(endpoint string) string {
+	return normalizeEndpoint(endpoint, "")
+}
+
 func normalizeEndpoint(endpoint, targetURL string) string {
 	raw := sanitizeSingleLine(endpoint, 512)
 	if raw == "" {

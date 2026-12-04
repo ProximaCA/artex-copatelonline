@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -557,10 +556,16 @@ func BuildProbeContext(pm *hive.ProjectMemory, policy *HarnessPolicy, wave int, 
 		return pctx
 	}
 
-	// 2. Match open synthesized chains (by ID in branchKey/endpoint or by source finding endpoint).
+	// 2. Match open synthesized chains (by ID in branchKey or by source finding endpoint in Wave 2 / M3).
+	isChainProbe := wave >= 2 || strings.EqualFold(strings.TrimSpace(method), validator.MethodLogicChain)
 	for _, ch := range pm.Chains {
 		if ch.Status != "pending" {
 			continue
+		}
+		if !isChainProbe && cleanBranch != "" && containsBoundedID(cleanBranch, ch.ID) {
+			pctx.ForceWave2Promote = true
+			pctx.MatchedItemID = ch.ID
+			return pctx
 		}
 		if matchesChain(pm, ch, cleanBranch, cleanEP, wave, method) {
 			mult := pol.ChainEVMultiplier
@@ -828,14 +833,17 @@ func endpointMatchesOpenWork(pm *hive.ProjectMemory, ep string) bool {
 }
 
 func matchesChain(pm *hive.ProjectMemory, ch hive.ChainCandidate, branchKey, cleanEP string, wave int, method string) bool {
-	if branchKey != "" && (strings.EqualFold(branchKey, ch.ID) || strings.Contains(strings.ToUpper(branchKey), strings.ToUpper(ch.ID))) {
+	if wave < 2 && !strings.EqualFold(strings.TrimSpace(method), validator.MethodLogicChain) {
+		return false
+	}
+	if branchKey != "" && containsBoundedID(branchKey, ch.ID) {
 		return true
 	}
 	if cleanEP != "" {
 		for _, fid := range ch.SourceFindings {
 			for _, f := range pm.Findings {
 				if strings.EqualFold(f.ID, fid) && f.Endpoint != "" && f.Endpoint == cleanEP {
-					return wave >= 2 || strings.EqualFold(strings.TrimSpace(method), validator.MethodLogicChain)
+					return true
 				}
 			}
 		}
@@ -844,7 +852,7 @@ func matchesChain(pm *hive.ProjectMemory, ch hive.ChainCandidate, branchKey, cle
 }
 
 func matchesLead(ld hive.OpenLead, branchKey, cleanEP string, alreadyVisited bool) bool {
-	if branchKey != "" && (strings.EqualFold(branchKey, ld.ID) || strings.Contains(strings.ToUpper(branchKey), strings.ToUpper(ld.ID))) {
+	if branchKey != "" && containsBoundedID(branchKey, ld.ID) {
 		return true
 	}
 	if cleanEP == "" {
@@ -855,6 +863,33 @@ func matchesLead(ld hive.OpenLead, branchKey, cleanEP string, alreadyVisited boo
 	}
 	if !alreadyVisited && ld.ResourceScope != "" && ld.ResourceScope != "/" && strings.HasPrefix(cleanEP, ld.ResourceScope+"/") {
 		return true
+	}
+	return false
+}
+
+func containsBoundedID(text, targetID string) bool {
+	if text == "" || targetID == "" || len(text) < len(targetID) {
+		return false
+	}
+	upperText := strings.ToUpper(text)
+	upperID := strings.ToUpper(targetID)
+	isAlphaNum := func(b byte) bool {
+		return (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+	}
+	offset := 0
+	for offset <= len(upperText)-len(upperID) {
+		idx := strings.Index(upperText[offset:], upperID)
+		if idx < 0 {
+			return false
+		}
+		pos := offset + idx
+		end := pos + len(upperID)
+		leftOK := pos == 0 || !isAlphaNum(upperText[pos-1])
+		rightOK := end == len(upperText) || !isAlphaNum(upperText[end])
+		if leftOK && rightOK {
+			return true
+		}
+		offset = pos + 1
 	}
 	return false
 }
@@ -877,26 +912,7 @@ func hasConvergedConsensusFor(pm *hive.ProjectMemory, sourceIDs []string) bool {
 }
 
 func normalizeRoutePath(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
-	}
-	if strings.Contains(trimmed, "://") {
-		if parsed, err := url.Parse(trimmed); err == nil {
-			trimmed = parsed.Path
-		}
-	}
-	if idx := strings.IndexAny(trimmed, "?#"); idx >= 0 {
-		trimmed = trimmed[:idx]
-	}
-	trimmed = strings.TrimSpace(trimmed)
-	if trimmed == "" {
-		return ""
-	}
-	if !strings.HasPrefix(trimmed, "/") {
-		trimmed = "/" + trimmed
-	}
-	return trimmed
+	return hive.NormalizeRoute(raw)
 }
 
 func (e *Engine) beginTxLocked(slug string) (*ProjectState, bool, func(), error) {

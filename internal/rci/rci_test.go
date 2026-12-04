@@ -177,6 +177,50 @@ func TestDiagnoseCycleFeedbackAndReadOnlyGuarantees(t *testing.T) {
 	}
 }
 
+func TestBuildProbeContextRouteNormalizationBoundedIDsAndWave1ChainGuard(t *testing.T) {
+	pm := hive.ProjectMemory{
+		ProjectSlug: "norm-test",
+		KnownRoutes: []string{"/static/app.js"},
+		Chains: []hive.ChainCandidate{
+			{ID: "CHAIN-100", Status: "pending", HopCount: 2},
+		},
+		OpenLeads: []hive.OpenLead{
+			{ID: "LEAD-100", Status: "pending", SuggestedPath: "/api/v2/items"},
+		},
+		Stats: hive.ProjectStats{TotalRoutes: 1, PendingChains: 1, PendingLeads: 1},
+	}
+	pol := DefaultPolicy()
+	pol.Generation = 1
+	pol.CooldownRoutes = []string{"/static/app.js"}
+
+	for _, variant := range []string{"/static/app.js/", "/./static/app.js", "./static/app.js"} {
+		pctx := BuildProbeContext(&pm, &pol, 1, validator.MethodKnownSig, "", variant)
+		if !pctx.CooldownBlocked {
+			t.Fatalf("expected route variant %q to hit CooldownRoutes, got %+v", variant, pctx)
+		}
+	}
+
+	// Prefix-colliding IDs (CHAIN-1000 vs CHAIN-100, LEAD-1000 vs LEAD-100) must not match.
+	if pctx := BuildProbeContext(&pm, &pol, 2, validator.MethodLogicChain, "CHAIN-1000", ""); pctx.MatchedItemID != "" {
+		t.Fatalf("expected CHAIN-1000 not to collide with CHAIN-100, got %+v", pctx)
+	}
+	if pctx := BuildProbeContext(&pm, &pol, 1, validator.MethodConfigEnum, "LEAD-1000", "/cold"); pctx.MatchedItemID != "" {
+		t.Fatalf("expected LEAD-1000 not to collide with LEAD-100, got %+v", pctx)
+	}
+
+	// Wave-1 non-M3 probe referencing pending CHAIN-100 must force Wave-2 promotion without BypassEVFloor.
+	w1Chain := BuildProbeContext(&pm, &pol, 1, validator.MethodKnownSig, "CHAIN-100", "")
+	if !w1Chain.ForceWave2Promote || w1Chain.BypassEVFloor || w1Chain.MatchedItemID != "CHAIN-100" {
+		t.Fatalf("expected Wave-1 CHAIN-100 probe to set ForceWave2Promote=true BypassEVFloor=false, got %+v", w1Chain)
+	}
+	plan := planner.Compute(planner.PlanRequest{BudgetUSD: 12.0, EnableChains: true, EarlyStopEV: true}, nil)
+	sess := validator.NewSession("sess-w1-chain", plan)
+	dec := sess.AuthorizeWithContext(1, validator.MethodKnownSig, validator.TierMed, "CHAIN-100", 2.00, 100, 200, true, "", w1Chain)
+	if dec.Allowed || dec.Reason != "rci_promote_to_wave2" {
+		t.Fatalf("expected Wave-1 CHAIN-100 probe rejected with rci_promote_to_wave2, got %+v", dec)
+	}
+}
+
 func BenchmarkRCICycleParallel(b *testing.B) {
 	eng, err := NewEngine("")
 	if err != nil {

@@ -1839,7 +1839,7 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "copatel_lesson_record",
-			"description": "Global self-healing agent cheat-sheet (_global/lessons.json + LESSONS.md). Record or list privacy-scrubbed tool-call, retry, auth, and network gotchas so every newly spawned agent succeeds on the first try without burning tokens. Tool aliases: lesson_record, record_lesson, cheatsheet, gotcha, lessons.",
+			"description": "Global self-healing agent cheat-sheet (_global/lessons.json + LESSONS.md). Record or list privacy-scrubbed tool-call, retry, auth, and network gotchas so every newly spawned agent succeeds on the first try without burning tokens. Tool aliases: lesson_record, record_lesson, cheatsheet, gotcha, agent_lessons, lessons.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{

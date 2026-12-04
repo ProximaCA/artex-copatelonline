@@ -28,7 +28,7 @@ When working with Copatel on any target or repository, please follow these 4 lig
 Copatel enforces a strict, acyclic layered DAG with **zero external dependencies** in `go.mod`:
 
 ```text
-internal/apperr, internal/version
+internal/apperr, internal/version, internal/telemetry
           │
           ▼
    internal/planner          (3-regime budget math, wave rebalance)
@@ -40,7 +40,7 @@ internal/apperr, internal/version
      internal/hive           (per-target memory, 2/3-hop chains, bar brainstorm, _global lessons)
           │
           ▼
-      internal/rci           (closed-loop Critique -> Policy Mutation -> Authorize feedback)
+ internal/bridge · internal/rci  (non-blocking ARTEX bridge; Critique -> Policy Mutation -> Authorize feedback)
           │
           ▼
  internal/mcp · internal/server · internal/cli

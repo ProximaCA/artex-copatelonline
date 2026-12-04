@@ -14,9 +14,11 @@
   "architecture_dag": [
     "internal/apperr",
     "internal/version",
+    "internal/telemetry",
     "internal/planner",
     "internal/validator",
     "internal/hive",
+    "internal/bridge",
     "internal/rci",
     "internal/mcp",
     "internal/server",

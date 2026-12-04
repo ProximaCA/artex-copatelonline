@@ -160,7 +160,7 @@ copatel [serve|mcp|plan|validate|hive|rci|lessons|skill|stats|version|help] [fla
     -artex-token string     optional ARTEX bearer token (env COPATEL_ARTEX_TOKEN)
     -telemetry-file string  JSONL path for Day-1 agent telemetry (default "data/telemetry.jsonl", env COPATEL_TELEMETRY_FILE)
     -projects-dir string    persistent project memory directory (default "data/projects", env COPATEL_PROJECTS_DIR)
-    -admin-token string     bearer token protecting /api/v1/stats, /api/v1/projects/*, HTTP MCP project memory & bridged launches (env COPATEL_ADMIN_TOKEN)
+    -admin-token string     bearer token protecting /api/v1/stats, /api/v1/projects/*, /api/v1/lessons, HTTP MCP project memory & bridged launches (env COPATEL_ADMIN_TOKEN)
 
   mcp
     -artex-url string       optional ARTEX base URL (env COPATEL_ARTEX_URL)
@@ -186,13 +186,14 @@ copatel [serve|mcp|plan|validate|hive|rci|lessons|skill|stats|version|help] [fla
     -json                   output RCI report or state as JSON
 
   lessons
-    -projects-dir string    persistent project memory & _global lessons directory (default "data/projects", env COPATEL_PROJECTS_DIR)
+    -projects-dir string    persistent project memory & _global lessons directory (default "data/projects", falls back to ".copatel/projects" on record, env COPATEL_PROJECTS_DIR)
     -action string          lessons operation: list | record (default "list")
     -scope string           tool_call | network | auth | workflow | harness
     -tool string            affected MCP tool or CLI subcommand
     -code string            optional standardized error code
     -mistake string         mistake or retry trap encountered
     -fix string             concise correct usage for future agents
+    -agent string           optional agent identifier
     -json                   output global lessons as JSON
 ```
 
@@ -215,7 +216,7 @@ copatel [serve|mcp|plan|validate|hive|rci|lessons|skill|stats|version|help] [fla
 | `/api/v1/projects/{slug}` | `GET` | Load persistent project memory & colony caste assignments (Bearer-protected) |
 | `/api/v1/projects/record` | `POST` | Record discovered routes/findings or resolve open leads/chains (Bearer-protected) |
 | `/api/v1/projects/finish-check` | `POST` | Evaluate anti-premature-stop completion gate (Bearer-protected) |
-| `/api/v1/projects/brainstorm` | `POST` | Run turn-based Colony Bar Brainstorm (`open`, `propose`, `vote`, `converge`, `status`) |
+| `/api/v1/projects/brainstorm` | `POST` | Run turn-based Colony Bar Brainstorm (`open`, `propose`, `vote`, `converge`, `status`) (Bearer-protected) |
 | `/api/v1/projects/rci` | `POST` | Export anonymized, consent-gated RCI² upstream upgrade proposal bundle (Bearer-protected) |
 | `/api/v1/projects/rci/cycle` | `POST` | Run RCI vulnerability-harness cycle, diagnosis, status, or reset (Bearer-protected) |
 | `/api/v1/projects/{slug}/rci` | `GET` | Inspect persisted RCI evolution history and active `HarnessPolicy` (Bearer-protected) |

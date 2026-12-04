@@ -40,6 +40,8 @@ const (
 	maxBranchKeyBytes  = 128
 	maxHypothesisBytes = 512
 	microEpsilon       = 1e-9
+	maxProbeCostUSD    = 1_000_000_000.0
+	maxProbeEVUSD      = 1_000_000_000_000.0
 )
 
 // ControlSample captures an unauthenticated or cross-principal baseline HTTP response for differential proof verification.
@@ -942,11 +944,17 @@ func (s *Session) AuthorizeWithContext(wave int, method, assetTier, branchKey st
 			RecommendedPool: route,
 		}
 	}
+	if costUSD > maxProbeCostUSD {
+		costUSD = maxProbeCostUSD
+	}
+	if estimatedEV > maxProbeEVUSD {
+		estimatedEV = maxProbeEVUSD
+	}
 
 	effectiveEV := estimatedEV
 	if isFiniteNonNegative(pctx.EVMultiplier) && pctx.EVMultiplier > 0 {
 		mult := math.Min(5.0, math.Max(0.1, pctx.EVMultiplier))
-		effectiveEV = math.Round(estimatedEV*mult*100.0) / 100.0
+		effectiveEV = math.Min(maxProbeEVUSD, math.Round(estimatedEV*mult*100.0)/100.0)
 	}
 
 	if !s.Plan.EnableChains && (normWave >= 2 || strings.EqualFold(cleanMethod, MethodLogicChain)) {
@@ -1164,7 +1172,7 @@ func (s *Session) AuthorizeWithContext(wave int, method, assetTier, branchKey st
 	remW1 = roundMicro(math.Min(remTotal, math.Max(0, s.Plan.Wave1CapUSD-s.Wave1Spent)))
 
 	var outEV float64
-	if pctx.EVMultiplier > 0 && pctx.EVMultiplier != 1.0 {
+	if isFiniteNonNegative(pctx.EVMultiplier) && pctx.EVMultiplier > 0 && pctx.EVMultiplier != 1.0 {
 		outEV = effectiveEV
 	}
 	return ProbeDecision{

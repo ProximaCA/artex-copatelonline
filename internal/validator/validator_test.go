@@ -2,6 +2,7 @@ package validator
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"math"
 	"strings"
 	"sync"
@@ -360,5 +361,42 @@ func TestStructuredProofVerifiersAndZeroFPDecoys(t *testing.T) {
 	})
 	if !vK8s.Accepted || vK8s.ResolvedAssetTier != TierCritical {
 		t.Fatalf("expected K8s Secret disclosure accepted as A3_CRITICAL, got %+v", vK8s)
+	}
+}
+
+func TestAuthorizeWithContextClampsOverflowEVAndCost(t *testing.T) {
+	plan := planner.Compute(planner.PlanRequest{
+		BudgetMode:   "usd",
+		BudgetUSD:    1_000_000.0,
+		MaxWorkers:   8,
+		EnableChains: true,
+		EarlyStopEV:  true,
+	}, nil)
+	sess := NewSession("sess-overflow", plan)
+
+	decAllowed := sess.AuthorizeWithContext(1, MethodConfigEnum, TierMed, "", 0.10, 1e308, 100, true, "", ProbeContext{
+		EVMultiplier: 1.35,
+	})
+	if !decAllowed.Allowed || math.IsInf(decAllowed.EffectiveEVUSD, 0) || decAllowed.EffectiveEVUSD != maxProbeEVUSD {
+		t.Fatalf("expected clamped finite EffectiveEVUSD on authorized 1e308 EV, got %+v", decAllowed)
+	}
+	if _, err := json.Marshal(decAllowed); err != nil {
+		t.Fatalf("expected authorized ProbeDecision to serialize cleanly, got %v", err)
+	}
+
+	decRejected := sess.AuthorizeWithContext(1, MethodConfigEnum, TierMed, "", 0.10, 1e308, 100, true, "", ProbeContext{
+		EVMultiplier:    0.75,
+		CooldownBlocked: true,
+	})
+	if decRejected.Allowed || decRejected.Reason != "rci_route_cooldown" || math.IsInf(decRejected.EffectiveEVUSD, 0) {
+		t.Fatalf("expected clamped finite EffectiveEVUSD on cooldown-rejected 1e308 EV, got %+v", decRejected)
+	}
+	if _, err := json.Marshal(decRejected); err != nil {
+		t.Fatalf("expected rejected ProbeDecision to serialize cleanly, got %v", err)
+	}
+
+	decHugeCost := sess.AuthorizeWithContext(2, MethodLogicChain, TierCritical, "b1", 1e308, 50000, 100, true, "", ProbeContext{})
+	if decHugeCost.Allowed || decHugeCost.Reason != "total_budget_exhausted" {
+		t.Fatalf("expected astronomical costUSD > maxBudgetUSD to reject as total_budget_exhausted, got %+v", decHugeCost)
 	}
 }

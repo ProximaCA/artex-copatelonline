@@ -573,7 +573,7 @@ func (s *Server) handleMethod(ctx context.Context, method string, params json.Ra
 				"name":    "artex-copatelonline",
 				"version": s.cfg.Version,
 			},
-			"instructions": "Use copatel_plan before launching multi-agent security scans, copatel_session_start + copatel_session_authorize to guard Wave-1/Wave-2 budgets, and copatel_validate to verify HTTP exploit evidence before reporting findings.",
+			"instructions": "Welcome to Copatel. Start with copatel_project_context or copatel_session_start (auto-hydrates persistent project memory and global agent cheat-sheets), gate probes via copatel_session_authorize, evolve the harness via copatel_rci_cycle, verify HTTP proof via copatel_validate, and if you encounter a tool-call or network gotcha, please record a crisp fix via copatel_lesson_record so future agents save tokens.",
 		}, nil
 
 	case "notifications/initialized", "notifications/cancelled":
@@ -595,7 +595,15 @@ func (s *Server) handleMethod(ctx context.Context, method string, params json.Ra
 		}
 		canonical := CanonicalToolName(call.Name)
 		s.recordEvent(httpReq, "mcp_tool_call", s.clientFor(httpReq), canonical)
-		return s.executeTool(ctx, canonical, call.Arguments, httpReq), nil
+		res := s.executeTool(ctx, canonical, call.Arguments, httpReq)
+		if res.IsError && s.cfg.Hive != nil && s.canAccessProject(httpReq) {
+			if env, ok := res.StructuredContent.(map[string]any); ok {
+				if detail, ok := env["error"].(apperr.Detail); ok {
+					s.cfg.Hive.RecordAutoLesson(canonical, detail.Code, detail.Message, detail.Hint)
+				}
+			}
+		}
+		return res, nil
 
 	case "resources/list":
 		return map[string]any{
@@ -794,6 +802,8 @@ func CanonicalToolName(name string) string {
 		return "copatel_rci_propose"
 	case "copatel_rci_cycle", "rci_cycle", "rci_harness", "rci_diagnose", "rci_evolve", "harness_rci":
 		return "copatel_rci_cycle"
+	case "copatel_lesson_record", "lesson_record", "record_lesson", "cheatsheet", "gotcha", "agent_lessons", "lessons":
+		return "copatel_lesson_record"
 	default:
 		return strings.TrimSpace(name)
 	}
@@ -1124,8 +1134,9 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		}
 		mode := firstNonEmpty(explicitMode, pm.EffectiveMode())
 		return okTool(map[string]any{
-			"memory":       pm,
-			"colony_roles": hive.AssignColonyRolesForMode(workers, mode),
+			"memory":            pm,
+			"colony_roles":      hive.AssignColonyRolesForMode(workers, mode),
+			"global_cheatsheet": s.cfg.Hive.TopCheatsheetLines(8),
 		})
 
 	case "copatel_memory_record":
@@ -1367,8 +1378,48 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, "invalid action: "+req.Action, "Expected cycle, diagnose, status, or reset.", false))
 		}
 
+	case "copatel_lesson_record":
+		if !s.canAccessProject(httpReq) {
+			return errToolDetail(apperr.New(apperr.CodeUnauthorized, "admin token required over HTTP", "Provide header Authorization: Bearer <COPATEL_ADMIN_TOKEN>.", false))
+		}
+		var in hive.LessonInput
+		if err := json.Unmarshal(rawArgs, &in); err != nil {
+			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass action (list|record) or mistake/correct_usage fields.", false))
+		}
+		action := strings.ToLower(strings.TrimSpace(in.Action))
+		if action == "" {
+			if strings.TrimSpace(in.Mistake) == "" && strings.TrimSpace(in.CorrectUsage) == "" {
+				action = "list"
+			} else {
+				action = "record"
+			}
+		}
+		switch action {
+		case "list":
+			lessons, err := s.cfg.Hive.ListLessons()
+			if err != nil {
+				return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
+			}
+			return okTool(map[string]any{
+				"lessons":    lessons,
+				"cheatsheet": s.cfg.Hive.TopCheatsheetLines(10),
+			})
+		case "record":
+			in.AutoCaptured = false
+			saved, err := s.cfg.Hive.RecordLesson(in)
+			if err != nil {
+				return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "Provide mistake (or error) and correct_usage (or fix/hint).", false))
+			}
+			return okTool(map[string]any{
+				"lesson":     saved,
+				"cheatsheet": s.cfg.Hive.TopCheatsheetLines(10),
+			})
+		default:
+			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, "invalid action: "+in.Action, "Expected list or record.", false))
+		}
+
 	default:
-		return errToolDetail(apperr.New(apperr.CodeUnknownTool, "unknown tool: "+name, "Available tools: copatel_plan, copatel_session_start, copatel_session_authorize, copatel_session_status, copatel_validate, copatel_profiles, copatel_project_context, copatel_memory_record, copatel_finish_check, copatel_hive_brainstorm, copatel_rci_propose, copatel_rci_cycle.", false))
+		return errToolDetail(apperr.New(apperr.CodeUnknownTool, "unknown tool: "+name, "Available tools: copatel_plan, copatel_session_start, copatel_session_authorize, copatel_session_status, copatel_validate, copatel_profiles, copatel_project_context, copatel_memory_record, copatel_finish_check, copatel_hive_brainstorm, copatel_rci_propose, copatel_rci_cycle, copatel_lesson_record.", false))
 	}
 }
 
@@ -1774,6 +1825,22 @@ func toolDefinitions() []map[string]any {
 					"project_id":      map[string]any{"type": "string", "description": "Alias for project"},
 					"auto_brainstorm": map[string]any{"type": "boolean", "description": "When true, posts the RCI hypothesis to the colony brainstorm board"},
 					"export_rci2":     map[string]any{"type": "boolean", "description": "When true, attaches an anonymized RCI² bundle preview"},
+				},
+			},
+		},
+		{
+			"name":        "copatel_lesson_record",
+			"description": "Global self-healing agent cheat-sheet (_global/lessons.json + LESSONS.md). Record or list privacy-scrubbed tool-call, retry, auth, and network gotchas so every newly spawned agent succeeds on the first try without burning tokens. Tool aliases: lesson_record, record_lesson, cheatsheet, gotcha, lessons.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action":        map[string]any{"type": "string", "enum": []string{"record", "list"}, "description": "record (default when mistake/fix provided) or list"},
+					"scope":         map[string]any{"type": "string", "enum": []string{"tool_call", "network", "auth", "workflow", "harness"}, "description": "Lesson category (aliases: category, kind)"},
+					"tool":          map[string]any{"type": "string", "description": "Affected tool or CLI command name"},
+					"error_code":    map[string]any{"type": "string", "description": "Optional error code (alias: code)"},
+					"mistake":       map[string]any{"type": "string", "description": "What went wrong or triggered retries (aliases: error, problem, issue)"},
+					"correct_usage": map[string]any{"type": "string", "description": "Concise one-line fix for future agents (aliases: fix, hint, usage)"},
+					"agent_id":      map[string]any{"type": "string", "description": "Optional reporting agent identifier"},
 				},
 			},
 		},

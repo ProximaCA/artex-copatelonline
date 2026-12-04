@@ -121,7 +121,12 @@ func NewWithOptions(opts Options) *Engine {
 		hive:         opts.Hive,
 		rci:          opts.RCI,
 	}
-	eng.mcpServer = mcp.New(mcp.Config{
+	eng.attachMCPServer(opts)
+	return eng
+}
+
+func (e *Engine) attachMCPServer(opts Options) {
+	e.mcpServer = mcp.New(mcp.Config{
 		Version:      opts.Version,
 		SkillDoc:     embeddedSkill,
 		AgentsDoc:    embeddedAgentsDoc,
@@ -132,10 +137,9 @@ func NewWithOptions(opts Options) *Engine {
 		Telemetry:    opts.Telemetry,
 		BindHost:     opts.BindHost,
 		AllowedHosts: opts.AllowedHosts,
-		AdminAuth:    eng.authorizedBridgeDispatch,
-		ProjectAuth:  eng.authorizedProjectAccess,
+		AdminAuth:    e.authorizedBridgeDispatch,
+		ProjectAuth:  e.authorizedProjectAccess,
 	})
-	return eng
 }
 
 // Handler returns the root HTTP mux for the Copatel Online server.
@@ -171,6 +175,8 @@ func (e *Engine) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/projects/rci", e.handleProjectRCI)
 	mux.HandleFunc("POST /api/v1/projects/rci/cycle", e.handleProjectRCICycle)
 	mux.HandleFunc("GET /api/v1/projects/{slug}/rci", e.handleProjectRCIStatus)
+	mux.HandleFunc("GET /api/v1/lessons", e.handleLessonsList)
+	mux.HandleFunc("POST /api/v1/lessons", e.handleLessonsRecord)
 	return e.allowedHostGuard(mux)
 }
 
@@ -676,8 +682,9 @@ func (e *Engine) handleProjectGet(w http.ResponseWriter, r *http.Request) {
 		mode = pm.EffectiveMode()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"memory":       pm,
-		"colony_roles": hive.AssignColonyRolesForMode(workers, mode),
+		"memory":            pm,
+		"colony_roles":      hive.AssignColonyRolesForMode(workers, mode),
+		"global_cheatsheet": e.hive.TopCheatsheetLines(8),
 	})
 }
 
@@ -898,6 +905,48 @@ func (e *Engine) handleProjectRCIStatus(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, st)
+}
+
+func (e *Engine) handleLessonsList(w http.ResponseWriter, r *http.Request) {
+	if !e.authorizedProjectAccess(r) {
+		writeDetailError(w, http.StatusUnauthorized, apperr.FromHTTPGuard(http.StatusUnauthorized, "admin token required"))
+		return
+	}
+	lessons, err := e.hive.ListLessons()
+	if err != nil {
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"lessons":    lessons,
+		"cheatsheet": e.hive.TopCheatsheetLines(10),
+	})
+}
+
+func (e *Engine) handleLessonsRecord(w http.ResponseWriter, r *http.Request) {
+	if code, msg := e.checkJSONPostGuard(r); code != 0 {
+		writeDetailError(w, code, apperr.FromHTTPGuard(code, msg))
+		return
+	}
+	if !e.authorizedProjectAccess(r) {
+		writeDetailError(w, http.StatusUnauthorized, apperr.FromHTTPGuard(http.StatusUnauthorized, "admin token required"))
+		return
+	}
+	var in hive.LessonInput
+	if err := decodeBoundedJSON(w, r, &in); err != nil {
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidJSON, "invalid JSON payload: "+err.Error(), "", false))
+		return
+	}
+	in.AutoCaptured = false
+	saved, err := e.hive.RecordLesson(in)
+	if err != nil {
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "Provide mistake and correct_usage fields.", false))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"lesson":     saved,
+		"cheatsheet": e.hive.TopCheatsheetLines(10),
+	})
 }
 
 func (e *Engine) handleProjectRCICycle(w http.ResponseWriter, r *http.Request) {

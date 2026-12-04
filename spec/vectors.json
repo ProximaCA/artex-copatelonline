@@ -1,0 +1,142 @@
+{
+  "spec_version": "copatel-protocol/1.0",
+  "plan_vectors": [
+    {
+      "name": "scarcity_12_usd",
+      "request": {
+        "target_url": "https://app.example.com",
+        "layers": ["L1_WEB", "L2_BACKEND", "L4_SUPPLY_ACCESS"],
+        "enable_chains": true,
+        "early_stop_ev": true,
+        "budget_mode": "usd",
+        "budget_usd": 12.0,
+        "max_workers": 10
+      },
+      "expect": {
+        "regime": "scarcity",
+        "wave1_cap_usd": 2.40,
+        "wave2_reserve_usd": 9.60,
+        "recommended_workers": 3,
+        "marginal_ev_floor_usd": 5000.0
+      }
+    },
+    {
+      "name": "balanced_50_usd",
+      "request": {
+        "target_url": "https://api.example.com",
+        "layers": ["L1_WEB", "L2_BACKEND", "L3_INFRA", "L4_SUPPLY_ACCESS"],
+        "enable_chains": true,
+        "early_stop_ev": true,
+        "budget_mode": "usd",
+        "budget_usd": 50.0,
+        "max_workers": 8
+      },
+      "expect": {
+        "regime": "balanced",
+        "wave1_cap_usd": 16.50,
+        "wave2_reserve_usd": 33.50,
+        "recommended_workers": 5,
+        "marginal_ev_floor_usd": 1000.0
+      }
+    },
+    {
+      "name": "abundance_200_usd_default_workers",
+      "request": {
+        "target_url": "https://corp.example.com",
+        "enable_chains": true,
+        "early_stop_ev": true,
+        "budget_mode": "usd",
+        "budget_usd": 200.0
+      },
+      "expect": {
+        "regime": "abundance",
+        "wave1_cap_usd": 90.00,
+        "wave2_reserve_usd": 110.00,
+        "recommended_workers": 12,
+        "marginal_ev_floor_usd": 250.0
+      }
+    }
+  ],
+  "validate_vectors": [
+    {
+      "name": "reject_graphql_introspection_decoy",
+      "bundle": {
+        "target_url": "https://api.example.com/graphql",
+        "layer": "L2_BACKEND",
+        "method": "M2_CONFIG_ENUM",
+        "http_method": "POST",
+        "status_code": 200,
+        "request_raw": "POST /graphql HTTP/1.1\r\n\r\n{\"query\":\"{__schema{types{name}}}\"}",
+        "response_body": "{\"data\":{\"__schema\":{\"types\":[{\"name\":\"Query\"}]}}}"
+      },
+      "expect_accepted": false
+    },
+    {
+      "name": "reject_same_origin_cors_decoy",
+      "bundle": {
+        "target_url": "https://kms.example.com/v1/keys",
+        "layer": "L1_WEB",
+        "method": "M2_CONFIG_ENUM",
+        "http_method": "GET",
+        "status_code": 200,
+        "request_raw": "GET /v1/keys HTTP/1.1\r\nOrigin: https://kms.example.com",
+        "response_body": "{\"keys\":[\"k1\"]}",
+        "response_headers": {
+          "Access-Control-Allow-Origin": "https://kms.example.com",
+          "Access-Control-Allow-Credentials": "true"
+        }
+      },
+      "expect_accepted": false
+    },
+    {
+      "name": "reject_healthz_benign_even_with_403_baseline",
+      "bundle": {
+        "target_url": "https://api.example.com/healthz",
+        "layer": "L3_INFRA",
+        "method": "M1_KNOWN_SIG",
+        "http_method": "GET",
+        "status_code": 200,
+        "request_raw": "GET /healthz HTTP/1.1",
+        "response_body": "{\"status\":\"ok\",\"healthy\":true}",
+        "baseline": {
+          "status_code": 403,
+          "response_body": "forbidden"
+        }
+      },
+      "expect_accepted": false
+    },
+    {
+      "name": "accept_differential_bola_cross_tenant",
+      "bundle": {
+        "target_url": "https://api.example.com/api/v1/orders/1002",
+        "layer": "L2_BACKEND",
+        "method": "M3_LOGIC_CHAIN",
+        "http_method": "GET",
+        "status_code": 200,
+        "request_raw": "GET /api/v1/orders/1002 HTTP/1.1\r\nX-Tenant: t-a",
+        "response_body": "{\"order_id\":1002,\"owner_id\":\"t-b\",\"email\":\"cfo@victim.example\",\"balance\":95000}",
+        "baseline": {
+          "status_code": 200,
+          "principal_id": "t-a",
+          "response_body": "{\"order_id\":1001,\"owner_id\":\"t-a\",\"email\":\"me@own.example\",\"balance\":10}"
+        }
+      },
+      "expect_accepted": true,
+      "expect_tier": "A2_MED"
+    },
+    {
+      "name": "accept_aws_sts_imds_critical",
+      "bundle": {
+        "target_url": "https://app.example.com/proxy?url=http://169.254.169.254/latest/meta-data/iam",
+        "layer": "L3_INFRA",
+        "method": "M3_LOGIC_CHAIN",
+        "http_method": "GET",
+        "status_code": 200,
+        "request_raw": "GET /proxy HTTP/1.1",
+        "response_body": "{\"AccessKeyId\":\"ASIAIOSFODNN7EXAMPLE\",\"SecretAccessKey\":\"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\"}"
+      },
+      "expect_accepted": true,
+      "expect_tier": "A3_CRITICAL"
+    }
+  ]
+}

@@ -147,4 +147,28 @@ func TestCLISubcommandsStatsAndValidationBounds(t *testing.T) {
 	if !strings.Contains(out.String(), `"total_cycles": 1`) {
 		t.Fatalf("expected total_cycles=1 in copatel rci status JSON, got %s", out.String())
 	}
+
+	// Verify copatel lessons CLI: strictly read-only on missing dir, and supports record -> list round-trip.
+	missingLessonsDir := filepath.Join(tmp, "missing-lessons-dir")
+	out.Reset()
+	if err := cli.Run([]string{"lessons", "--projects-dir", missingLessonsDir, "--json"}, "v2.7.0", &out, &errBuf); err != nil {
+		t.Fatalf("copatel lessons list on missing dir failed: %v", err)
+	}
+	if _, statErr := os.Stat(missingLessonsDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected copatel lessons list not to create missing dir")
+	}
+	out.Reset()
+	if err := cli.Run([]string{"lessons", "--projects-dir", liveProjDir, "--action", "record", "--scope", "tool_call", "--tool", "copatel_plan", "--mistake", "negative budget", "--fix", "Pass finite non-negative budget_usd."}, "v2.7.0", &out, &errBuf); err != nil {
+		t.Fatalf("copatel lessons record failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "LSN-001") {
+		t.Fatalf("expected LSN-001 in copatel lessons record output, got %s", out.String())
+	}
+	out.Reset()
+	if err := cli.Run([]string{"lessons", "--projects-dir", liveProjDir}, "v2.7.0", &out, &errBuf); err != nil {
+		t.Fatalf("copatel lessons list failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "copatel_plan") {
+		t.Fatalf("expected copatel_plan in copatel lessons list output, got %s", out.String())
+	}
 }

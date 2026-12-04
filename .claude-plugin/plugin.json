@@ -1,6 +1,6 @@
 {
   "name": "copatel",
-  "version": "2.6.0",
+  "version": "2.7.0",
   "description": "Adaptive 3D-matrix swarm orchestrator, bidirectional token-USD planner, and HTTP proof validator (MCP + Skill).",
   "author": {
     "name": "lucipure"

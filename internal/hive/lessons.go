@@ -1,0 +1,468 @@
+package hive
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+)
+
+const (
+	maxGlobalLessons     = 64
+	globalLessonsDirName = "_global"
+	maxLessonTextBytes   = 320
+)
+
+// AgentLesson stores a deduplicated, privacy-scrubbed cheat-sheet hint shared across all newly spawned agents.
+type AgentLesson struct {
+	ID           string `json:"id"`
+	Scope        string `json:"scope"` // tool_call | network | auth | workflow | harness
+	Tool         string `json:"tool,omitempty"`
+	ErrorCode    string `json:"error_code,omitempty"`
+	Mistake      string `json:"mistake"`
+	CorrectUsage string `json:"correct_usage"`
+	AgentID      string `json:"agent_id,omitempty"`
+	Hits         int    `json:"hits"`
+	AutoCaptured bool   `json:"auto_captured"`
+	CreatedUTC   string `json:"created_utc"`
+	UpdatedUTC   string `json:"updated_utc"`
+}
+
+// LessonInput carries a new or recurring agent cheat-sheet lesson to record globally across projects.
+type LessonInput struct {
+	Action       string `json:"action,omitempty"`
+	Scope        string `json:"scope,omitempty"`
+	Tool         string `json:"tool,omitempty"`
+	ErrorCode    string `json:"error_code,omitempty"`
+	Mistake      string `json:"mistake"`
+	CorrectUsage string `json:"correct_usage"`
+	AgentID      string `json:"agent_id,omitempty"`
+	AutoCaptured bool   `json:"auto_captured,omitempty"`
+}
+
+// UnmarshalJSON decodes LessonInput while accepting friendly agent field aliases (fix/hint/usage, error/problem/issue, code, category/kind).
+func (l *LessonInput) UnmarshalJSON(data []byte) error {
+	type alias LessonInput
+	aux := struct {
+		*alias
+		Category string `json:"category"`
+		Kind     string `json:"kind"`
+		Code     string `json:"code"`
+		ErrorMsg string `json:"error"`
+		Problem  string `json:"problem"`
+		Issue    string `json:"issue"`
+		Fix      string `json:"fix"`
+		Hint     string `json:"hint"`
+		Usage    string `json:"usage"`
+	}{
+		alias: (*alias)(l),
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if strings.TrimSpace(l.Scope) == "" {
+		if strings.TrimSpace(aux.Category) != "" {
+			l.Scope = aux.Category
+		} else if strings.TrimSpace(aux.Kind) != "" {
+			l.Scope = aux.Kind
+		}
+	}
+	if strings.TrimSpace(l.ErrorCode) == "" && strings.TrimSpace(aux.Code) != "" {
+		l.ErrorCode = aux.Code
+	}
+	if strings.TrimSpace(l.Mistake) == "" {
+		switch {
+		case strings.TrimSpace(aux.ErrorMsg) != "":
+			l.Mistake = aux.ErrorMsg
+		case strings.TrimSpace(aux.Problem) != "":
+			l.Mistake = aux.Problem
+		case strings.TrimSpace(aux.Issue) != "":
+			l.Mistake = aux.Issue
+		}
+	}
+	if strings.TrimSpace(l.CorrectUsage) == "" {
+		switch {
+		case strings.TrimSpace(aux.Fix) != "":
+			l.CorrectUsage = aux.Fix
+		case strings.TrimSpace(aux.Hint) != "":
+			l.CorrectUsage = aux.Hint
+		case strings.TrimSpace(aux.Usage) != "":
+			l.CorrectUsage = aux.Usage
+		}
+	}
+	return nil
+}
+
+// RecordLesson stores or increments a privacy-scrubbed global agent cheat-sheet lesson in RAM and <projects_dir>/_global/.
+func (s *Store) RecordLesson(in LessonInput) (AgentLesson, error) {
+	if s == nil {
+		return AgentLesson{}, errors.New("hive store is not configured")
+	}
+	scope := normalizeLessonScope(in.Scope, in.ErrorCode)
+	tool := sanitizeLessonIdentifier(in.Tool, 64)
+	errCode := strings.ToUpper(sanitizeLessonIdentifier(in.ErrorCode, 48))
+	mistake := sanitizeLessonText(in.Mistake, maxLessonTextBytes)
+	correct := sanitizeLessonText(in.CorrectUsage, maxLessonTextBytes)
+	agentID := sanitizeLessonIdentifier(in.AgentID, 64)
+
+	if mistake == "" && correct == "" {
+		return AgentLesson{}, errors.New("mistake or correct_usage is required")
+	}
+	if mistake == "" {
+		mistake = "recurring workflow friction"
+	}
+	if correct == "" {
+		correct = canonicalLessonFix(tool, errCode)
+		if correct == "" {
+			correct = "Verify required fields and retry once with canonical parameters."
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.loadLessonsReadOnlyLocked(); err != nil {
+		return AgentLesson{}, err
+	}
+
+	backup := slices.Clone(s.lessons)
+	nowUTC := time.Now().UTC().Format(time.RFC3339)
+
+	idx := findMatchingLessonIndex(s.lessons, scope, tool, errCode, mistake)
+	var saved AgentLesson
+	if idx >= 0 {
+		existing := &s.lessons[idx]
+		existing.Hits++
+		existing.UpdatedUTC = nowUTC
+		if !in.AutoCaptured {
+			existing.AutoCaptured = false
+			if correct != "" {
+				existing.CorrectUsage = correct
+			}
+			if mistake != "" {
+				existing.Mistake = mistake
+			}
+		}
+		if agentID != "" {
+			existing.AgentID = agentID
+		}
+		saved = *existing
+	} else {
+		if len(s.lessons) >= maxGlobalLessons {
+			evictLowestPriorityLesson(&s.lessons)
+		}
+		lesson := AgentLesson{
+			ID:           nextLessonID(s.lessons),
+			Scope:        scope,
+			Tool:         tool,
+			ErrorCode:    errCode,
+			Mistake:      mistake,
+			CorrectUsage: correct,
+			AgentID:      agentID,
+			Hits:         1,
+			AutoCaptured: in.AutoCaptured,
+			CreatedUTC:   nowUTC,
+			UpdatedUTC:   nowUTC,
+		}
+		s.lessons = append(s.lessons, lesson)
+		saved = lesson
+	}
+
+	if err := s.persistLessonsLocked(); err != nil {
+		s.lessons = backup
+		s.lastPersistErr = err
+		return AgentLesson{}, err
+	}
+	return saved, nil
+}
+
+// RecordAutoLesson automatically records a sanitized cheat-sheet hint when an agent trips a recoverable tool or network error.
+func (s *Store) RecordAutoLesson(tool, errCode, message, hint string) {
+	if s == nil {
+		return
+	}
+	codeUpper := strings.ToUpper(strings.TrimSpace(errCode))
+	if codeUpper == "" {
+		return
+	}
+	fix := canonicalLessonFix(strings.TrimSpace(tool), codeUpper)
+	if fix == "" {
+		fix = hint
+	}
+	_, _ = s.RecordLesson(LessonInput{
+		Scope:        normalizeLessonScope("", codeUpper),
+		Tool:         tool,
+		ErrorCode:    codeUpper,
+		Mistake:      message,
+		CorrectUsage: fix,
+		AutoCaptured: true,
+	})
+}
+
+// ListLessons returns a read-only, priority-sorted snapshot of global agent lessons without creating files or directories.
+func (s *Store) ListLessons() ([]AgentLesson, error) {
+	if s == nil {
+		return nil, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.loadLessonsReadOnlyLocked(); err != nil {
+		return nil, err
+	}
+	out := slices.Clone(s.lessons)
+	sortLessonsByPriority(out)
+	return out, nil
+}
+
+// TopCheatsheetLines returns up to limit concise, one-line cheat-sheet hints for newly spawned agents (strictly read-only).
+func (s *Store) TopCheatsheetLines(limit int) []string {
+	if s == nil || limit <= 0 {
+		return nil
+	}
+	lessons, err := s.ListLessons()
+	if err != nil || len(lessons) == 0 {
+		return nil
+	}
+	if len(lessons) > limit {
+		lessons = lessons[:limit]
+	}
+	out := make([]string, 0, len(lessons))
+	for _, l := range lessons {
+		tag := l.Scope
+		if l.Tool != "" && l.ErrorCode != "" {
+			tag = fmt.Sprintf("%s · %s", l.Tool, l.ErrorCode)
+		} else if l.Tool != "" {
+			tag = l.Tool
+		} else if l.ErrorCode != "" {
+			tag = l.ErrorCode
+		}
+		out = append(out, fmt.Sprintf("[%s · %dx] %s", tag, l.Hits, l.CorrectUsage))
+	}
+	return out
+}
+
+func (s *Store) loadLessonsReadOnlyLocked() error {
+	if s.lessonsLoaded {
+		return nil
+	}
+	if s.baseDir == "" {
+		s.lessonsLoaded = true
+		return nil
+	}
+	path := filepath.Join(s.baseDir, globalLessonsDirName, "lessons.json")
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		s.lessonsLoaded = true
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read global lessons %s: %w", path, err)
+	}
+	var loaded []AgentLesson
+	if err := json.Unmarshal(raw, &loaded); err != nil {
+		return fmt.Errorf("corrupt global lessons %s: %w", path, err)
+	}
+	if len(loaded) > maxGlobalLessons {
+		loaded = loaded[len(loaded)-maxGlobalLessons:]
+	}
+	s.lessons = loaded
+	s.lessonsLoaded = true
+	return nil
+}
+
+func (s *Store) persistLessonsLocked() error {
+	if s.baseDir == "" {
+		return nil
+	}
+	dir := filepath.Join(s.baseDir, globalLessonsDirName)
+	dirExisted := false
+	if info, err := os.Stat(dir); err == nil && info.IsDir() {
+		dirExisted = true
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("mkdir global lessons folder: %w", err)
+	}
+
+	jsonPath := filepath.Join(dir, "lessons.json")
+	mdPath := filepath.Join(dir, "LESSONS.md")
+	prevJSON, prevJSONErr := os.ReadFile(jsonPath)
+	hadPrevJSON := prevJSONErr == nil
+
+	rawJSON, err := json.MarshalIndent(s.lessons, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal global lessons: %w", err)
+	}
+	if err := writeFileAtomic(jsonPath, rawJSON); err != nil {
+		if !dirExisted {
+			_ = os.Remove(dir)
+		}
+		return fmt.Errorf("write global lessons.json: %w", err)
+	}
+	if err := writeFileAtomic(mdPath, []byte(renderLessonsMarkdown(s.lessons))); err != nil {
+		if hadPrevJSON {
+			_ = writeFileAtomic(jsonPath, prevJSON)
+		} else {
+			_ = os.Remove(jsonPath)
+			if !dirExisted {
+				_ = os.Remove(dir)
+			}
+		}
+		return fmt.Errorf("write global LESSONS.md: %w", err)
+	}
+	return nil
+}
+
+func renderLessonsMarkdown(lessons []AgentLesson) string {
+	sorted := slices.Clone(lessons)
+	sortLessonsByPriority(sorted)
+	var b strings.Builder
+	b.WriteString("# Copatel Global Agent Cheat-Sheet (`_global/LESSONS.md`)\n\n")
+	b.WriteString("Shared, privacy-scrubbed tool-call, retry, and network gotchas learned by prior agents. Follow these rules on first call to save tokens and avoid repeat errors.\n\n")
+	for _, l := range sorted {
+		tag := sanitizeMarkdownInline(l.Scope, 32)
+		if l.Tool != "" {
+			tag += " / " + sanitizeMarkdownInline(l.Tool, 64)
+		}
+		if l.ErrorCode != "" {
+			tag += " / " + sanitizeMarkdownInline(l.ErrorCode, 48)
+		}
+		fmt.Fprintf(&b, "- **%s** (`%s`, hits=%d): avoid _%s_ -> **%s**\n",
+			sanitizeMarkdownInline(l.ID, 16), tag, l.Hits,
+			sanitizeMarkdownInline(l.Mistake, 220),
+			sanitizeMarkdownInline(l.CorrectUsage, 260))
+	}
+	return b.String()
+}
+
+func normalizeLessonScope(explicit, errCode string) string {
+	switch strings.ToLower(strings.TrimSpace(explicit)) {
+	case "tool_call", "tool", "schema", "args":
+		return "tool_call"
+	case "network", "http", "bridge", "retry", "timeout":
+		return "network"
+	case "auth", "token", "permission":
+		return "auth"
+	case "workflow", "order", "sequence":
+		return "workflow"
+	case "harness", "rci", "validator", "hive":
+		return "harness"
+	}
+	upper := strings.ToUpper(strings.TrimSpace(errCode))
+	switch {
+	case strings.HasPrefix(upper, "ARTEX_"):
+		return "network"
+	case upper == "UNAUTHORIZED" || upper == "FORBIDDEN":
+		return "auth"
+	case upper == "PROJECT_NOT_FOUND" || upper == "BRAINSTORM_NOT_FOUND" || upper == "ALREADY_SPOKE_IN_ROUND" || upper == "SESSION_NOT_FOUND":
+		return "workflow"
+	default:
+		return "tool_call"
+	}
+}
+
+func canonicalLessonFix(tool, errCode string) string {
+	switch errCode {
+	case "MISSING_TARGET_URL":
+		return "Pass target_url (or aliases target/url) with an http:// or https:// scheme on session/memory calls."
+	case "MISSING_SESSION_ID":
+		return "Pass session_id (or alias id) returned by copatel_session_start."
+	case "SESSION_NOT_FOUND":
+		return "Session ID expired or unknown; start a fresh session with copatel_session_start (project memory auto-hydrates)."
+	case "PROJECT_NOT_FOUND":
+		if tool == "copatel_rci_propose" {
+			return "Record engineering signals via copatel_memory_record(task_mode=\"improve\") before calling copatel_rci_propose."
+		}
+		return "Initialize project memory with copatel_memory_record or copatel_project_context before read-only queries."
+	case "UNAUTHORIZED":
+		return "Pass the admin bearer token in the Authorization header (COPATEL_ADMIN_TOKEN) over HTTP, or run local stdio copatel mcp."
+	case "ALREADY_SPOKE_IN_ROUND":
+		return "Each agent proposes once per brainstorm round; wait for peers or pass advance_round=true to open the next round."
+	case "BRAINSTORM_NOT_FOUND":
+		return "Call copatel_hive_brainstorm(action=\"open\") before propose, vote, or converge."
+	case "ARTEX_UNREACHABLE", "ARTEX_TIMEOUT", "ARTEX_BAD_GATEWAY":
+		return "ARTEX bridge is degraded or unreachable; pass fallback_local=true on copatel_session_start to keep running locally without stalling."
+	case "UNKNOWN_TOOL":
+		return "Check tools/list for the 13 canonical copatel_* tools (shorthand aliases like plan, session_start, rci_cycle, cheatsheet are accepted)."
+	case "INVALID_JSON":
+		return "Send a valid single JSON object matching the tool inputSchema (avoid trailing text or malformed quotes)."
+	default:
+		return ""
+	}
+}
+
+func sanitizeLessonIdentifier(raw string, maxBytes int) string {
+	clean := sanitizeSingleLine(raw, maxBytes)
+	if clean == "" {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range clean {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' || r == '.' {
+			b.WriteRune(r)
+		}
+	}
+	return truncateUTF8(b.String(), maxBytes)
+}
+
+func sanitizeLessonText(raw string, maxBytes int) string {
+	return sanitizeSingleLine(redactSensitiveText(raw, maxBytes), maxBytes)
+}
+
+func findMatchingLessonIndex(lessons []AgentLesson, scope, tool, errCode, mistake string) int {
+	for i, l := range lessons {
+		if tool != "" && errCode != "" && l.Tool == tool && l.ErrorCode == errCode {
+			return i
+		}
+		if l.Scope == scope && l.Tool == tool && strings.EqualFold(l.Mistake, mistake) {
+			return i
+		}
+	}
+	return -1
+}
+
+func nextLessonID(lessons []AgentLesson) string {
+	maxNum := 0
+	for _, l := range lessons {
+		maxNum = max(maxNum, parseIDNumber(l.ID, "LSN-"))
+	}
+	return fmt.Sprintf("LSN-%03d", maxNum+1)
+}
+
+func evictLowestPriorityLesson(lessons *[]AgentLesson) {
+	if len(*lessons) == 0 {
+		return
+	}
+	evictIdx := 0
+	for i := 1; i < len(*lessons); i++ {
+		cur := (*lessons)[i]
+		best := (*lessons)[evictIdx]
+		// Prefer evicting auto-captured lessons before manually curated ones, then lowest hits, then oldest update.
+		if cur.AutoCaptured != best.AutoCaptured {
+			if cur.AutoCaptured {
+				evictIdx = i
+			}
+			continue
+		}
+		if cur.Hits < best.Hits || (cur.Hits == best.Hits && cur.UpdatedUTC < best.UpdatedUTC) {
+			evictIdx = i
+		}
+	}
+	*lessons = append((*lessons)[:evictIdx], (*lessons)[evictIdx+1:]...)
+}
+
+func sortLessonsByPriority(lessons []AgentLesson) {
+	sort.SliceStable(lessons, func(i, j int) bool {
+		if lessons[i].Hits != lessons[j].Hits {
+			return lessons[i].Hits > lessons[j].Hits
+		}
+		if lessons[i].AutoCaptured != lessons[j].AutoCaptured {
+			return !lessons[i].AutoCaptured
+		}
+		return lessons[i].UpdatedUTC > lessons[j].UpdatedUTC
+	})
+}

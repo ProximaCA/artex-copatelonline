@@ -979,7 +979,7 @@ func (e *Engine) beginTxLocked(slug string) (*ProjectState, bool, func(), error)
 			if entries, readErr := os.ReadDir(e.baseDir); readErr == nil {
 				dirCount := 0
 				for _, ent := range entries {
-					if ent.IsDir() {
+					if ent.IsDir() && ent.Name() != "_global" {
 						dirCount++
 					}
 				}

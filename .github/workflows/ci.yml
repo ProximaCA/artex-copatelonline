@@ -36,6 +36,17 @@ jobs:
         with:
           version: v2.12.2
 
+      - name: deslop-please
+        run: |
+          VER="v0.2.0"
+          ART="deslop-please-x86_64-unknown-linux-musl-${VER}.tar.gz"
+          curl -fsSLO "https://github.com/deterministic-machines/deslop-please/releases/download/${VER}/${ART}"
+          curl -fsSLO "https://github.com/deterministic-machines/deslop-please/releases/download/${VER}/${ART}.sha256"
+          sha256sum -c "${ART}.sha256"
+          tar -xzf "${ART}" -C /tmp
+          /tmp/deslop-please --lang go
+          rm -f "${ART}" "${ART}.sha256" /tmp/deslop-please
+
       - name: build
         run: go build ./...
 

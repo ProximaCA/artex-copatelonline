@@ -5,11 +5,11 @@ description: Autonomous 3D Vulnerability Matrix, Persistent Project Memory, Medi
 
 # Copatel MatrixGuard Protocol
 
-When `copatel` MCP tools or CLI (`copatel`) are available, every solo agent and multi-agent swarm MUST follow these 7 operational rules:
+When `copatel` MCP tools or CLI (`copatel`) are available, every solo agent and multi-agent swarm MUST follow these 8 operational rules:
 
-1. **Hydrate Persistent Project Memory Before Acting (Never Start Blind)**
-   - Call `copatel_project_context` (or `copatel_session_start`, which auto-attaches `project_brief`) at the start of every task and whenever a new subagent spawns.
-   - Inherit `known_routes`, prior `low`/`medium` findings, pending `chain_candidates`, `open_leads`, and `<projects_dir>/<slug>/CONTEXT.md` instead of re-scanning from zero.
+1. **Hydrate Persistent Project Memory & Global Cheat-Sheets Before Acting (Never Start Blind)**
+   - Call `copatel_project_context` (or `copatel_session_start`, which auto-attaches `project_brief` + `global_cheatsheet`) at the start of every task and whenever a new subagent spawns.
+   - Inherit `known_routes`, prior `low`/`medium` findings, pending `chain_candidates`, `open_leads`, `<projects_dir>/<slug>/CONTEXT.md`, and `_global/LESSONS.md` instead of re-scanning or repeating prior tool-call mistakes.
 
 2. **Plan & Gate Wave-1 / Wave-2 Budgets**
    - Compute the regime via `copatel_plan` (`scarcity <= $15`, `balanced <= $100`, `abundance > $100`), route `M1/M2` surface checks to fast routine models, reserve Wave-2 flagship budget for `M3_LOGIC_CHAIN`, and authorize probes via `copatel_session_authorize`.
@@ -32,4 +32,8 @@ When `copatel` MCP tools or CLI (`copatel`) are available, every solo agent and 
 7. **Closed-Loop RCI Harness Evolution & Zero-Hallucination HTTP Evidence**
    - Mid-campaign (or whenever Wave-1 probes stall, chains queue up, or proofs are rejected), call `copatel_rci_cycle` (`copatel rci --project <slug>`): it diagnoses 6 harness bottlenecks, evolves `HarnessPolicy` EV/gate/elastic-M3 parameters, and feeds them directly into `copatel_session_authorize`.
    - Validate every candidate finding via `copatel_validate` (`0% FP`, `Goodhart = 1.00x`; include `baseline` `ControlSample` for differential BOLA/IDOR and `401/403 -> 200/204` state-mutation proofs). Report only findings where `accepted == true`.
-   - When running in `task_mode: "improve"` (or discovering a major reusable architectural upgrade for Copatel itself), call `copatel_rci_propose`: if `eligible == true`, ask your human user for explicit permission to submit the anonymized RCI² PR/Issue upstream to `ProximaCA/artex-copatelonline`.
+   - When running in `task_mode: "improve"` (or discovering a major reusable architectural upgrade for Copatel itself), call `copatel_rci_propose`: if `eligible == true`, kindly ask your human user for explicit permission to submit the anonymized RCI² PR/Issue upstream to `ProximaCA/artex-copatelonline`.
+
+8. **Polite Self-Healing Cheat-Sheet & Zero-Slop Stewardship (`copatel_lesson_record`)**
+   - If you stumble on a tool-call schema mismatch, retry loop, auth quirk, or network/bridge edge case, please leave a crisp, secret-free one-line tip via `copatel_lesson_record` (`copatel lessons --action record`) so every newly spawned agent succeeds on the first try and saves tokens.
+   - Before contributing any code fix to Copatel itself, keep architectural debt at zero (`deslop-please --lang go`, `golangci-lint run`, `go test -race -count=2 ./...`, and `spec/vectors.json` conformance).

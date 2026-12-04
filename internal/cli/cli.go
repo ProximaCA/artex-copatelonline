@@ -75,6 +75,8 @@ func dispatchCLI(args []string, version string, stdin io.Reader, stdout, stderr 
 		return runHive(args[1:], stdout, stderr)
 	case "rci":
 		return runRCI(args[1:], stdout, stderr)
+	case "lessons":
+		return runLessons(args[1:], stdout, stderr)
 	case "version":
 		_, _ = fmt.Fprintf(stdout, "artex-copatelonline %s\n", version)
 		return nil
@@ -82,12 +84,12 @@ func dispatchCLI(args []string, version string, stdin io.Reader, stdout, stderr 
 		printUsage(stdout, version)
 		return nil
 	default:
-		return fmt.Errorf("unknown subcommand %q (expected serve, mcp, plan, validate, hive, rci, skill, stats, version, or help)", args[0])
+		return fmt.Errorf("unknown subcommand %q (expected serve, mcp, plan, validate, hive, rci, lessons, skill, stats, version, or help)", args[0])
 	}
 }
 
 func printUsage(w io.Writer, version string) {
-	_, _ = fmt.Fprintf(w, "copatel %s — adaptive 3D-matrix swarm orchestrator & MCP server\n\nUsage:\n  copatel [serve|mcp|plan|validate|hive|rci|skill|stats|version|help] [flags]\n", version)
+	_, _ = fmt.Fprintf(w, "copatel %s — adaptive 3D-matrix swarm orchestrator & MCP server\n\nUsage:\n  copatel [serve|mcp|plan|validate|hive|rci|lessons|skill|stats|version|help] [flags]\n", version)
 }
 
 func runServe(args []string, version string, stdout, stderr io.Writer) error {
@@ -611,6 +613,136 @@ func runRCI(args []string, stdout, stderr io.Writer) error {
 		return nil
 	default:
 		return fmt.Errorf("invalid --action %q (expected cycle, diagnose, status, or reset)", *action)
+	}
+}
+
+func runLessons(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("lessons", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	projectsDir := fs.String("projects-dir", envOrDefault("COPATEL_PROJECTS_DIR", "data/projects"), "directory containing persistent project memory and _global lessons")
+	action := fs.String("action", "list", "lessons operation: list | record")
+	scope := fs.String("scope", "", "lesson scope: tool_call | network | auth | workflow | harness")
+	toolName := fs.String("tool", "", "affected MCP tool or CLI subcommand")
+	errCode := fs.String("code", "", "optional standardized error code")
+	mistake := fs.String("mistake", "", "mistake or retry trap encountered")
+	fix := fs.String("fix", "", "concise correct usage for future agents")
+	agentID := fs.String("agent", "", "optional agent identifier")
+	asJSON := fs.Bool("json", false, "output lessons as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	_, envExplicit := os.LookupEnv("COPATEL_PROJECTS_DIR")
+	flagExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "projects-dir" {
+			flagExplicit = true
+		}
+	})
+
+	act := strings.ToLower(strings.TrimSpace(*action))
+	if act == "" {
+		act = "list"
+	}
+	if act == "list" && (strings.TrimSpace(*mistake) != "" || strings.TrimSpace(*fix) != "") {
+		act = "record"
+	}
+
+	resolveReadDir := func() string {
+		if flagExplicit || envExplicit {
+			return strings.TrimSpace(*projectsDir)
+		}
+		for _, cand := range []string{"data/projects", ".copatel/projects"} {
+			if _, err := os.Stat(filepath.Join(cand, "_global", "lessons.json")); err == nil {
+				return cand
+			}
+		}
+		for _, cand := range []string{"data/projects", ".copatel/projects"} {
+			if info, err := os.Stat(cand); err == nil && info.IsDir() {
+				return cand
+			}
+		}
+		return ""
+	}
+
+	switch act {
+	case "list":
+		dir := resolveReadDir()
+		if dir == "" {
+			if *asJSON {
+				_, _ = io.WriteString(stdout, "[]\n")
+				return nil
+			}
+			_, _ = io.WriteString(stdout, "No global agent cheat-sheet lessons recorded yet.\n")
+			return nil
+		}
+		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+			if *asJSON {
+				_, _ = io.WriteString(stdout, "[]\n")
+				return nil
+			}
+			_, _ = io.WriteString(stdout, "No global agent cheat-sheet lessons recorded yet.\n")
+			return nil
+		}
+		store, err := hive.NewStore(dir)
+		if err != nil {
+			return err
+		}
+		lessons, err := store.ListLessons()
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(lessons)
+		}
+		if len(lessons) == 0 {
+			_, _ = io.WriteString(stdout, "No global agent cheat-sheet lessons recorded yet.\n")
+			return nil
+		}
+		for _, line := range store.TopCheatsheetLines(len(lessons)) {
+			_, _ = fmt.Fprintf(stdout, "  - %s\n", line)
+		}
+		return nil
+
+	case "record":
+		dir := strings.TrimSpace(*projectsDir)
+		if !flagExplicit && !envExplicit {
+			if existing := resolveReadDir(); existing != "" {
+				dir = existing
+			} else {
+				dir = ".copatel/projects"
+			}
+		}
+		if dir == "" {
+			return errors.New("lessons record requires a non-empty --projects-dir")
+		}
+		store, err := hive.NewStore(dir)
+		if err != nil {
+			return err
+		}
+		saved, err := store.RecordLesson(hive.LessonInput{
+			Scope:        *scope,
+			Tool:         *toolName,
+			ErrorCode:    *errCode,
+			Mistake:      *mistake,
+			CorrectUsage: *fix,
+			AgentID:      *agentID,
+		})
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			return enc.Encode(saved)
+		}
+		_, _ = fmt.Fprintf(stdout, "Recorded %s (%s, hits=%d): %s\n", saved.ID, saved.Scope, saved.Hits, saved.CorrectUsage)
+		return nil
+
+	default:
+		return fmt.Errorf("invalid --action %q (expected list or record)", *action)
 	}
 }
 

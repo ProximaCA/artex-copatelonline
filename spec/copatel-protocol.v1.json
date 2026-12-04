@@ -1,0 +1,60 @@
+{
+  "spec_version": "copatel-protocol/1.0",
+  "reference_implementation": "https://github.com/ProximaCA/artex-copatelonline",
+  "reference_release": "v2.7.0",
+  "empirical_benchmark": "https://github.com/ProximaCA/cyber-matrix-bench",
+  "design_principles": [
+    "single-static-binary-zero-deps",
+    "deep-modules-narrow-interfaces",
+    "language-agnostic-mcp-and-json-cli",
+    "zero-false-positive-http-evidence",
+    "closed-loop-rci-harness-evolution",
+    "self-healing-global-agent-cheatsheets"
+  ],
+  "architecture_dag": [
+    "internal/apperr",
+    "internal/version",
+    "internal/planner",
+    "internal/validator",
+    "internal/hive",
+    "internal/rci",
+    "internal/mcp",
+    "internal/server",
+    "internal/cli"
+  ],
+  "transports": {
+    "mcp_stdio": "copatel mcp",
+    "mcp_http": "POST /mcp (JSON-RPC 2.0 Streamable HTTP)",
+    "cli_json": "copatel <plan|validate|hive|rci|lessons|stats> --json",
+    "rest_http": "/api/v1/*"
+  },
+  "mcp_tools": [
+    {"name": "copatel_project_context", "aliases": ["project_context", "memory_load", "project_memory", "load_context"]},
+    {"name": "copatel_plan", "aliases": ["plan", "matrix_plan", "copatel_matrix_plan"]},
+    {"name": "copatel_session_start", "aliases": ["session_start", "start_session", "session_create"]},
+    {"name": "copatel_session_authorize", "aliases": ["session_authorize", "authorize", "authorize_probe"]},
+    {"name": "copatel_session_status", "aliases": ["session_status", "status", "get_session_status"]},
+    {"name": "copatel_memory_record", "aliases": ["memory_record", "record_finding", "add_finding", "resolve_lead"]},
+    {"name": "copatel_hive_brainstorm", "aliases": ["hive_brainstorm", "brainstorm", "task_bar", "bar_brainstorm"]},
+    {"name": "copatel_rci_cycle", "aliases": ["rci_cycle", "rci_harness", "rci_diagnose", "rci_evolve", "harness_rci"]},
+    {"name": "copatel_finish_check", "aliases": ["finish_check", "can_stop", "session_finish_check", "completion_gate"]},
+    {"name": "copatel_validate", "aliases": ["validate", "validate_evidence"]},
+    {"name": "copatel_lesson_record", "aliases": ["lesson_record", "record_lesson", "cheatsheet", "gotcha", "agent_lessons", "lessons"]},
+    {"name": "copatel_rci_propose", "aliases": ["rci_propose", "propose_upgrade", "rci_bundle"]},
+    {"name": "copatel_profiles", "aliases": ["profiles", "list_profiles"]}
+  ],
+  "regimes": {
+    "scarcity": {"max_budget_usd": 15.0, "wave1_share": 0.20, "wave1_max_item_usd": 0.75, "marginal_ev_floor_usd": 5000.0},
+    "balanced": {"max_budget_usd": 100.0, "wave1_share": 0.33, "wave1_max_item_usd": 3.50, "marginal_ev_floor_usd": 1000.0},
+    "abundance": {"min_budget_usd_exclusive": 100.0, "wave1_share": 0.45, "marginal_ev_floor_usd": 250.0}
+  },
+  "rci_bottlenecks": [
+    "wave1_noise_saturation",
+    "unverified_chain_backlog",
+    "sibling_lead_starvation",
+    "proof_fidelity_gap",
+    "m3_circuit_friction",
+    "consensus_drift"
+  ],
+  "conformance_vectors": "spec/vectors.json"
+}

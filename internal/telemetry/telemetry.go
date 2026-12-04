@@ -136,8 +136,13 @@ func newTracker(filePath string, readOnly bool) (*Tracker, error) {
 		}
 	}
 
+	writePath := ""
+	if !readOnly {
+		writePath = cleanPath
+	}
 	tp := strings.ToLower(strings.TrimSpace(os.Getenv("COPATEL_TRUST_PROXY")))
 	t := &Tracker{
+		filePath:   writePath,
 		salt:       salt,
 		trustProxy: tp == "1" || tp == "true" || tp == "yes",
 		uniqueAll:  make(map[string]struct{}),
@@ -145,9 +150,6 @@ func newTracker(filePath string, readOnly bool) (*Tracker, error) {
 		byEvent:    make(map[string]int64),
 		byDetail:   make(map[string]int64),
 		byDay:      make(map[string]*daySet),
-	}
-	if !readOnly {
-		t.filePath = cleanPath
 	}
 
 	if cleanPath != "" {

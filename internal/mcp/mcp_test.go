@@ -529,4 +529,23 @@ func TestAliasesStandardizedErrorsAndDegradedSessionStatus(t *testing.T) {
 			t.Fatalf("expected SESSION_NOT_FOUND on %s with unknown session_id, got %s", toolName, string(evictedRaw))
 		}
 	}
+
+	// 7. Auto-captured global lessons from errors + explicit copatel_lesson_record hydrate into newly spawned agents!
+	lessonsList := callTool(hiveMCP, "cheatsheet", `{"action":"list"}`)
+	if lessonsList.IsError {
+		t.Fatalf("cheatsheet list failed: %+v", lessonsList)
+	}
+	lessonsRaw, _ := json.Marshal(lessonsList.StructuredContent)
+	if !strings.Contains(string(lessonsRaw), "SESSION_NOT_FOUND") {
+		t.Fatalf("expected auto-captured SESSION_NOT_FOUND lesson in global cheatsheet, got %s", string(lessonsRaw))
+	}
+	recLesson := callTool(hiveMCP, "record_lesson", `{"scope":"network","tool":"copatel_session_start","error":"ARTEX timeout on remote bridge","fix":"Set fallback_local=true when bridged ARTEX is unreachable."}`)
+	if recLesson.IsError {
+		t.Fatalf("record_lesson failed: %+v", recLesson)
+	}
+	freshAgent := callTool(hiveMCP, "session_start", `{"target":"https://brand-new-agent.example.com","budget":20}`)
+	freshRaw, _ := json.Marshal(freshAgent.StructuredContent)
+	if !strings.Contains(string(freshRaw), `"global_cheatsheet"`) || !strings.Contains(string(freshRaw), "fallback_local=true") {
+		t.Fatalf("expected newly spawned agent session_start brief to contain global_cheatsheet, got %s", string(freshRaw))
+	}
 }

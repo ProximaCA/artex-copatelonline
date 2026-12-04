@@ -611,4 +611,32 @@ func TestProjectMemoryAuthFailClosedAndNoPathDisclosure(t *testing.T) {
 			t.Fatalf("expected SESSION_NOT_FOUND code on %s, got %s", ep, string(missBytes))
 		}
 	}
+
+	// 8. Global agent lessons REST endpoints enforce fail-closed auth and persist sanitized lessons.
+	unauthLessonsResp, err := http.Get(authTS.URL + "/api/v1/lessons")
+	if err != nil || unauthLessonsResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on unauthenticated GET /api/v1/lessons, got %v (err=%v)", unauthLessonsResp, err)
+	}
+	_ = unauthLessonsResp.Body.Close()
+
+	postLessonReq, _ := http.NewRequest(http.MethodPost, authTS.URL+"/api/v1/lessons", strings.NewReader(`{"scope":"workflow","tool":"copatel_rci_propose","code":"PROJECT_NOT_FOUND","problem":"called before memory_record","fix":"Record improvement signals first."}`))
+	postLessonReq.Header.Set("Content-Type", "application/json")
+	postLessonReq.Header.Set("Authorization", "Bearer proj-secret")
+	postLessonResp, err := http.DefaultClient.Do(postLessonReq)
+	if err != nil || postLessonResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on authenticated POST /api/v1/lessons, got %v (err=%v)", postLessonResp, err)
+	}
+	_ = postLessonResp.Body.Close()
+
+	getLessonsReq, _ := http.NewRequest(http.MethodGet, authTS.URL+"/api/v1/lessons", nil)
+	getLessonsReq.Header.Set("Authorization", "Bearer proj-secret")
+	getLessonsResp, err := http.DefaultClient.Do(getLessonsReq)
+	if err != nil || getLessonsResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on authenticated GET /api/v1/lessons, got %v (err=%v)", getLessonsResp, err)
+	}
+	lessonsBytes, _ := io.ReadAll(getLessonsResp.Body)
+	_ = getLessonsResp.Body.Close()
+	if !strings.Contains(string(lessonsBytes), "LSN-001") || strings.Contains(string(lessonsBytes), projDir) {
+		t.Fatalf("expected LSN-001 without projDir leak, got %s", string(lessonsBytes))
+	}
 }

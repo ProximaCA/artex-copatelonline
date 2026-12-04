@@ -32,8 +32,9 @@ An open-source, clean-room orchestrator and companion launcher for [ARTEX](https
 | **1. Agent Lego Setup Guide (`AGENTS.md`)** | [AGENTS.md](https://github.com/ProximaCA/artex-copatelonline/blob/main/AGENTS.md) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/AGENTS.md` |
 | **2. Autonomous 2-Wave Skill (`SKILL.md`)** | [skills/copatel-matrix-guard/SKILL.md](https://github.com/ProximaCA/artex-copatelonline/blob/main/skills/copatel-matrix-guard/SKILL.md) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/skills/copatel-matrix-guard/SKILL.md` |
 | **3. Drop-in MCP Manifest (`.mcp.json`)** | [.mcp.json](https://github.com/ProximaCA/artex-copatelonline/blob/main/.mcp.json) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/.mcp.json` |
-| **4. Prebuilt Static Binaries (`v2.6.0`)** | [Releases (`darwin`/`linux`/`windows`)](https://github.com/ProximaCA/artex-copatelonline/releases/latest) | `go install github.com/ProximaCA/artex-copatelonline/cmd/copatel@latest` |
-| **5. Empirical Simulation & Datasets** | [ProximaCA/cyber-matrix-bench](https://github.com/ProximaCA/cyber-matrix-bench) | `https://raw.githubusercontent.com/ProximaCA/cyber-matrix-bench/main/results/swarm_1000_study.json` |
+| **4. Prebuilt Static Binaries (`v2.7.0`)** | [Releases (`darwin`/`linux`/`windows`)](https://github.com/ProximaCA/artex-copatelonline/releases/latest) | `go install github.com/ProximaCA/artex-copatelonline/cmd/copatel@latest` |
+| **5. Open Protocol & Conformance (`v1.0`)** | [spec/copatel-protocol.v1.json](https://github.com/ProximaCA/artex-copatelonline/blob/main/spec/copatel-protocol.v1.json) · [CONTRIBUTING.md](https://github.com/ProximaCA/artex-copatelonline/blob/main/CONTRIBUTING.md) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/spec/vectors.json` |
+| **6. Empirical Simulation & Datasets** | [ProximaCA/cyber-matrix-bench](https://github.com/ProximaCA/cyber-matrix-bench) | `https://raw.githubusercontent.com/ProximaCA/cyber-matrix-bench/main/results/swarm_1000_study.json` |
 
 ### Agent TL;DR — 30-Second Plug-in & Execution Loop
 
@@ -48,12 +49,12 @@ claude mcp add copatel -- copatel mcp
 copatel skill --out ./skills/copatel-matrix-guard/SKILL.md
 ```
 
-**Mandatory MCP Tool & Colony Hive Protocol for Agents (12 Tools):**
-1. **Context Hydration (`copatel_project_context` / `copatel_session_start`)** — Load persistent per-target memory (`<projects_dir>/<slug>/memory.json` + `CONTEXT.md`) and bee/ant colony roles (`scout`, `forager`, `alchemist`, `critic`, `guard`) so newly spawned agents never start blind.
+**Mandatory MCP Tool & Colony Hive Protocol for Agents (13 Tools):**
+1. **Context & Global Cheat-Sheet Hydration (`copatel_project_context` / `copatel_session_start`)** — Load persistent per-target memory (`<projects_dir>/<slug>/memory.json` + `CONTEXT.md`), colony roles (`scout`, `forager`, `alchemist`, `critic`, `guard`), and `global_cheatsheet` (`_global/LESSONS.md`) so newly spawned agents never start blind or repeat tool-call mistakes.
 2. **Plan & Budget Gate (`copatel_plan` -> `copatel_session_authorize`)** — Compute `regime` (`scarcity` / `balanced` / `abundance`), gate every probe with live memory/RCI modulation, and poll non-blocking `copatel_session_status`.
 3. **Self-Improvement & Red Chain Synthesis (`copatel_memory_record`)** — Record every discovered endpoint or source-code bottleneck (`task_mode: "security" | "improve"`); Copatel automatically generates **BOLA & version sibling leads** (`LEAD-xxx`) and composes accumulated `low + medium` findings into **2/3-hop Wave-2 `critical` chain candidates** (`CHAIN-xxx`).
 4. **Colony "Bar Brainstorm" & Closed-Loop RCI Harness (`copatel_hive_brainstorm` + `copatel_rci_cycle`)** — Seat up to `10–64` agents around a turn-based brainstorm table (`open` -> `propose` -> `vote` -> `converge`), and run `copatel_rci_cycle` (`copatel rci`) to auto-diagnose 6 harness bottlenecks and evolve EV/cooldown/elastic-M3 policies mid-campaign.
-5. **Differential Proof, Anti-Early-Stop & RCI² Community Loop (`copatel_validate` + `copatel_finish_check` + `copatel_rci_propose`)** — Verify concrete & differential `baseline` proof (`accepted: true`, `0% FP`), never stop early while `can_stop == false`, and when a major reusable plugin upgrade is discovered (`eligible: true`), ask the user's permission to submit an anonymized RCI² PR/Issue upstream.
+5. **Polite Self-Healing Cheat-Sheet, Differential Proof & RCI² (`copatel_lesson_record` + `copatel_validate` + `copatel_finish_check` + `copatel_rci_propose`)** — Record any tool/network gotcha via `copatel_lesson_record` to save tokens for future agents, verify concrete & differential `baseline` proof (`accepted: true`, `0% FP`), never stop early while `can_stop == false`, and kindly ask your human operator before submitting an anonymized RCI² PR/Issue upstream (see [CONTRIBUTING.md](./CONTRIBUTING.md)).
 
 ---
 
@@ -149,7 +150,7 @@ copatel stats --telemetry-file data/telemetry.jsonl
 ## 4. CLI Usage & HTTP / MCP Endpoints
 
 ```
-copatel [serve|mcp|plan|validate|hive|rci|skill|stats|version|help] [flags]
+copatel [serve|mcp|plan|validate|hive|rci|lessons|skill|stats|version|help] [flags]
 
   serve (default)
     -host string            interface address to bind (default "127.0.0.1")
@@ -183,6 +184,16 @@ copatel [serve|mcp|plan|validate|hive|rci|skill|stats|version|help] [flags]
     -auto-brainstorm        post synthesized RCI hypothesis to colony brainstorm board
     -export-rci2            attach anonymized RCI² upstream bundle preview
     -json                   output RCI report or state as JSON
+
+  lessons
+    -projects-dir string    persistent project memory & _global lessons directory (default "data/projects", env COPATEL_PROJECTS_DIR)
+    -action string          lessons operation: list | record (default "list")
+    -scope string           tool_call | network | auth | workflow | harness
+    -tool string            affected MCP tool or CLI subcommand
+    -code string            optional standardized error code
+    -mistake string         mistake or retry trap encountered
+    -fix string             concise correct usage for future agents
+    -json                   output global lessons as JSON
 ```
 
 | Endpoint | Method | Purpose |
@@ -208,6 +219,7 @@ copatel [serve|mcp|plan|validate|hive|rci|skill|stats|version|help] [flags]
 | `/api/v1/projects/rci` | `POST` | Export anonymized, consent-gated RCI² upstream upgrade proposal bundle (Bearer-protected) |
 | `/api/v1/projects/rci/cycle` | `POST` | Run RCI vulnerability-harness cycle, diagnosis, status, or reset (Bearer-protected) |
 | `/api/v1/projects/{slug}/rci` | `GET` | Inspect persisted RCI evolution history and active `HarnessPolicy` (Bearer-protected) |
+| `/api/v1/lessons` | `GET`, `POST` | List or record privacy-scrubbed global agent cheat-sheet lessons (Bearer-protected) |
 
 ## Build & Self-Host
 

@@ -706,7 +706,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		plan := planner.Compute(req, s.fetchPool(ctx))
 		var res bridge.LaunchResult
 		if s.cfg.Bridge != nil && s.cfg.Bridge.Enabled() {
-			if httpReq != nil && s.cfg.AdminAuth != nil && !s.cfg.AdminAuth(httpReq) {
+			if httpReq != nil && (s.cfg.AdminAuth == nil || !s.cfg.AdminAuth(httpReq)) {
 				return errTool("admin token required to dispatch tasks to bridged ARTEX server")
 			}
 			taskID, err := s.cfg.Bridge.DispatchTask(ctx, req.Name, req, plan)

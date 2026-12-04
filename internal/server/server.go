@@ -110,7 +110,7 @@ func NewWithOptions(opts Options) *Engine {
 		Telemetry:    opts.Telemetry,
 		BindHost:     opts.BindHost,
 		AllowedHosts: opts.AllowedHosts,
-		AdminAuth:    eng.authorizedAdmin,
+		AdminAuth:    eng.authorizedBridgeDispatch,
 	})
 	return eng
 }
@@ -246,6 +246,13 @@ func (e *Engine) authorizedAdmin(r *http.Request) bool {
 	return subtle.ConstantTimeCompare(candidateDigest[:], expectedDigest[:]) == 1
 }
 
+func (e *Engine) authorizedBridgeDispatch(r *http.Request) bool {
+	if e.adminToken == "" {
+		return false
+	}
+	return e.authorizedAdmin(r)
+}
+
 func (e *Engine) handleProfiles(w http.ResponseWriter, r *http.Request) {
 	profiles, err := e.artex.FetchProfiles(r.Context())
 	if err != nil {
@@ -303,7 +310,7 @@ func (e *Engine) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		writeError(w, code, msg)
 		return
 	}
-	if e.artex.Enabled() && !e.authorizedAdmin(r) {
+	if e.artex.Enabled() && !e.authorizedBridgeDispatch(r) {
 		writeError(w, http.StatusUnauthorized, "admin token required to dispatch tasks to bridged ARTEX server")
 		return
 	}

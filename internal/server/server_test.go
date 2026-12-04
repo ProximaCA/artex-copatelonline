@@ -123,4 +123,42 @@ func TestServerUIPlanMCPTelemetryAndAdminAuth(t *testing.T) {
 		t.Fatalf("expected 200 for allowlisted reverse-proxy Host, got %v", proxyResp)
 	}
 	_ = proxyResp.Body.Close()
+
+	// 6. Bridged ARTEX dispatch fails closed when AdminToken is unset (both /api/v1/launch and HTTP /mcp).
+	artexStub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/llm/profiles" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"profiles": []any{}})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": "42"})
+	}))
+	defer artexStub.Close()
+
+	bridgedNoAdmin := NewWithOptions(Options{
+		AdminToken: "",
+		Bridge:     bridge.NewClient(artexStub.URL, "artex-jwt"),
+	})
+	bridgedTS := httptest.NewServer(bridgedNoAdmin.Handler())
+	defer bridgedTS.Close()
+
+	launchNoAdmin, err := http.Post(bridgedTS.URL+"/api/v1/launch", "application/json", strings.NewReader(`{"target_url":"https://corp.example.com","budget_usd":12}`))
+	if err != nil || launchNoAdmin.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 fail-closed on bridged /api/v1/launch when AdminToken is empty, got %v", launchNoAdmin)
+	}
+	_ = launchNoAdmin.Body.Close()
+
+	mcpBridgeResp, err := http.Post(bridgedTS.URL+"/mcp", "application/json", strings.NewReader(mcpStart))
+	if err != nil || mcpBridgeResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 JSON-RPC tool error on bridged /mcp without AdminToken, got %v", mcpBridgeResp)
+	}
+	var mcpErrCheck struct {
+		Result struct {
+			IsError bool `json:"isError"`
+		} `json:"result"`
+	}
+	_ = json.NewDecoder(mcpBridgeResp.Body).Decode(&mcpErrCheck)
+	_ = mcpBridgeResp.Body.Close()
+	if !mcpErrCheck.Result.IsError {
+		t.Fatalf("expected isError=true on bridged copatel_session_start when AdminToken is empty")
+	}
 }

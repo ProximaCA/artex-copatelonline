@@ -118,17 +118,26 @@ func (c *Client) DispatchTask(ctx context.Context, name string, req planner.Plan
 		return "", errors.New("artex bridge is not configured")
 	}
 
-	host := req.TargetURL
-	if parsed, err := url.Parse(req.TargetURL); err == nil && parsed.Host != "" {
-		host = parsed.Host
+	cleanTarget := strings.TrimSpace(req.TargetURL)
+	if strings.ContainsAny(req.TargetURL, "\r\n") {
+		return "", errors.New("target_url must be a valid http or https URL")
 	}
-	if strings.TrimSpace(name) == "" {
+	parsedTarget, err := url.Parse(cleanTarget)
+	if err != nil || (parsedTarget.Scheme != "http" && parsedTarget.Scheme != "https") || parsedTarget.Host == "" {
+		return "", errors.New("target_url must be a valid http or https URL")
+	}
+
+	host := parsedTarget.Host
+	name = singleLineText(name)
+	if name == "" {
 		name = "Copatel · " + host
 	}
+	cleanDesc := strings.TrimSpace(req.Description)
+	cleanFocus := singleLineText(cleanDesc)
 
 	goalContract := fmt.Sprintf(
 		"[Copatel Matrix Contract]\nTarget: %s\nRegime: %s | Workers: %d/%d | Budget: $%.2f (%d tokens)\nWave1 Cap: $%.2f (gate <= $%.2f) | Wave2 Reserve: $%.2f | Layers: %s\nRouting: routine=%s | flagship=%s\nFocus: %s",
-		req.TargetURL,
+		parsedTarget.String(),
 		plan.Regime,
 		plan.RecommendedWorkers,
 		plan.MaxWorkersCap,
@@ -140,12 +149,12 @@ func (c *Client) DispatchTask(ctx context.Context, name string, req planner.Plan
 		strings.Join(plan.ActiveLayers, ", "),
 		plan.RoutineModel,
 		plan.FlagshipModel,
-		strings.TrimSpace(req.Description),
+		cleanFocus,
 	)
 
 	payload := map[string]any{
 		"name":              name,
-		"description":       strings.TrimSpace(req.Description),
+		"description":       cleanDesc,
 		"goal":              goalContract,
 		"seed_first_intent": true,
 		"coverage_enabled":  true,
@@ -209,4 +218,9 @@ func (c *Client) attachAuth(req *http.Request) {
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
+}
+
+func singleLineText(s string) string {
+	replaced := strings.NewReplacer("\r", " ", "\n", " ").Replace(strings.TrimSpace(s))
+	return strings.Join(strings.Fields(replaced), " ")
 }

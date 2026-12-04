@@ -52,6 +52,11 @@ func TestStdioAndStreamableHTTPMCPFullLifecycle(t *testing.T) {
 	if !strings.Contains(lines[2], `"abundance"`) {
 		t.Fatalf("expected abundance plan in tool call response, got %s", lines[2])
 	}
+	for _, wantProp := range []string{`"project_id"`, `"route"`, `"path"`, `"title"`, `"proposal"`} {
+		if !strings.Contains(lines[1], wantProp) {
+			t.Fatalf("expected tools/list inputSchema to declare alias property %s, got %s", wantProp, lines[1])
+		}
+	}
 
 	// 2. Test Content-Length LSP framing over stdio (both standard order and Content-Type preceding Content-Length).
 	pingBody := `{"jsonrpc":"2.0","id":99,"method":"ping"}`

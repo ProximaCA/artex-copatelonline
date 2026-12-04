@@ -495,4 +495,63 @@ func TestProjectMemoryAuthFailClosedAndNoPathDisclosure(t *testing.T) {
 	if len(dirEntries) != 1 {
 		t.Fatalf("expected only 1 recorded project directory on disk (no GET side effects), got %d", len(dirEntries))
 	}
+
+	// 5. REST /api/v1/projects/* resolves session_id/id and field aliases (route, title, proposal, ev) and ?workers= query param.
+	authLaunchReq, _ := http.NewRequest(http.MethodPost, authTS.URL+"/api/v1/launch", strings.NewReader(`{"url":"https://alias.example.com","project_id":"alias-proj","budget":30}`))
+	authLaunchReq.Header.Set("Content-Type", "application/json")
+	authLaunchReq.Header.Set("Authorization", "Bearer proj-secret")
+	authLaunchResp, err := http.DefaultClient.Do(authLaunchReq)
+	if err != nil || authLaunchResp.StatusCode != http.StatusCreated {
+		t.Fatalf("auth launch failed: %v", err)
+	}
+	var authLaunched bridge.LaunchResult
+	_ = json.NewDecoder(authLaunchResp.Body).Decode(&authLaunched)
+	_ = authLaunchResp.Body.Close()
+
+	aliasRecReq, _ := http.NewRequest(http.MethodPost, authTS.URL+"/api/v1/projects/record", strings.NewReader(`{"id":"`+authLaunched.SessionID+`","route":"/api/v1/orders","severity":"medium","title":"Order IDOR"}`))
+	aliasRecReq.Header.Set("Content-Type", "application/json")
+	aliasRecReq.Header.Set("Authorization", "Bearer proj-secret")
+	aliasRecResp, err := http.DefaultClient.Do(aliasRecReq)
+	if err != nil || aliasRecResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on REST /api/v1/projects/record with id+route+title aliases, got %v", aliasRecResp)
+	}
+	var aliasRecOut hive.RecordResult
+	_ = json.NewDecoder(aliasRecResp.Body).Decode(&aliasRecOut)
+	_ = aliasRecResp.Body.Close()
+	if aliasRecOut.RecordedFinding == nil || aliasRecOut.RecordedFinding.Endpoint != "/api/v1/orders" {
+		t.Fatalf("expected recorded finding via aliases, got %+v", aliasRecOut)
+	}
+
+	aliasBarOpen, _ := http.NewRequest(http.MethodPost, authTS.URL+"/api/v1/projects/brainstorm", strings.NewReader(`{"id":"`+authLaunched.SessionID+`","action":"open","participants":6}`))
+	aliasBarOpen.Header.Set("Content-Type", "application/json")
+	aliasBarOpen.Header.Set("Authorization", "Bearer proj-secret")
+	bOpenResp, err := http.DefaultClient.Do(aliasBarOpen)
+	if err != nil || bOpenResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on REST brainstorm open with id alias, got %v", bOpenResp)
+	}
+	_ = bOpenResp.Body.Close()
+
+	aliasBarProp, _ := http.NewRequest(http.MethodPost, authTS.URL+"/api/v1/projects/brainstorm", strings.NewReader(`{"id":"`+authLaunched.SessionID+`","action":"propose","proposal":"Test v2 orders","ev":50000}`))
+	aliasBarProp.Header.Set("Content-Type", "application/json")
+	aliasBarProp.Header.Set("Authorization", "Bearer proj-secret")
+	bPropResp, err := http.DefaultClient.Do(aliasBarProp)
+	if err != nil || bPropResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on REST brainstorm propose with id+proposal+ev aliases, got %v", bPropResp)
+	}
+	_ = bPropResp.Body.Close()
+
+	getProjReq, _ := http.NewRequest(http.MethodGet, authTS.URL+"/api/v1/projects/"+aliasRecOut.ProjectSlug+"?workers=6", nil)
+	getProjReq.Header.Set("Authorization", "Bearer proj-secret")
+	getProjResp, err := http.DefaultClient.Do(getProjReq)
+	if err != nil || getProjResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on GET /api/v1/projects/{slug}?workers=6, got %v", getProjResp)
+	}
+	var getProjBody struct {
+		ColonyRoles []hive.RoleAssignment `json:"colony_roles"`
+	}
+	_ = json.NewDecoder(getProjResp.Body).Decode(&getProjBody)
+	_ = getProjResp.Body.Close()
+	if len(getProjBody.ColonyRoles) != 6 {
+		t.Fatalf("expected 6 colony roles from ?workers=6, got %d", len(getProjBody.ColonyRoles))
+	}
 }

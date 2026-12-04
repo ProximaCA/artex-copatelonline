@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -549,6 +550,17 @@ func (e *Engine) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, dec)
 }
 
+func (e *Engine) resolveProjectTarget(targetURL, project, sessionID string) (string, string) {
+	cleanTarget := strings.TrimSpace(targetURL)
+	cleanProj := strings.TrimSpace(project)
+	if cleanTarget == "" && cleanProj == "" && strings.TrimSpace(sessionID) != "" {
+		if sess, ok := e.registry.Get(strings.TrimSpace(sessionID)); ok {
+			cleanTarget, cleanProj = sess.TargetProject()
+		}
+	}
+	return cleanTarget, cleanProj
+}
+
 func (e *Engine) handleProjectGet(w http.ResponseWriter, r *http.Request) {
 	if !e.authorizedProjectAccess(r) {
 		writeDetailError(w, http.StatusUnauthorized, apperr.FromHTTPGuard(http.StatusUnauthorized, "admin token required"))
@@ -556,6 +568,18 @@ func (e *Engine) handleProjectGet(w http.ResponseWriter, r *http.Request) {
 	}
 	slug := strings.TrimSpace(r.PathValue("slug"))
 	target := strings.TrimSpace(r.URL.Query().Get("target"))
+	if target == "" {
+		target = strings.TrimSpace(r.URL.Query().Get("url"))
+	}
+	workers := 10
+	if rawWorkers := strings.TrimSpace(r.URL.Query().Get("workers")); rawWorkers != "" {
+		parsedWorkers, err := strconv.Atoi(rawWorkers)
+		if err != nil || parsedWorkers < 1 {
+			writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, "workers must be a positive integer", "", false))
+			return
+		}
+		workers = parsedWorkers
+	}
 	pm, err := e.hive.LoadExisting(target, slug)
 	if err != nil {
 		if errors.Is(err, hive.ErrProjectNotFound) {
@@ -567,7 +591,7 @@ func (e *Engine) handleProjectGet(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"memory":       pm,
-		"colony_roles": hive.AssignColonyRoles(10),
+		"colony_roles": hive.AssignColonyRoles(workers),
 	})
 }
 
@@ -585,8 +609,9 @@ func (e *Engine) handleProjectRecord(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidJSON, "invalid JSON payload: "+err.Error(), "", false))
 		return
 	}
-	if strings.TrimSpace(in.TargetURL) == "" && strings.TrimSpace(in.Project) == "" {
-		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeMissingTargetURL, "target_url or project is required", "", false))
+	in.TargetURL, in.Project = e.resolveProjectTarget(in.TargetURL, in.Project, in.SessionID)
+	if in.TargetURL == "" && in.Project == "" {
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeMissingTargetURL, "session_id, target_url, or project is required", "", false))
 		return
 	}
 	res, err := e.hive.Record(in)
@@ -608,21 +633,36 @@ func (e *Engine) handleProjectFinishCheck(w http.ResponseWriter, r *http.Request
 	}
 	var req struct {
 		Project   string `json:"project"`
+		ProjectID string `json:"project_id"`
 		TargetURL string `json:"target_url"`
+		Target    string `json:"target"`
+		URL       string `json:"url"`
 		SessionID string `json:"session_id"`
+		ID        string `json:"id"`
 	}
 	if err := decodeBoundedJSON(w, r, &req); err != nil {
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidJSON, "invalid JSON payload: "+err.Error(), "", false))
 		return
 	}
-	targetURL := strings.TrimSpace(req.TargetURL)
-	proj := strings.TrimSpace(req.Project)
+	sid := strings.TrimSpace(req.SessionID)
+	if sid == "" {
+		sid = strings.TrimSpace(req.ID)
+	}
+	rawTarget := strings.TrimSpace(req.TargetURL)
+	if rawTarget == "" {
+		rawTarget = strings.TrimSpace(req.Target)
+	}
+	if rawTarget == "" {
+		rawTarget = strings.TrimSpace(req.URL)
+	}
+	rawProj := strings.TrimSpace(req.Project)
+	if rawProj == "" {
+		rawProj = strings.TrimSpace(req.ProjectID)
+	}
+	targetURL, proj := e.resolveProjectTarget(rawTarget, rawProj, sid)
 	var budget hive.SessionBudgetState
-	if sid := strings.TrimSpace(req.SessionID); sid != "" {
+	if sid != "" {
 		if sess, ok := e.registry.Get(sid); ok {
-			if targetURL == "" && proj == "" {
-				targetURL, proj = sess.TargetProject()
-			}
 			snap := sess.Snapshot()
 			budget = hive.SessionBudgetState{
 				Attached:       true,
@@ -659,8 +699,9 @@ func (e *Engine) handleProjectBrainstorm(w http.ResponseWriter, r *http.Request)
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidJSON, "invalid JSON payload: "+err.Error(), "", false))
 		return
 	}
-	if strings.TrimSpace(in.TargetURL) == "" && strings.TrimSpace(in.Project) == "" {
-		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeMissingTargetURL, "target_url or project is required", "", false))
+	in.TargetURL, in.Project = e.resolveProjectTarget(in.TargetURL, in.Project, in.SessionID)
+	if in.TargetURL == "" && in.Project == "" {
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeMissingTargetURL, "session_id, target_url, or project is required", "", false))
 		return
 	}
 	bar, err := e.hive.Brainstorm(in)

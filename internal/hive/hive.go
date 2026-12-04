@@ -217,6 +217,7 @@ type RoleSummary struct {
 type RecordInput struct {
 	Project    string `json:"project"`
 	TargetURL  string `json:"target_url"`
+	SessionID  string `json:"session_id,omitempty"`
 	Endpoint   string `json:"endpoint"`
 	Severity   string `json:"severity"`
 	Category   string `json:"category"`
@@ -226,6 +227,50 @@ type RecordInput struct {
 	Verified   bool   `json:"verified"`
 	ResolveID  string `json:"resolve_id"`
 	Resolution string `json:"resolution"` // verified | ruled_out
+}
+
+// UnmarshalJSON decodes RecordInput while accepting common agent field aliases (project_id, target/url, id, route/path, title).
+func (r *RecordInput) UnmarshalJSON(data []byte) error {
+	type alias RecordInput
+	aux := struct {
+		*alias
+		ProjectID string `json:"project_id"`
+		Target    string `json:"target"`
+		URL       string `json:"url"`
+		ID        string `json:"id"`
+		Route     string `json:"route"`
+		Path      string `json:"path"`
+		Title     string `json:"title"`
+	}{
+		alias: (*alias)(r),
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if strings.TrimSpace(r.Project) == "" && strings.TrimSpace(aux.ProjectID) != "" {
+		r.Project = aux.ProjectID
+	}
+	if strings.TrimSpace(r.TargetURL) == "" {
+		if strings.TrimSpace(aux.Target) != "" {
+			r.TargetURL = aux.Target
+		} else if strings.TrimSpace(aux.URL) != "" {
+			r.TargetURL = aux.URL
+		}
+	}
+	if strings.TrimSpace(r.SessionID) == "" && strings.TrimSpace(aux.ID) != "" {
+		r.SessionID = aux.ID
+	}
+	if strings.TrimSpace(r.Endpoint) == "" {
+		if strings.TrimSpace(aux.Route) != "" {
+			r.Endpoint = aux.Route
+		} else if strings.TrimSpace(aux.Path) != "" {
+			r.Endpoint = aux.Path
+		}
+	}
+	if strings.TrimSpace(r.Summary) == "" && strings.TrimSpace(aux.Title) != "" {
+		r.Summary = aux.Title
+	}
+	return nil
 }
 
 // RecordResult reports the updated state and newly synthesized leads/chains after recording a signal.
@@ -263,6 +308,7 @@ type FinishVerdict struct {
 type BrainstormInput struct {
 	Project        string   `json:"project"`
 	TargetURL      string   `json:"target_url"`
+	SessionID      string   `json:"session_id,omitempty"`
 	Action         string   `json:"action"` // open | propose | vote | converge | status
 	BarID          string   `json:"bar_id"`
 	Topic          string   `json:"topic"`
@@ -278,6 +324,45 @@ type BrainstormInput struct {
 	ProposalID     string   `json:"proposal_id"`
 	Verdict        string   `json:"verdict"` // support | challenge
 	Note           string   `json:"note"`
+}
+
+// UnmarshalJSON decodes BrainstormInput while accepting common agent field aliases (project_id, target/url, id, proposal, ev).
+func (b *BrainstormInput) UnmarshalJSON(data []byte) error {
+	type alias BrainstormInput
+	aux := struct {
+		*alias
+		ProjectID string   `json:"project_id"`
+		Target    string   `json:"target"`
+		URL       string   `json:"url"`
+		ID        string   `json:"id"`
+		Proposal  string   `json:"proposal"`
+		EV        *float64 `json:"ev"`
+	}{
+		alias: (*alias)(b),
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if strings.TrimSpace(b.Project) == "" && strings.TrimSpace(aux.ProjectID) != "" {
+		b.Project = aux.ProjectID
+	}
+	if strings.TrimSpace(b.TargetURL) == "" {
+		if strings.TrimSpace(aux.Target) != "" {
+			b.TargetURL = aux.Target
+		} else if strings.TrimSpace(aux.URL) != "" {
+			b.TargetURL = aux.URL
+		}
+	}
+	if strings.TrimSpace(b.SessionID) == "" && strings.TrimSpace(aux.ID) != "" {
+		b.SessionID = aux.ID
+	}
+	if strings.TrimSpace(b.Hypothesis) == "" && strings.TrimSpace(aux.Proposal) != "" {
+		b.Hypothesis = aux.Proposal
+	}
+	if b.EstimatedEVUSD == 0 && aux.EV != nil {
+		b.EstimatedEVUSD = *aux.EV
+	}
+	return nil
 }
 
 // Store manages thread-safe in-memory and optional on-disk (<baseDir>/<project_slug>/) project memories.

@@ -319,11 +319,12 @@ func SlugifyTarget(targetURL, explicitProject string) string {
 	}
 	seed := raw
 	if raw == "" {
-		raw = strings.TrimSpace(targetURL)
-		seed = raw
-		if parsed, err := url.Parse(raw); err == nil && parsed.Host != "" {
-			raw = strings.ToLower(parsed.Host)
-			seed = strings.ToLower(parsed.Scheme + "://" + parsed.Host)
+		trimmedTarget := sanitizeSingleLine(targetURL, 512)
+		raw = trimmedTarget
+		seed = trimmedTarget
+		if hostAuth, canonOrigin, ok := normalizeTargetOrigin(trimmedTarget); ok {
+			raw = hostAuth
+			seed = canonOrigin
 		}
 	}
 	if raw == "" {
@@ -355,8 +356,55 @@ func SlugifyTarget(targetURL, explicitProject string) string {
 	return slug + "-" + hex.EncodeToString(sum[:3])
 }
 
+func normalizeTargetOrigin(raw string) (hostAuthority, canonicalOrigin string, ok bool) {
+	trimmed := sanitizeSingleLine(raw, 512)
+	if trimmed == "" {
+		return "", "", false
+	}
+	toParse := trimmed
+	if !strings.Contains(toParse, "://") {
+		if strings.ContainsAny(toParse, " \t") {
+			return "", "", false
+		}
+		toParse = "https://" + toParse
+	}
+	parsed, err := url.Parse(toParse)
+	if err != nil || parsed.Hostname() == "" {
+		return "", "", false
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", "", false
+	}
+	hostname := strings.ToLower(parsed.Hostname())
+	port := parsed.Port()
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	if strings.Contains(hostname, ":") {
+		hostAuthority = "[" + hostname + "]"
+	} else {
+		hostAuthority = hostname
+	}
+	if port != "" {
+		hostAuthority += ":" + port
+	}
+	return hostAuthority, scheme + "://" + hostAuthority, true
+}
+
+func matchesTargetHost(candidateURL, wantHost string) bool {
+	if wantHost == "" || strings.TrimSpace(candidateURL) == "" {
+		return false
+	}
+	candHost, _, ok := normalizeTargetOrigin(candidateURL)
+	return ok && candHost == wantHost
+}
+
 func isCanonicalSlug(s string) bool {
 	lower := strings.ToLower(strings.TrimSpace(s))
+	if lower == "default-project" {
+		return true
+	}
 	if len(lower) < 8 || len(lower) > 51 {
 		return false
 	}
@@ -665,31 +713,67 @@ func (s *Store) MarkEndpointVerified(targetURL string) {
 	if s == nil || strings.TrimSpace(targetURL) == "" {
 		return
 	}
-	slug := SlugifyTarget(targetURL, "")
+	defaultSlug := SlugifyTarget(targetURL, "")
 	ep := normalizeEndpoint("", targetURL)
 	if ep == "" {
 		return
 	}
+	targetHost, _, hasHost := normalizeTargetOrigin(targetURL)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	pm, ok := s.projects[slug]
-	if !ok {
-		return
+
+	if _, ok := s.projects[defaultSlug]; !ok && s.baseDir != "" {
+		_, _ = s.loadExistingLocked(targetURL, "")
 	}
-	changed := false
-	for i := range pm.Findings {
-		if pm.Findings[i].Endpoint == ep && !pm.Findings[i].Verified {
-			pm.Findings[i].Verified = true
-			changed = true
+	if s.baseDir != "" && hasHost {
+		if entries, err := os.ReadDir(s.baseDir); err == nil {
+			for _, entry := range entries {
+				if !entry.IsDir() {
+					continue
+				}
+				dirSlug := entry.Name()
+				if _, cached := s.projects[dirSlug]; cached {
+					continue
+				}
+				memPath := filepath.Join(s.baseDir, dirSlug, "memory.json")
+				raw, readErr := os.ReadFile(memPath)
+				if readErr != nil {
+					continue
+				}
+				var loaded ProjectMemory
+				if json.Unmarshal(raw, &loaded) != nil {
+					continue
+				}
+				if matchesTargetHost(loaded.TargetURL, targetHost) {
+					loaded.ProjectSlug = dirSlug
+					loaded.ProjectDir = filepath.Join(s.baseDir, dirSlug)
+					loaded.TargetURL = sanitizeSingleLine(loaded.TargetURL, 512)
+					recomputeStats(&loaded)
+					s.cacheProjectLocked(dirSlug, &loaded)
+				}
+			}
 		}
 	}
-	if changed {
-		nowUTC := time.Now().UTC().Format(time.RFC3339)
-		pm.UpdatedUTC = nowUTC
-		synthesizeChains(pm, nowUTC)
-		recomputeStats(pm)
-		_ = s.persistLocked(pm)
+
+	nowUTC := time.Now().UTC().Format(time.RFC3339)
+	for slug, pm := range s.projects {
+		if slug != defaultSlug && (!hasHost || !matchesTargetHost(pm.TargetURL, targetHost)) {
+			continue
+		}
+		changed := false
+		for i := range pm.Findings {
+			if pm.Findings[i].Endpoint == ep && !pm.Findings[i].Verified {
+				pm.Findings[i].Verified = true
+				changed = true
+			}
+		}
+		if changed {
+			pm.UpdatedUTC = nowUTC
+			synthesizeChains(pm, nowUTC)
+			recomputeStats(pm)
+			_ = s.persistLocked(pm)
+		}
 	}
 }
 
@@ -1868,20 +1952,42 @@ func addRouteIfMissing(pm *ProjectMemory, route string) bool {
 func normalizeEndpoint(endpoint, targetURL string) string {
 	raw := sanitizeSingleLine(endpoint, 512)
 	if raw == "" {
-		if parsed, err := url.Parse(sanitizeSingleLine(targetURL, 512)); err == nil && parsed.Path != "" && parsed.Path != "/" {
-			raw = parsed.Path
+		tRaw := sanitizeSingleLine(targetURL, 512)
+		if tRaw != "" {
+			if !strings.Contains(tRaw, "://") && !strings.ContainsAny(tRaw, " \t") {
+				tRaw = "https://" + tRaw
+			}
+			if parsed, err := url.Parse(tRaw); err == nil && parsed.Path != "" && parsed.Path != "/" {
+				raw = parsed.Path
+			}
 		}
 	}
 	if raw == "" {
 		return ""
 	}
-	if strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") {
+	lowerRaw := strings.ToLower(raw)
+	if strings.HasPrefix(lowerRaw, "http://") || strings.HasPrefix(lowerRaw, "https://") {
 		if parsed, err := url.Parse(raw); err == nil {
 			raw = parsed.Path
 		}
+		if raw == "" {
+			return ""
+		}
+	} else {
+		if parsed, err := url.Parse(raw); err == nil && parsed.Path != "" {
+			raw = parsed.Path
+		} else if idx := strings.IndexAny(raw, "?#"); idx >= 0 {
+			raw = raw[:idx]
+		}
+	}
+	if raw == "" {
+		return ""
 	}
 	if !strings.HasPrefix(raw, "/") {
 		raw = "/" + raw
+	}
+	for len(raw) > 1 && strings.HasSuffix(raw, "/") {
+		raw = strings.TrimSuffix(raw, "/")
 	}
 	return sanitizeSingleLine(raw, 256)
 }

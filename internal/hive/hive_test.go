@@ -496,6 +496,53 @@ func TestContextMarkdownSanitizationBlocksPromptInjection(t *testing.T) {
 	}
 }
 
+func TestSlugifyNormalizeEndpointAndColdMarkEndpointVerified(t *testing.T) {
+	// 1. SlugifyTarget idempotence on default-project, bare domains, and default ports (:443/:80).
+	if got := SlugifyTarget("", "default-project"); got != "default-project" {
+		t.Fatalf("expected default-project to be canonical and idempotent, got %q", got)
+	}
+	sBare := SlugifyTarget("api.example.com", "")
+	sHTTPS := SlugifyTarget("https://api.example.com:443/v1", "")
+	if sBare != sHTTPS {
+		t.Fatalf("expected bare host and https://host:443 to produce identical slug, got %q vs %q", sBare, sHTTPS)
+	}
+
+	// 2. normalizeEndpoint strips query/fragment, folds uppercase HTTPS://, and trims trailing slash.
+	if ep := normalizeEndpoint("/api/v1/users/?org=2#frag", ""); ep != "/api/v1/users" {
+		t.Fatalf("expected /api/v1/users, got %q", ep)
+	}
+	if ep := normalizeEndpoint("HTTPS://API.EXAMPLE.COM/api/v1/users/?a=1", ""); ep != "/api/v1/users" {
+		t.Fatalf("expected /api/v1/users on uppercase scheme, got %q", ep)
+	}
+
+	// 3. MarkEndpointVerified matches explicit-project findings across query strings and cold disk reloads!
+	baseDir := t.TempDir()
+	store1, _ := NewStore(baseDir)
+	rec, err := store1.Record(RecordInput{
+		Project:   "explicit-acme",
+		TargetURL: "https://api.acme.example:443",
+		Endpoint:  "/api/v1/users/?org=2",
+		Severity:  "medium",
+		Category:  "idor_read",
+		Summary:   "unverified idor",
+	})
+	if err != nil {
+		t.Fatalf("Record failed: %v", err)
+	}
+	for _, ld := range rec.NewLeads {
+		if strings.Contains(ld.SuggestedPath, "?org=2") {
+			t.Fatalf("expected query string stripped before deriving sibling leads, got %+v", ld)
+		}
+	}
+
+	storeCold, _ := NewStore(baseDir)
+	storeCold.MarkEndpointVerified("HTTPS://api.acme.example/api/v1/users?org=99")
+	pm, err := storeCold.LoadExisting("", "explicit-acme")
+	if err != nil || len(pm.Findings) != 1 || !pm.Findings[0].Verified {
+		t.Fatalf("expected cold MarkEndpointVerified to upgrade explicit-project finding to Verified=true, got %+v (err=%v)", pm.Findings, err)
+	}
+}
+
 func BenchmarkConcurrentColonyRecordAndBrainstorm(b *testing.B) {
 	store, err := NewStore(b.TempDir())
 	if err != nil {

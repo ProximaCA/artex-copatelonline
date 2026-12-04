@@ -1176,6 +1176,9 @@ func TestRCIMaterialityRejectsRuledOutAndUnverifiedRumorsAndAcceptsCompoundUpgra
 	if err != nil || !compBundle.Eligible || !strings.Contains(compBundle.MarkdownBody, "compound_engineering_upgrade") {
 		t.Fatalf("expected compound_engineering_upgrade chain recognized as eligible, got %+v (err=%v)", compBundle, err)
 	}
+	if strings.Contains(compBundle.SubmitGuide, "[RCI²] <title>") || !strings.Contains(compBundle.SubmitGuide, "--title \"<bundle.Title>\"") {
+		t.Fatalf("expected SubmitGuide to use --title \"<bundle.Title>\" without duplicate [RCI²] prefix, got %q", compBundle.SubmitGuide)
+	}
 }
 
 func BenchmarkConcurrentColonyRecordAndBrainstorm(b *testing.B) {

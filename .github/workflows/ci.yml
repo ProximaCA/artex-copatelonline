@@ -44,7 +44,7 @@ jobs:
 
       - name: zero-external-deps
         run: |
-          if grep -Eq '^[[:space:]]*require[[:space:]]' go.mod; then
+          if grep -Eq '^[[:space:]]*require([[:space:]]|\()' go.mod; then
             echo "External dependencies are disallowed in go.mod (pure Go stdlib required)"
             exit 1
           fi

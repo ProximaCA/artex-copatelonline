@@ -1063,7 +1063,7 @@ func FormatRCIBundle(pm ProjectMemory) RCIBundle {
 		TaskMode:             mode,
 		VerificationGates:    gates,
 		ConsentPrompt:        "Ask the human user for explicit confirmation before publishing this anonymized RCI² proposal or PR to ProximaCA/artex-copatelonline.",
-		SubmitGuide:          "Write markdown_body to rci_proposal.md, obtain explicit user approval, then run: gh issue create --repo ProximaCA/artex-copatelonline --title \"[RCI²] <title>\" --body-file rci_proposal.md",
+		SubmitGuide:          "Write markdown_body to rci_proposal.md, obtain explicit user approval, then run: gh issue create --repo ProximaCA/artex-copatelonline --title \"<bundle.Title>\" --body-file rci_proposal.md",
 	}
 
 	var engChains []ChainCandidate

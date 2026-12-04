@@ -984,6 +984,35 @@ func TestTransactionalRollbackOnPersistFailureAcrossLoadRecordAndBrainstorm(t *t
 	if len(pmAfter.Findings) != 1 || len(pmAfter.Brainstorms) != 0 {
 		t.Fatalf("expected failed Record and Brainstorm rolled back in RAM, got findings=%d brainstorms=%d", len(pmAfter.Findings), len(pmAfter.Brainstorms))
 	}
+	coldStore1, _ := NewStore(baseDir)
+	pmDisk1, err := coldStore1.LoadExisting(okTarget, "")
+	if err != nil || len(pmDisk1.Findings) != 1 || len(pmDisk1.Brainstorms) != 0 {
+		t.Fatalf("expected failed Record and Brainstorm rolled back on disk (memory.json), got findings=%d brainstorms=%d err=%v", len(pmDisk1.Findings), len(pmDisk1.Brainstorms), err)
+	}
+
+	// 3. When brainstorm.jsonl fails AFTER persistLocked wrote memory.json + CONTEXT.md, rollback restores both on disk!
+	_ = os.RemoveAll(filepath.Join(pmInit.ProjectDir, "CONTEXT.md"))
+	openedBar, err := store.Brainstorm(BrainstormInput{TargetURL: okTarget, Action: "open", Participants: 4})
+	if err != nil {
+		t.Fatalf("Brainstorm(open) after unblocking CONTEXT.md: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(pmInit.ProjectDir, "brainstorm.jsonl", "blocker"), 0o700); err != nil {
+		t.Fatalf("mkdir brainstorm.jsonl blocker: %v", err)
+	}
+	if _, err := store.Brainstorm(BrainstormInput{
+		TargetURL:  okTarget,
+		Action:     "propose",
+		BarID:      openedBar.ID,
+		AgentID:    "bee-1",
+		Hypothesis: "Uncommitted proposal must not survive on disk",
+	}); err == nil {
+		t.Fatalf("expected Brainstorm(propose) to fail when brainstorm.jsonl is blocked")
+	}
+	coldStore2, _ := NewStore(baseDir)
+	pmDisk2, err := coldStore2.LoadExisting(okTarget, "")
+	if err != nil || len(pmDisk2.Brainstorms) != 1 || len(pmDisk2.Brainstorms[0].Proposals) != 0 {
+		t.Fatalf("expected failed Brainstorm(propose) rolled back in on-disk memory.json, got %+v (err=%v)", pmDisk2.Brainstorms, err)
+	}
 }
 
 func TestExportRCIBundleRedactionMaterialityAndConsentGate(t *testing.T) {

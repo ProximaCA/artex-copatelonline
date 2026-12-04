@@ -1644,8 +1644,7 @@ func (s *Store) Brainstorm(in BrainstormInput) (BarSession, error) {
 		if err != nil {
 			return BarSession{}, err
 		}
-		backup := cloneProjectMemory(pm)
-		rollback = func() { *pm = backup }
+		rollback = s.snapshotRollbackLocked(pm)
 	}
 
 	switch action {
@@ -1982,37 +1981,87 @@ func (s *Store) getOrLoadLocked(targetURL, explicitProject string) (*ProjectMemo
 	return created, nil
 }
 
+func (s *Store) snapshotRollbackLocked(pm *ProjectMemory) func() {
+	hadDiskDir := false
+	hadDiskMem := false
+	hadDiskCtx := false
+	if s.baseDir != "" && pm.ProjectDir != "" {
+		if info, statErr := os.Stat(pm.ProjectDir); statErr == nil && info.IsDir() {
+			hadDiskDir = true
+		}
+		if info, statErr := os.Stat(filepath.Join(pm.ProjectDir, "memory.json")); statErr == nil && !info.IsDir() {
+			hadDiskMem = true
+		}
+		if info, statErr := os.Stat(filepath.Join(pm.ProjectDir, "CONTEXT.md")); statErr == nil && !info.IsDir() {
+			hadDiskCtx = true
+		}
+	}
+	backup := cloneProjectMemory(pm)
+	return func() {
+		*pm = backup
+		if s.baseDir != "" && backup.ProjectDir != "" {
+			memPath := filepath.Join(backup.ProjectDir, "memory.json")
+			ctxPath := filepath.Join(backup.ProjectDir, "CONTEXT.md")
+			if hadDiskMem {
+				if memBytes, mErr := json.MarshalIndent(&backup, "", "  "); mErr == nil {
+					_ = writeFileAtomic(memPath, append(memBytes, '\n'))
+				}
+			} else if info, statErr := os.Stat(memPath); statErr == nil && !info.IsDir() {
+				_ = os.Remove(memPath)
+			}
+			if hadDiskCtx {
+				_ = writeFileAtomic(ctxPath, []byte(renderContextMarkdown(&backup)))
+			} else if info, statErr := os.Stat(ctxPath); statErr == nil && !info.IsDir() {
+				_ = os.Remove(ctxPath)
+			}
+			if !hadDiskDir {
+				_ = os.Remove(backup.ProjectDir)
+			}
+		}
+	}
+}
+
 func (s *Store) beginTxLocked(targetURL, explicitProject string) (*ProjectMemory, bool, func(), error) {
 	cleanTarget := sanitizeSingleLine(targetURL, 512)
 	slug := SlugifyTarget(cleanTarget, explicitProject)
 	_, hadInCache := s.projects[slug]
-	hadOnDisk := false
-	if !hadInCache && s.baseDir != "" {
-		if _, statErr := os.Stat(filepath.Join(s.baseDir, slug, "memory.json")); statErr == nil {
-			hadOnDisk = true
+	hadDiskDir := false
+	hadDiskMem := false
+	if s.baseDir != "" {
+		projDir := filepath.Join(s.baseDir, slug)
+		if info, statErr := os.Stat(projDir); statErr == nil && info.IsDir() {
+			hadDiskDir = true
+		}
+		if info, statErr := os.Stat(filepath.Join(projDir, "memory.json")); statErr == nil && !info.IsDir() {
+			hadDiskMem = true
 		}
 	}
 	pm, err := s.getOrLoadLocked(cleanTarget, explicitProject)
 	if err != nil {
 		return nil, false, nil, err
 	}
-	existedBefore := hadInCache || hadOnDisk
-	var backup ProjectMemory
+	existedBefore := hadInCache || hadDiskMem
 	if existedBefore {
-		backup = cloneProjectMemory(pm)
+		return pm, true, s.snapshotRollbackLocked(pm), nil
 	}
 	rollback := func() {
-		if existedBefore {
-			*pm = backup
-		} else {
-			delete(s.projects, slug)
-			s.order = slices.DeleteFunc(s.order, func(item string) bool { return item == slug })
-			if pm.ProjectDir != "" {
-				_ = os.Remove(filepath.Join(pm.ProjectDir, "memory.json"))
+		delete(s.projects, slug)
+		s.order = slices.DeleteFunc(s.order, func(item string) bool { return item == slug })
+		if pm.ProjectDir != "" {
+			memPath := filepath.Join(pm.ProjectDir, "memory.json")
+			ctxPath := filepath.Join(pm.ProjectDir, "CONTEXT.md")
+			if info, statErr := os.Stat(memPath); statErr == nil && !info.IsDir() {
+				_ = os.Remove(memPath)
+			}
+			if info, statErr := os.Stat(ctxPath); statErr == nil && !info.IsDir() {
+				_ = os.Remove(ctxPath)
+			}
+			if !hadDiskDir {
+				_ = os.Remove(pm.ProjectDir)
 			}
 		}
 	}
-	return pm, existedBefore, rollback, nil
+	return pm, false, rollback, nil
 }
 
 func (s *Store) persistLocked(pm *ProjectMemory) error {
@@ -2028,11 +2077,18 @@ func (s *Store) persistLocked(pm *ProjectMemory) error {
 		s.lastPersistErr = err
 		return err
 	}
-	if err := writeFileAtomic(filepath.Join(pm.ProjectDir, "memory.json"), append(memBytes, '\n')); err != nil {
+	memPath := filepath.Join(pm.ProjectDir, "memory.json")
+	prevMem, prevMemErr := os.ReadFile(memPath)
+	if err := writeFileAtomic(memPath, append(memBytes, '\n')); err != nil {
 		s.lastPersistErr = err
 		return err
 	}
 	if err := writeFileAtomic(filepath.Join(pm.ProjectDir, "CONTEXT.md"), []byte(renderContextMarkdown(pm))); err != nil {
+		if prevMemErr == nil {
+			_ = writeFileAtomic(memPath, prevMem)
+		} else if errors.Is(prevMemErr, os.ErrNotExist) {
+			_ = os.Remove(memPath)
+		}
 		s.lastPersistErr = err
 		return err
 	}

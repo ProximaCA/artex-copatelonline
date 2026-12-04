@@ -1069,7 +1069,8 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		if targetURL == "" && proj == "" {
 			return errToolDetail(apperr.New(apperr.CodeMissingTargetURL, "target_url, project, or session_id is required", "Provide target_url (or target/project/session_id) to load project memory.", false))
 		}
-		pm, err := s.cfg.Hive.LoadOrInit(targetURL, proj)
+		explicitMode := firstNonEmpty(req.TaskMode, req.Mode)
+		pm, err := s.cfg.Hive.LoadOrInitWithMode(targetURL, proj, explicitMode)
 		if err != nil {
 			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "Verify COPATEL_PROJECTS_DIR permissions.", false))
 		}
@@ -1077,7 +1078,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		if workers <= 0 {
 			workers = 10
 		}
-		mode := firstNonEmpty(req.TaskMode, req.Mode, pm.TaskMode)
+		mode := firstNonEmpty(explicitMode, pm.EffectiveMode())
 		return okTool(map[string]any{
 			"memory":       pm,
 			"colony_roles": hive.AssignColonyRolesForMode(workers, mode),
@@ -1180,8 +1181,7 @@ func (s *Server) attachProjectBrief(sess *validator.Session, req planner.PlanReq
 	if httpReq != nil && (s.cfg.ProjectAuth == nil || !s.cfg.ProjectAuth(httpReq)) {
 		return nil
 	}
-	mode := hive.InferTaskMode(req.TaskMode, req.Description)
-	brief := s.cfg.Hive.BriefForLaunchWithMode(req.TargetURL, req.Project, plan.RecommendedWorkers, mode)
+	brief := s.cfg.Hive.BriefForSession(req.TargetURL, req.Project, plan.RecommendedWorkers, req.TaskMode, req.Description)
 	return &brief
 }
 

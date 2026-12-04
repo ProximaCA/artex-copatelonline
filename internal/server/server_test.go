@@ -541,18 +541,18 @@ func TestProjectMemoryAuthFailClosedAndNoPathDisclosure(t *testing.T) {
 	}
 	_ = bPropResp.Body.Close()
 
-	getProjReq, _ := http.NewRequest(http.MethodGet, authTS.URL+"/api/v1/projects/"+aliasRecOut.ProjectSlug+"?workers=6", nil)
+	getProjReq, _ := http.NewRequest(http.MethodGet, authTS.URL+"/api/v1/projects/"+aliasRecOut.ProjectSlug+"?workers=6&task_mode=improve", nil)
 	getProjReq.Header.Set("Authorization", "Bearer proj-secret")
 	getProjResp, err := http.DefaultClient.Do(getProjReq)
 	if err != nil || getProjResp.StatusCode != http.StatusOK {
-		t.Fatalf("expected 200 on GET /api/v1/projects/{slug}?workers=6, got %v", getProjResp)
+		t.Fatalf("expected 200 on GET /api/v1/projects/{slug}?workers=6&task_mode=improve, got %v", getProjResp)
 	}
 	var getProjBody struct {
 		ColonyRoles []hive.RoleAssignment `json:"colony_roles"`
 	}
 	_ = json.NewDecoder(getProjResp.Body).Decode(&getProjBody)
 	_ = getProjResp.Body.Close()
-	if len(getProjBody.ColonyRoles) != 6 {
-		t.Fatalf("expected 6 colony roles from ?workers=6, got %d", len(getProjBody.ColonyRoles))
+	if len(getProjBody.ColonyRoles) != 6 || !strings.Contains(getProjBody.ColonyRoles[0].Mandate, "source files") {
+		t.Fatalf("expected 6 ModeImprove colony roles from ?workers=6&task_mode=improve, got %+v", getProjBody.ColonyRoles)
 	}
 }

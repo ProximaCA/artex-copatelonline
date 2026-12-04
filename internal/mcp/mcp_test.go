@@ -445,4 +445,31 @@ func TestAliasesStandardizedErrorsAndDegradedSessionStatus(t *testing.T) {
 	if s2Launch.ProjectBrief == nil || s2Launch.ProjectBrief.Stats.PendingChains == 0 || s2Launch.ProjectBrief.LatestConsensus == "" {
 		t.Fatalf("expected newly spawned session to auto-hydrate project_brief with pending chains and consensus, got %+v", s2Launch.ProjectBrief)
 	}
+
+	// 5. TaskMode persists across copatel_project_context -> follow-up session_start (even when follow-up omits task_mode),
+	// and explicit task_mode="improve" on session_start overrides an empty-mode existing project!
+	ctxImprove := callTool(hiveMCP, "copatel_project_context", `{"target":"https://github.com/org/repo-a","project":"repo-a","task_mode":"improve"}`)
+	if ctxImprove.IsError {
+		t.Fatalf("copatel_project_context improve failed: %+v", ctxImprove)
+	}
+	ctxRaw, _ := json.Marshal(ctxImprove.StructuredContent)
+	if !strings.Contains(string(ctxRaw), `"task_mode":"improve"`) {
+		t.Fatalf("expected persisted task_mode=improve in copatel_project_context response, got %s", string(ctxRaw))
+	}
+	followUpImprove := callTool(hiveMCP, "session_start", `{"target":"https://github.com/org/repo-a","project":"repo-a","objective":"wave 2 follow-up"}`)
+	fuRaw, _ := json.Marshal(followUpImprove.StructuredContent)
+	var fuLaunch bridge.LaunchResult
+	_ = json.Unmarshal(fuRaw, &fuLaunch)
+	if fuLaunch.ProjectBrief == nil || fuLaunch.ProjectBrief.TaskMode != hive.ModeImprove {
+		t.Fatalf("expected follow-up session omitting task_mode to preserve ModeImprove, got %+v", fuLaunch.ProjectBrief)
+	}
+
+	_ = callTool(hiveMCP, "copatel_project_context", `{"target":"https://github.com/org/repo-b","project":"repo-b"}`)
+	explicitStartImprove := callTool(hiveMCP, "session_start", `{"target":"https://github.com/org/repo-b","project":"repo-b","task_mode":"improve","objective":"audit"}`)
+	esRaw, _ := json.Marshal(explicitStartImprove.StructuredContent)
+	var esLaunch bridge.LaunchResult
+	_ = json.Unmarshal(esRaw, &esLaunch)
+	if esLaunch.ProjectBrief == nil || esLaunch.ProjectBrief.TaskMode != hive.ModeImprove {
+		t.Fatalf("expected explicit task_mode=improve on session_start to return TaskMode=improve on initialized empty project, got %+v", esLaunch.ProjectBrief)
+	}
 }

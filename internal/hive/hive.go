@@ -686,6 +686,11 @@ func SummarizeRoles(roster []RoleAssignment) []RoleSummary {
 	return out
 }
 
+// EffectiveMode returns the resolved task mode ("security" or "improve") for this project memory.
+func (pm *ProjectMemory) EffectiveMode() string {
+	return effectiveMode(pm)
+}
+
 // LoadExisting loads an existing project memory from RAM or disk without creating new directories or caching empty entries.
 func (s *Store) LoadExisting(targetURL, explicitProject string) (ProjectMemory, error) {
 	s.mu.Lock()
@@ -700,6 +705,11 @@ func (s *Store) LoadExisting(targetURL, explicitProject string) (ProjectMemory, 
 
 // LoadOrInit loads an existing project memory from memory/disk or initializes a fresh one for targetURL/project.
 func (s *Store) LoadOrInit(targetURL, explicitProject string) (ProjectMemory, error) {
+	return s.LoadOrInitWithMode(targetURL, explicitProject, "")
+}
+
+// LoadOrInitWithMode loads or initializes project memory and persists explicitTaskMode when non-empty.
+func (s *Store) LoadOrInitWithMode(targetURL, explicitProject, explicitTaskMode string) (ProjectMemory, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -709,8 +719,23 @@ func (s *Store) LoadOrInit(targetURL, explicitProject string) (ProjectMemory, er
 	if err != nil {
 		return ProjectMemory{}, err
 	}
-	if !existedInMem && s.baseDir != "" && pm.ProjectDir != "" {
-		if _, statErr := os.Stat(filepath.Join(pm.ProjectDir, "memory.json")); os.IsNotExist(statErr) {
+	modeDirty := false
+	if strings.TrimSpace(explicitTaskMode) != "" {
+		resolved := InferTaskMode(explicitTaskMode, "")
+		if pm.TaskMode != resolved {
+			pm.TaskMode = resolved
+			pm.UpdatedUTC = time.Now().UTC().Format(time.RFC3339)
+			modeDirty = true
+		}
+	}
+	if s.baseDir != "" && pm.ProjectDir != "" {
+		needCreate := false
+		if !existedInMem {
+			if _, statErr := os.Stat(filepath.Join(pm.ProjectDir, "memory.json")); os.IsNotExist(statErr) {
+				needCreate = true
+			}
+		}
+		if modeDirty || needCreate {
 			if err := s.persistLocked(pm); err != nil {
 				return ProjectMemory{}, err
 			}
@@ -726,10 +751,20 @@ func (s *Store) BriefForLaunch(targetURL, explicitProject string, workerCount in
 
 // BriefForLaunchWithMode loads existing project memory (if any) and returns a mode-aware onboarding brief for newly spawned agents.
 func (s *Store) BriefForLaunchWithMode(targetURL, explicitProject string, workerCount int, taskMode string) ProjectBrief {
+	return s.BriefForSession(targetURL, explicitProject, workerCount, taskMode, "")
+}
+
+// BriefForSession loads existing project memory (if any) and resolves TaskMode from explicitTaskMode, persisted project state, or objective.
+func (s *Store) BriefForSession(targetURL, explicitProject string, workerCount int, explicitTaskMode, objective string) ProjectBrief {
 	pm, err := s.LoadExisting(targetURL, explicitProject)
-	resolvedMode := InferTaskMode(taskMode, "")
-	if err == nil && pm.TaskMode != "" && strings.TrimSpace(taskMode) == "" {
-		resolvedMode = pm.TaskMode
+	var resolvedMode string
+	switch {
+	case strings.TrimSpace(explicitTaskMode) != "":
+		resolvedMode = InferTaskMode(explicitTaskMode, "")
+	case err == nil && (pm.TaskMode != "" || effectiveMode(&pm) == ModeImprove):
+		resolvedMode = effectiveMode(&pm)
+	default:
+		resolvedMode = InferTaskMode("", objective)
 	}
 	roster := AssignColonyRolesForMode(workerCount, resolvedMode)
 	if err != nil {
@@ -744,9 +779,13 @@ func (s *Store) BriefForLaunchWithMode(targetURL, explicitProject string, worker
 	if len(routes) > 64 {
 		routes = routes[len(routes)-64:]
 	}
+	pmCopy := pm
+	if pmCopy.TaskMode == "" {
+		pmCopy.TaskMode = resolvedMode
+	}
 	brief := ProjectBrief{
 		ProjectSlug:  pm.ProjectSlug,
-		TaskMode:     effectiveMode(&pm),
+		TaskMode:     resolvedMode,
 		ProjectDir:   pm.ProjectDir,
 		Stats:        pm.Stats,
 		KnownRoutes:  slices.Clone(routes),
@@ -768,7 +807,7 @@ func (s *Store) BriefForLaunchWithMode(targetURL, explicitProject string, worker
 			break
 		}
 	}
-	brief.RecommendedActions = computeDirectives(&pm)
+	brief.RecommendedActions = computeDirectives(&pmCopy)
 	return brief
 }
 

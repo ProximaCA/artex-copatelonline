@@ -467,8 +467,7 @@ func (e *Engine) attachProjectBrief(sess *validator.Session, req planner.PlanReq
 	if e.hive == nil || !e.authorizedProjectAccess(r) {
 		return nil
 	}
-	mode := hive.InferTaskMode(req.TaskMode, req.Description)
-	brief := e.hive.BriefForLaunchWithMode(req.TargetURL, req.Project, plan.RecommendedWorkers, mode)
+	brief := e.hive.BriefForSession(req.TargetURL, req.Project, plan.RecommendedWorkers, req.TaskMode, req.Description)
 	return &brief
 }
 
@@ -592,9 +591,13 @@ func (e *Engine) handleProjectGet(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
 		return
 	}
-	mode := strings.TrimSpace(r.URL.Query().Get("mode"))
+	q := r.URL.Query()
+	mode := strings.TrimSpace(q.Get("task_mode"))
 	if mode == "" {
-		mode = pm.TaskMode
+		mode = strings.TrimSpace(q.Get("mode"))
+	}
+	if mode == "" {
+		mode = pm.EffectiveMode()
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"memory":       pm,

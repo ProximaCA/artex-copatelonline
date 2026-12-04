@@ -1079,7 +1079,7 @@ func TestRCIRedactionAdversarialVectors(t *testing.T) {
 		Endpoint:  "/Users/alice/secret-client/auth.go",
 		Severity:  "medium",
 		Category:  "perf_bottleneck",
-		Summary:   `os.ReadFile in hive.go s.projects leaked Authorization: Basic dXNlcjpwYXNz, X-API-Key: xkey99, Cookie: sid=c99, "vault_token":"s.prod123", api_key=ukey77, sk_live_stripe88, AKIAIOSFODNN7EXAMPLE, xoxb-slack-55, hvs.CAES99`,
+		Summary:   `os.ReadFile in hive.go s.projects leaked Authorization: Basic dXNlcjpwYXNz, X-API-Key: xkey99, Cookie: sid=c99, "vault_token":"s.prod123", api_key=ukey77, sk_live_stripe88, AKIAIOSFODNN7EXAMPLE, xoxb-slack-55, hvs.CAES99, -----BEGIN RSA PRIVATE KEY----- MIIEpAIBAAKCAQEAsecretpem99 -----END RSA PRIVATE KEY-----, C:\Users\bobwin\Desktop\secret.pem, D:/corp/winproj/keys.json, \\corpnas\finance\payroll.xlsx`,
 		Verified:  true,
 	})
 	_, _ = store.Record(RecordInput{
@@ -1105,6 +1105,7 @@ func TestRCIRedactionAdversarialVectors(t *testing.T) {
 		"ukey77", "sk_live_stripe88", "AKIAIOSFODNN7EXAMPLE", "xoxb-slack-55", "hvs.CAES99",
 		"secret.corp.internal", "dbuser", "dbpass", "db.prod.local", "artex-copatelonline-private",
 		"api.staging.acme.io", "10.24.8.12", "2001:db8", "fd00::99", "acme-tenant-42", "api_tenant", "acme_secret",
+		"BEGIN RSA PRIVATE KEY", "MIIEpAIBAAKCAQEAsecretpem99", "bobwin", "winproj", "corpnas", "payroll.xlsx",
 	}
 	for _, secret := range mustNotContain {
 		if strings.Contains(bundle.MarkdownBody, secret) || strings.Contains(bundle.Title, secret) {
@@ -1120,6 +1121,24 @@ func TestRCIRedactionAdversarialVectors(t *testing.T) {
 		if !strings.Contains(bundle.MarkdownBody, safe) {
 			t.Fatalf("expected legitimate engineering identifier/URL %q preserved in RCI bundle, got:\n%s", safe, bundle.MarkdownBody)
 		}
+	}
+
+	// Explicit-project ProofAccepted (even before Record) and ProofRejected (across cold reload) must update telemetry!
+	explicitDir := t.TempDir()
+	sInit, _ := NewStore(explicitDir)
+	if _, err := sInit.LoadOrInitWithMode("https://payments.acme.example", "acme-pay-audit", ModeSecurity); err != nil {
+		t.Fatalf("LoadOrInitWithMode explicit project: %v", err)
+	}
+	sCold, _ := NewStore(explicitDir)
+	if err := sCold.RecordProofVerdict("https://payments.acme.example/api/v1/unrecorded", true, "verified"); err != nil {
+		t.Fatalf("RecordProofVerdict accepted on explicit project: %v", err)
+	}
+	if err := sCold.RecordProofVerdict("https://payments.acme.example/api/v1/noise", false, "banner-only noise"); err != nil {
+		t.Fatalf("RecordProofVerdict rejected on explicit project: %v", err)
+	}
+	pmExplicit, err := sCold.LoadExisting("", "acme-pay-audit")
+	if err != nil || pmExplicit.Telemetry == nil || pmExplicit.Telemetry.ProofAccepted != 1 || pmExplicit.Telemetry.ProofRejected != 1 {
+		t.Fatalf("expected ProofAccepted=1 ProofRejected=1 on explicit project, got %+v (err=%v)", pmExplicit.Telemetry, err)
 	}
 }
 

@@ -1031,23 +1031,14 @@ func (s *Store) MatchingProjectSlugs(targetURL string) []string {
 	return out
 }
 
-// MarkEndpointVerified upgrades matching findings on an active project's endpoint to Verified=true after copatel_validate accepts HTTP proof.
-func (s *Store) MarkEndpointVerified(targetURL string) error {
-	if s == nil || strings.TrimSpace(targetURL) == "" {
-		return nil
-	}
+func (s *Store) loadMatchingHostProjectsLocked(targetURL string) []*ProjectMemory {
 	defaultSlug := SlugifyTarget(targetURL, "")
-	ep := normalizeEndpoint("", targetURL)
-	if ep == "" {
-		return nil
-	}
 	targetHost, _, hasHost := normalizeTargetOrigin(targetURL)
 
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if _, ok := s.projects[defaultSlug]; !ok && s.baseDir != "" {
-		_, _ = s.loadExistingLocked(targetURL, "")
+	if defaultSlug != "" {
+		if _, ok := s.projects[defaultSlug]; !ok && s.baseDir != "" {
+			_, _ = s.loadExistingLocked(targetURL, "")
+		}
 	}
 	if s.baseDir != "" && hasHost {
 		if entries, err := os.ReadDir(s.baseDir); err == nil {
@@ -1079,36 +1070,61 @@ func (s *Store) MarkEndpointVerified(targetURL string) error {
 		}
 	}
 
+	var slugs []string
+	for slug, pm := range s.projects {
+		if slug == defaultSlug || (hasHost && matchesTargetHost(pm.TargetURL, targetHost)) {
+			slugs = append(slugs, slug)
+		}
+	}
+	slices.Sort(slugs)
+	out := make([]*ProjectMemory, 0, len(slugs))
+	for _, slug := range slugs {
+		if pm := s.projects[slug]; pm != nil {
+			out = append(out, pm)
+		}
+	}
+	return out
+}
+
+// MarkEndpointVerified upgrades matching findings on an active project's endpoint to Verified=true after copatel_validate accepts HTTP proof.
+func (s *Store) MarkEndpointVerified(targetURL string) error {
+	if s == nil || strings.TrimSpace(targetURL) == "" {
+		return nil
+	}
+	ep := normalizeEndpoint("", targetURL)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	matched := s.loadMatchingHostProjectsLocked(targetURL)
+	if len(matched) == 0 {
+		return nil
+	}
+
 	nowUTC := time.Now().UTC().Format(time.RFC3339)
 	var persistErrs []error
-	for slug, pm := range s.projects {
-		if slug != defaultSlug && (!hasHost || !matchesTargetHost(pm.TargetURL, targetHost)) {
-			continue
-		}
-		hasMatch := false
-		for i := range pm.Findings {
-			if pm.Findings[i].Endpoint == ep && !pm.Findings[i].Verified {
-				hasMatch = true
-				break
-			}
-		}
-		if !hasMatch {
-			continue
-		}
+	for _, pm := range matched {
 		backup := cloneProjectMemory(pm)
-		for i := range pm.Findings {
-			if pm.Findings[i].Endpoint == ep && !pm.Findings[i].Verified {
-				pm.Findings[i].Verified = true
+		upgradedFinding := false
+		if ep != "" {
+			for i := range pm.Findings {
+				if pm.Findings[i].Endpoint == ep && !pm.Findings[i].Verified {
+					pm.Findings[i].Verified = true
+					upgradedFinding = true
+				}
 			}
 		}
 		pm.UpdatedUTC = nowUTC
 		tel := ensureTelemetry(pm)
 		tel.ProofAccepted++
-		if markMatchingLeadsVisited(pm, ep) {
+		if ep != "" && markMatchingLeadsVisited(pm, ep) {
 			tel.LeadsVerified++
+			upgradedFinding = true
 		}
-		synthesizeChains(pm, nowUTC)
-		recomputeStats(pm)
+		if upgradedFinding {
+			synthesizeChains(pm, nowUTC)
+			recomputeStats(pm)
+		}
 		if err := s.persistLocked(pm); err != nil {
 			*pm = backup
 			s.lastPersistErr = err
@@ -1163,27 +1179,31 @@ func (s *Store) RecordProofVerdict(targetURL string, accepted bool, reason strin
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	pm, err := s.loadExistingLocked(targetURL, "")
-	if err != nil || pm == nil {
+	matched := s.loadMatchingHostProjectsLocked(targetURL)
+	if len(matched) == 0 {
 		return nil
 	}
-	backup := cloneProjectMemory(pm)
-	tel := ensureTelemetry(pm)
-	tel.ProofRejected++
+	nowUTC := time.Now().UTC().Format(time.RFC3339)
 	bucket := classifyRejectBucket(reason)
-	if tel.ProofRejectReasons == nil {
-		tel.ProofRejectReasons = make(map[string]int)
+	var persistErrs []error
+	for _, pm := range matched {
+		backup := cloneProjectMemory(pm)
+		tel := ensureTelemetry(pm)
+		tel.ProofRejected++
+		if tel.ProofRejectReasons == nil {
+			tel.ProofRejectReasons = make(map[string]int)
+		}
+		if _, exists := tel.ProofRejectReasons[bucket]; exists || len(tel.ProofRejectReasons) < 16 {
+			tel.ProofRejectReasons[bucket]++
+		}
+		pm.UpdatedUTC = nowUTC
+		if err := s.persistLocked(pm); err != nil {
+			*pm = backup
+			s.lastPersistErr = err
+			persistErrs = append(persistErrs, err)
+		}
 	}
-	if _, exists := tel.ProofRejectReasons[bucket]; exists || len(tel.ProofRejectReasons) < 16 {
-		tel.ProofRejectReasons[bucket]++
-	}
-	pm.UpdatedUTC = time.Now().UTC().Format(time.RFC3339)
-	if err := s.persistLocked(pm); err != nil {
-		*pm = backup
-		s.lastPersistErr = err
-		return err
-	}
-	return nil
+	return errors.Join(persistErrs...)
 }
 
 func ensureTelemetry(pm *ProjectMemory) *HarnessTelemetry {
@@ -1362,11 +1382,15 @@ func FormatRCIBundle(pm ProjectMemory) RCIBundle {
 
 var (
 	reAnyURI      = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^\s)"'>\]]+`)
+	rePEMBlock    = regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	rePEMHeader   = regexp.MustCompile(`(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:\s+[A-Za-z0-9+/=]{4,})*`)
 	reAuthHeader  = regexp.MustCompile(`(?i)\bauthorization\s*[:=]\s*(?:(?:bearer|basic|token|digest|apikey|negotiate)\s+)?[^\s,;"'\])}]+`)
 	reAuthScheme  = regexp.MustCompile(`(?i)\b(?:bearer\s+[^\s,;"'\])}]+|basic\s+[A-Za-z0-9+/=_-]{6,})`)
 	reSecretKV    = regexp.MustCompile(`(?i)['"]?\b(?:x-api-key|api[_-]?key|auth[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|client[_-]?secret|vault[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?id|set-cookie|cookie|token|secret|password|passwd|pwd|apikey|credentials?)\b['"]?\s*[:=]\s*['"]?[^\s,;'")\]]+['"]?`)
 	reTokenPrefix = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{6,}|(?i:sk_live_|sk_test_|rk_live_|rk_test_)[^\s,;'")\]]+|gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|(?i:akia|asia)[0-9A-Za-z]{12,}|(?i:aiza)[0-9A-Za-z_-]{10,}|xox[baprs]-[A-Za-z0-9-]+|hvs\.[A-Za-z0-9_-]{4,}|eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}(?:\.[A-Za-z0-9_-]+)?)`)
 	reEmail       = regexp.MustCompile(`(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}\b`)
+	reWindowsPath = regexp.MustCompile(`(?i)\b[a-z]:[\\/][^\s,;'")\]]+`)
+	reUNCPath     = regexp.MustCompile(`\\\\[^\s,;'")\]]+`)
 	reIPv4        = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?(?:/\d{1,2})?\b`)
 	reIPv6        = regexp.MustCompile(`(?i)(?:\[[0-9a-f:]{2,}\](?::\d{1,5})?|::1\b|\b[0-9a-f]{1,4}(?::[0-9a-f]{0,4}){2,7}\b)`)
 	reHostCand    = regexp.MustCompile(`\b[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+(?::\d{1,5})?\b`)
@@ -1489,11 +1513,15 @@ func redactSensitiveText(s string, maxBytes int) string {
 		}
 		return "[redacted-url]" + suffix
 	})
+	clean = rePEMBlock.ReplaceAllString(clean, "[redacted-secret]")
+	clean = rePEMHeader.ReplaceAllString(clean, "[redacted-secret]")
 	clean = reAuthHeader.ReplaceAllString(clean, "[redacted-secret]")
 	clean = reAuthScheme.ReplaceAllString(clean, "[redacted-secret]")
 	clean = reSecretKV.ReplaceAllString(clean, "[redacted-secret]")
 	clean = reTokenPrefix.ReplaceAllString(clean, "[redacted-secret]")
 	clean = reEmail.ReplaceAllString(clean, "[redacted-email]")
+	clean = reUNCPath.ReplaceAllString(clean, "[redacted-endpoint]")
+	clean = reWindowsPath.ReplaceAllString(clean, "[redacted-endpoint]")
 
 	words := strings.Fields(clean)
 	for i, w := range words {
@@ -1501,7 +1529,9 @@ func redactSensitiveText(s string, maxBytes int) string {
 		lead := w[:len(w)-len(leadTrim)]
 		core := strings.TrimRight(leadTrim, ".,;:)]}'\"")
 		trail := leadTrim[len(core):]
-		if strings.HasPrefix(core, "/") && len(core) > 1 && !strings.HasPrefix(core, "//") {
+		if strings.HasPrefix(core, "//") && len(core) > 2 {
+			words[i] = lead + "[redacted-endpoint]" + trail
+		} else if strings.HasPrefix(core, "/") && len(core) > 1 {
 			if safePath, ok := sanitizeRCIEndpoint(core); ok {
 				words[i] = lead + safePath + trail
 			} else {

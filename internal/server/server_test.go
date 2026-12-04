@@ -124,8 +124,18 @@ func TestServerUIPlanMCPTelemetryAndAdminAuth(t *testing.T) {
 	var sessSnap validator.SessionSnapshot
 	_ = json.NewDecoder(stResp.Body).Decode(&sessSnap)
 	_ = stResp.Body.Close()
-	if sessSnap.Wave1SpentUSD != 0.5 {
-		t.Fatalf("expected Wave1SpentUSD=0.5, got %+v", sessSnap)
+	if sessSnap.Wave1SpentUSD != 0.5 || sessSnap.ProjectSlug != "" {
+		t.Fatalf("expected Wave1SpentUSD=0.5 and unauthenticated ProjectSlug scrubbed, got %+v", sessSnap)
+	}
+	unauthMCPStatus := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"copatel_session_status","arguments":{"session_id":"` + sessID + `"}}}`
+	mStResp, err := http.Post(ts.URL+"/mcp", "application/json", strings.NewReader(unauthMCPStatus))
+	if err != nil || mStResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /mcp session_status failed: %v", err)
+	}
+	mStBytes, _ := io.ReadAll(mStResp.Body)
+	_ = mStResp.Body.Close()
+	if strings.Contains(string(mStBytes), `"project_slug"`) {
+		t.Fatalf("expected unauthenticated HTTP MCP copatel_session_status to scrub project_slug, got %s", string(mStBytes))
 	}
 
 	// 4. Negative budget on /api/v1/plan returns 400 Bad Request.
@@ -585,4 +595,20 @@ func TestProjectMemoryAuthFailClosedAndNoPathDisclosure(t *testing.T) {
 		t.Fatalf("expected 200 on authenticated GET /api/v1/projects/{slug}/rci, got %v", getRCIResp)
 	}
 	_ = getRCIResp.Body.Close()
+
+	// 7. Unknown/evicted session_id on REST project routes returns 404 SESSION_NOT_FOUND instead of 400 MISSING_TARGET_URL.
+	for _, ep := range []string{"/api/v1/projects/record", "/api/v1/projects/finish-check", "/api/v1/projects/brainstorm", "/api/v1/projects/rci", "/api/v1/projects/rci/cycle"} {
+		missReq, _ := http.NewRequest(http.MethodPost, authTS.URL+ep, strings.NewReader(`{"session_id":"copatel-evicted-999"}`))
+		missReq.Header.Set("Content-Type", "application/json")
+		missReq.Header.Set("Authorization", "Bearer proj-secret")
+		missResp, err := http.DefaultClient.Do(missReq)
+		if err != nil || missResp.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected 404 SESSION_NOT_FOUND on %s with unknown session_id, got %v (err=%v)", ep, missResp, err)
+		}
+		missBytes, _ := io.ReadAll(missResp.Body)
+		_ = missResp.Body.Close()
+		if !strings.Contains(string(missBytes), "SESSION_NOT_FOUND") {
+			t.Fatalf("expected SESSION_NOT_FOUND code on %s, got %s", ep, string(missBytes))
+		}
+	}
 }

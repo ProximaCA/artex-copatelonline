@@ -520,4 +520,13 @@ func TestAliasesStandardizedErrorsAndDegradedSessionStatus(t *testing.T) {
 	if !strings.Contains(string(valWithBaseRaw), `"accepted":true`) {
 		t.Fatalf("expected role proof with 403 baseline accepted under RequireBaselineProof, got %s", string(valWithBaseRaw))
 	}
+
+	// Evicted/unknown session_id across project tools must report SESSION_NOT_FOUND rather than MISSING_TARGET_URL.
+	for _, toolName := range []string{"copatel_project_context", "copatel_memory_record", "copatel_finish_check", "copatel_hive_brainstorm", "copatel_rci_propose", "copatel_rci_cycle"} {
+		evictedRes := callTool(hiveMCP, toolName, `{"session_id":"copatel-evicted-999"}`)
+		evictedRaw, _ := json.Marshal(evictedRes.StructuredContent)
+		if !evictedRes.IsError || !strings.Contains(string(evictedRaw), "SESSION_NOT_FOUND") {
+			t.Fatalf("expected SESSION_NOT_FOUND on %s with unknown session_id, got %s", toolName, string(evictedRaw))
+		}
+	}
 }

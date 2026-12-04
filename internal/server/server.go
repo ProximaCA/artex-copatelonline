@@ -503,6 +503,9 @@ func (e *Engine) handleSessionStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	snap := sess.Snapshot()
+	if !e.authorizedProjectAccess(r) {
+		snap.ProjectSlug = ""
+	}
 	dispatched, taskID := sess.ARTEXTask()
 	bs := e.artex.ProbeSessionBridge(r.Context(), dispatched, taskID)
 	snap.ARTEXBridge = &bs
@@ -622,15 +625,18 @@ func (e *Engine) buildAuthorizeContext(sess *validator.Session, wave int, method
 	return targetURL, projSlug, rci.BuildProbeContext(pmPtr, polPtr, wave, method, branchKey, endpoint)
 }
 
-func (e *Engine) resolveProjectTarget(targetURL, project, sessionID string) (string, string) {
+func (e *Engine) resolveProjectTarget(targetURL, project, sessionID string) (string, string, bool) {
 	cleanTarget := strings.TrimSpace(targetURL)
 	cleanProj := strings.TrimSpace(project)
-	if cleanTarget == "" && cleanProj == "" && strings.TrimSpace(sessionID) != "" {
-		if sess, ok := e.registry.Get(strings.TrimSpace(sessionID)); ok {
-			cleanTarget, cleanProj = sess.TargetProject()
+	cleanSID := strings.TrimSpace(sessionID)
+	if cleanTarget == "" && cleanProj == "" && cleanSID != "" {
+		sess, ok := e.registry.Get(cleanSID)
+		if !ok {
+			return "", "", true
 		}
+		cleanTarget, cleanProj = sess.TargetProject()
 	}
-	return cleanTarget, cleanProj
+	return cleanTarget, cleanProj, false
 }
 
 func (e *Engine) handleProjectGet(w http.ResponseWriter, r *http.Request) {
@@ -689,7 +695,12 @@ func (e *Engine) handleProjectRecord(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidJSON, "invalid JSON payload: "+err.Error(), "", false))
 		return
 	}
-	in.TargetURL, in.Project = e.resolveProjectTarget(in.TargetURL, in.Project, in.SessionID)
+	var sessMissed bool
+	in.TargetURL, in.Project, sessMissed = e.resolveProjectTarget(in.TargetURL, in.Project, in.SessionID)
+	if sessMissed {
+		writeDetailError(w, http.StatusNotFound, apperr.New(apperr.CodeSessionNotFound, "session not found: "+strings.TrimSpace(in.SessionID), "Start a new session via /api/v1/launch or pass target_url/project explicitly.", false))
+		return
+	}
 	if in.TargetURL == "" && in.Project == "" {
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeMissingTargetURL, "session_id, target_url, or project is required", "", false))
 		return
@@ -739,7 +750,11 @@ func (e *Engine) handleProjectFinishCheck(w http.ResponseWriter, r *http.Request
 	if rawProj == "" {
 		rawProj = strings.TrimSpace(req.ProjectID)
 	}
-	targetURL, proj := e.resolveProjectTarget(rawTarget, rawProj, sid)
+	targetURL, proj, sessMissed := e.resolveProjectTarget(rawTarget, rawProj, sid)
+	if sessMissed {
+		writeDetailError(w, http.StatusNotFound, apperr.New(apperr.CodeSessionNotFound, "session not found: "+sid, "Start a new session via /api/v1/launch or pass target_url/project explicitly.", false))
+		return
+	}
 	var budget hive.SessionBudgetState
 	if sid != "" {
 		if sess, ok := e.registry.Get(sid); ok {
@@ -779,7 +794,12 @@ func (e *Engine) handleProjectBrainstorm(w http.ResponseWriter, r *http.Request)
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidJSON, "invalid JSON payload: "+err.Error(), "", false))
 		return
 	}
-	in.TargetURL, in.Project = e.resolveProjectTarget(in.TargetURL, in.Project, in.SessionID)
+	var sessMissed bool
+	in.TargetURL, in.Project, sessMissed = e.resolveProjectTarget(in.TargetURL, in.Project, in.SessionID)
+	if sessMissed {
+		writeDetailError(w, http.StatusNotFound, apperr.New(apperr.CodeSessionNotFound, "session not found: "+strings.TrimSpace(in.SessionID), "Start a new session via /api/v1/launch or pass target_url/project explicitly.", false))
+		return
+	}
 	if in.TargetURL == "" && in.Project == "" {
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeMissingTargetURL, "session_id, target_url, or project is required", "", false))
 		return
@@ -836,7 +856,11 @@ func (e *Engine) handleProjectRCI(w http.ResponseWriter, r *http.Request) {
 	if rawSID == "" {
 		rawSID = strings.TrimSpace(req.ID)
 	}
-	targetURL, proj := e.resolveProjectTarget(rawTarget, rawProj, rawSID)
+	targetURL, proj, sessMissed := e.resolveProjectTarget(rawTarget, rawProj, rawSID)
+	if sessMissed {
+		writeDetailError(w, http.StatusNotFound, apperr.New(apperr.CodeSessionNotFound, "session not found: "+rawSID, "Start a new session via /api/v1/launch or pass target_url/project explicitly.", false))
+		return
+	}
 	if targetURL == "" && proj == "" {
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeMissingTargetURL, "session_id, target_url, or project is required", "", false))
 		return
@@ -916,7 +940,11 @@ func (e *Engine) handleProjectRCICycle(w http.ResponseWriter, r *http.Request) {
 	if rawSID == "" {
 		rawSID = strings.TrimSpace(req.ID)
 	}
-	targetURL, proj := e.resolveProjectTarget(rawTarget, rawProj, rawSID)
+	targetURL, proj, sessMissed := e.resolveProjectTarget(rawTarget, rawProj, rawSID)
+	if sessMissed {
+		writeDetailError(w, http.StatusNotFound, apperr.New(apperr.CodeSessionNotFound, "session not found: "+rawSID, "Start a new session via /api/v1/launch or pass target_url/project explicitly.", false))
+		return
+	}
 	if targetURL == "" && proj == "" {
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeMissingTargetURL, "session_id, target_url, or project is required", "", false))
 		return

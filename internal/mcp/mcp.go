@@ -1039,6 +1039,9 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			return errToolDetail(apperr.New(apperr.CodeSessionNotFound, "session not found: "+sid, "Start a new session with copatel_session_start.", false))
 		}
 		snap := sess.Snapshot()
+		if !s.canAccessProject(httpReq) {
+			snap.ProjectSlug = ""
+		}
 		dispatched, taskID := sess.ARTEXTask()
 		var bs validator.BridgeStatus
 		if s.cfg.Bridge != nil {
@@ -1102,7 +1105,11 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		if err := json.Unmarshal(rawArgs, &req); err != nil {
 			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass target_url (or target/project/session_id).", false))
 		}
-		targetURL, proj := s.resolveProjectTarget(firstNonEmpty(req.TargetURL, req.Target, req.URL), firstNonEmpty(req.Project, req.ProjectID), firstNonEmpty(req.SessionID, req.ID))
+		sid := firstNonEmpty(req.SessionID, req.ID)
+		targetURL, proj, sessMissed := s.resolveProjectTarget(firstNonEmpty(req.TargetURL, req.Target, req.URL), firstNonEmpty(req.Project, req.ProjectID), sid)
+		if sessMissed {
+			return errToolDetail(apperr.New(apperr.CodeSessionNotFound, "session not found: "+sid, "Start a new session with copatel_session_start or pass target_url/project explicitly.", false))
+		}
 		if targetURL == "" && proj == "" {
 			return errToolDetail(apperr.New(apperr.CodeMissingTargetURL, "target_url, project, or session_id is required", "Provide target_url (or target/project/session_id) to load project memory.", false))
 		}
@@ -1129,7 +1136,11 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		if err := json.Unmarshal(rawArgs, &in); err != nil {
 			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass target_url (or project/session_id) plus finding or resolve_id fields.", false))
 		}
-		in.TargetURL, in.Project = s.resolveProjectTarget(in.TargetURL, in.Project, in.SessionID)
+		var sessMissed bool
+		in.TargetURL, in.Project, sessMissed = s.resolveProjectTarget(in.TargetURL, in.Project, in.SessionID)
+		if sessMissed {
+			return errToolDetail(apperr.New(apperr.CodeSessionNotFound, "session not found: "+strings.TrimSpace(in.SessionID), "Start a new session with copatel_session_start or pass target_url/project explicitly.", false))
+		}
 		if in.TargetURL == "" && in.Project == "" {
 			return errToolDetail(apperr.New(apperr.CodeMissingTargetURL, "target_url, project, or session_id is required", "Provide target_url (or target/project/session_id).", false))
 		}
@@ -1156,7 +1167,10 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass session_id (or id) or target_url.", false))
 		}
 		sid := firstNonEmpty(req.SessionID, req.ID)
-		targetURL, proj := s.resolveProjectTarget(firstNonEmpty(req.TargetURL, req.Target, req.URL), firstNonEmpty(req.Project, req.ProjectID), sid)
+		targetURL, proj, sessMissed := s.resolveProjectTarget(firstNonEmpty(req.TargetURL, req.Target, req.URL), firstNonEmpty(req.Project, req.ProjectID), sid)
+		if sessMissed {
+			return errToolDetail(apperr.New(apperr.CodeSessionNotFound, "session not found: "+sid, "Start a new session with copatel_session_start or pass target_url/project explicitly.", false))
+		}
 		if targetURL == "" && proj == "" {
 			return errToolDetail(apperr.New(apperr.CodeMissingTargetURL, "session_id, target_url, or project is required", "Pass session_id (or target_url) to evaluate completion readiness.", false))
 		}
@@ -1187,7 +1201,11 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		if err := json.Unmarshal(rawArgs, &in); err != nil {
 			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass action (open|propose|vote|converge|status) and target_url/project/session_id.", false))
 		}
-		in.TargetURL, in.Project = s.resolveProjectTarget(in.TargetURL, in.Project, in.SessionID)
+		var sessMissed bool
+		in.TargetURL, in.Project, sessMissed = s.resolveProjectTarget(in.TargetURL, in.Project, in.SessionID)
+		if sessMissed {
+			return errToolDetail(apperr.New(apperr.CodeSessionNotFound, "session not found: "+strings.TrimSpace(in.SessionID), "Start a new session with copatel_session_start or pass target_url/project explicitly.", false))
+		}
 		if in.TargetURL == "" && in.Project == "" {
 			return errToolDetail(apperr.New(apperr.CodeMissingTargetURL, "target_url, project, or session_id is required", "Provide target_url, project, or session_id for the brainstorm board.", false))
 		}
@@ -1220,7 +1238,11 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		if err := json.Unmarshal(rawArgs, &req); err != nil {
 			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass session_id, project, or target_url.", false))
 		}
-		targetURL, proj := s.resolveProjectTarget(firstNonEmpty(req.TargetURL, req.Target, req.URL), firstNonEmpty(req.Project, req.ProjectID), firstNonEmpty(req.SessionID, req.ID))
+		sid := firstNonEmpty(req.SessionID, req.ID)
+		targetURL, proj, sessMissed := s.resolveProjectTarget(firstNonEmpty(req.TargetURL, req.Target, req.URL), firstNonEmpty(req.Project, req.ProjectID), sid)
+		if sessMissed {
+			return errToolDetail(apperr.New(apperr.CodeSessionNotFound, "session not found: "+sid, "Start a new session with copatel_session_start or pass target_url/project explicitly.", false))
+		}
 		if targetURL == "" && proj == "" {
 			return errToolDetail(apperr.New(apperr.CodeMissingTargetURL, "session_id, target_url, or project is required", "Provide session_id, target_url, or project.", false))
 		}
@@ -1253,7 +1275,10 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass session_id, project, or target_url.", false))
 		}
 		sid := firstNonEmpty(req.SessionID, req.ID)
-		targetURL, proj := s.resolveProjectTarget(firstNonEmpty(req.TargetURL, req.Target, req.URL), firstNonEmpty(req.Project, req.ProjectID), sid)
+		targetURL, proj, sessMissed := s.resolveProjectTarget(firstNonEmpty(req.TargetURL, req.Target, req.URL), firstNonEmpty(req.Project, req.ProjectID), sid)
+		if sessMissed {
+			return errToolDetail(apperr.New(apperr.CodeSessionNotFound, "session not found: "+sid, "Start a new session with copatel_session_start or pass target_url/project explicitly.", false))
+		}
 		if targetURL == "" && proj == "" {
 			return errToolDetail(apperr.New(apperr.CodeMissingTargetURL, "session_id, target_url, or project is required", "Provide session_id, target_url, or project.", false))
 		}
@@ -1430,15 +1455,18 @@ func (s *Server) attachProjectBrief(sess *validator.Session, req planner.PlanReq
 	return &brief
 }
 
-func (s *Server) resolveProjectTarget(targetURL, project, sessionID string) (string, string) {
+func (s *Server) resolveProjectTarget(targetURL, project, sessionID string) (string, string, bool) {
 	cleanTarget := strings.TrimSpace(targetURL)
 	cleanProj := strings.TrimSpace(project)
-	if cleanTarget == "" && cleanProj == "" && strings.TrimSpace(sessionID) != "" {
-		if sess, ok := s.cfg.Registry.Get(strings.TrimSpace(sessionID)); ok {
-			cleanTarget, cleanProj = sess.TargetProject()
+	cleanSID := strings.TrimSpace(sessionID)
+	if cleanTarget == "" && cleanProj == "" && cleanSID != "" {
+		sess, ok := s.cfg.Registry.Get(cleanSID)
+		if !ok {
+			return "", "", true
 		}
+		cleanTarget, cleanProj = sess.TargetProject()
 	}
-	return cleanTarget, cleanProj
+	return cleanTarget, cleanProj, false
 }
 
 func firstNonEmpty(vals ...string) string {

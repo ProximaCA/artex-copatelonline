@@ -105,7 +105,7 @@ func NewWithOptions(opts Options) *Engine {
 		opts.Hive, _ = hive.NewStore("")
 	}
 	if opts.RCI == nil {
-		opts.RCI, _ = rci.NewEngine(opts.Hive.BaseDir())
+		opts.RCI = rci.NewEngine(opts.Hive.BaseDir())
 	}
 	opts.Version = version.Resolve(opts.Version)
 

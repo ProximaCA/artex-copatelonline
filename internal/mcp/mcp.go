@@ -71,7 +71,7 @@ func New(cfg Config) *Server {
 		cfg.Hive, _ = hive.NewStore("")
 	}
 	if cfg.RCI == nil {
-		cfg.RCI, _ = rci.NewEngine(cfg.Hive.BaseDir())
+		cfg.RCI = rci.NewEngine(cfg.Hive.BaseDir())
 	}
 	cfg.Version = version.Resolve(cfg.Version)
 	allowed, allowAny := BuildAllowedHosts(cfg.BindHost, cfg.AllowedHosts)

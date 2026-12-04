@@ -17,10 +17,7 @@ import (
 
 func TestDiagnoseCycleFeedbackAndReadOnlyGuarantees(t *testing.T) {
 	projDir := t.TempDir()
-	eng, err := NewEngine(projDir)
-	if err != nil {
-		t.Fatalf("NewEngine: %v", err)
-	}
+	eng := NewEngine(projDir)
 
 	// Read-only Status on nonexistent project must return ErrStateNotFound without creating directories.
 	if _, sErr := eng.Status("missing-slug"); !errors.Is(sErr, ErrStateNotFound) {
@@ -149,7 +146,7 @@ func TestDiagnoseCycleFeedbackAndReadOnlyGuarantees(t *testing.T) {
 			t.Fatalf("ring buffer cycle failed: %v", cErr)
 		}
 	}
-	reloadedEng, _ := NewEngine(projDir)
+	reloadedEng := NewEngine(projDir)
 	st, err := reloadedEng.Status(pmClean.ProjectSlug)
 	if err != nil {
 		t.Fatalf("Status after reload failed: %v", err)
@@ -223,10 +220,7 @@ func TestBuildProbeContextRouteNormalizationBoundedIDsAndWave1ChainGuard(t *test
 
 func TestCloneReportUpstreamRCI2IsolationAndAtomicPersistCleanup(t *testing.T) {
 	baseDir := t.TempDir()
-	eng, err := NewEngine(baseDir)
-	if err != nil {
-		t.Fatalf("NewEngine: %v", err)
-	}
+	eng := NewEngine(baseDir)
 	pm := hive.ProjectMemory{
 		ProjectSlug: "rci2-clone-test",
 		TaskMode:    hive.ModeImprove,
@@ -265,10 +259,7 @@ func TestCloneReportUpstreamRCI2IsolationAndAtomicPersistCleanup(t *testing.T) {
 }
 
 func BenchmarkRCICycleParallel(b *testing.B) {
-	eng, err := NewEngine("")
-	if err != nil {
-		b.Fatalf("NewEngine: %v", err)
-	}
+	eng := NewEngine("")
 	pm := hive.ProjectMemory{
 		ProjectSlug: "bench-target-a1b2c3",
 		TargetURL:   "https://bench.example.com",

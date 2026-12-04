@@ -540,10 +540,7 @@ func runRCI(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 
-	eng, err := rci.NewEngine(resolvedDir)
-	if err != nil {
-		return err
-	}
+	eng := rci.NewEngine(resolvedDir)
 	act := strings.ToLower(strings.TrimSpace(*action))
 	if act == "" {
 		act = "cycle"

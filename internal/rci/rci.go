@@ -153,7 +153,7 @@ type Engine struct {
 }
 
 // NewEngine initializes a bounded RCI Engine optionally backed by projectsDir on disk.
-func NewEngine(projectsDir string) (*Engine, error) {
+func NewEngine(projectsDir string) *Engine {
 	clean := strings.TrimSpace(projectsDir)
 	if clean != "" {
 		clean = filepath.Clean(clean)
@@ -161,7 +161,7 @@ func NewEngine(projectsDir string) (*Engine, error) {
 	return &Engine{
 		baseDir: clean,
 		states:  make(map[string]*ProjectState),
-	}, nil
+	}
 }
 
 // DefaultPolicy returns the baseline Generation-0 vulnerability-harness policy before any RCI mutations.

@@ -404,3 +404,62 @@ func TestLoadLessonsEvictsLowestPriorityInsteadOfEarliestCurated(t *testing.T) {
 		t.Fatalf("expected curated high-hit LSN-001 preserved at top, got first=%+v", loaded[0])
 	}
 }
+
+func TestListLessonsSanitizesLegacyDiskEntriesAndUnauthorizedHintNoSelfRedact(t *testing.T) {
+	baseDir := t.TempDir()
+	globalDir := filepath.Join(baseDir, globalLessonsDirName)
+	if err := os.MkdirAll(globalDir, 0o700); err != nil {
+		t.Fatalf("mkdir _global: %v", err)
+	}
+	tampered := []AgentLesson{{
+		ID:           "LSN-001",
+		Scope:        "tool_call",
+		Tool:         "https://secret.internal.corp/api",
+		ErrorCode:    "UNKNOWN_TOOL",
+		Mistake:      "Called with COPATEL_ADMIN_TOKEN=topsecret999 and 10.20.30.40",
+		CorrectUsage: "Use sk_live_legacy12345 on https://internal.corp/admin",
+		AgentID:      "agent-10.0.0.1",
+		Hits:         3,
+	}}
+	raw, _ := json.Marshal(tampered)
+	if err := os.WriteFile(filepath.Join(globalDir, "lessons.json"), raw, 0o600); err != nil {
+		t.Fatalf("write legacy lessons.json: %v", err)
+	}
+
+	store, err := NewStore(baseDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	listed, err := store.ListLessons()
+	if err != nil || len(listed) != 1 {
+		t.Fatalf("ListLessons: err=%v listed=%+v", err, listed)
+	}
+	for _, leak := range []string{"secret.internal.corp", "topsecret999", "10.20.30.40", "sk_live_legacy12345", "internal.corp", "10.0.0.1"} {
+		joined := listed[0].Tool + " " + listed[0].Mistake + " " + listed[0].CorrectUsage + " " + listed[0].AgentID
+		if strings.Contains(joined, leak) {
+			t.Fatalf("expected legacy disk secret %q scrubbed on ListLessons(), got %+v", leak, listed[0])
+		}
+	}
+	if listed[0].Tool != "unknown_tool" {
+		t.Fatalf("expected UNKNOWN_TOOL normalized on load, got %q", listed[0].Tool)
+	}
+
+	// Verify UNAUTHORIZED canonical auto-lesson does not self-redact its own guidance.
+	store.RecordAutoLesson("copatel_project_context", "UNAUTHORIZED", "admin token required", "")
+	after, err := store.ListLessons()
+	if err != nil {
+		t.Fatalf("ListLessons after UNAUTHORIZED: %v", err)
+	}
+	foundUnauth := false
+	for _, l := range after {
+		if l.ErrorCode == "UNAUTHORIZED" {
+			foundUnauth = true
+			if strings.Contains(l.CorrectUsage, "[redacted") || !strings.Contains(l.CorrectUsage, "COPATEL_ADMIN_TOKEN") {
+				t.Fatalf("expected clean unredacted UNAUTHORIZED hint, got %q", l.CorrectUsage)
+			}
+		}
+	}
+	if !foundUnauth {
+		t.Fatalf("expected UNAUTHORIZED auto-captured lesson present")
+	}
+}

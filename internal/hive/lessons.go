@@ -277,12 +277,31 @@ func (s *Store) loadLessonsReadOnlyLocked() error {
 	if err := json.Unmarshal(raw, &loaded); err != nil {
 		return safeLessonStorageErr("corrupt", "_global/lessons.json", err)
 	}
+	for i := range loaded {
+		loaded[i] = sanitizeLoadedLesson(loaded[i])
+	}
 	for len(loaded) > maxGlobalLessons {
 		evictLowestPriorityLesson(&loaded)
 	}
 	s.lessons = loaded
 	s.lessonsLoaded = true
 	return nil
+}
+
+func sanitizeLoadedLesson(l AgentLesson) AgentLesson {
+	l.ID = sanitizeLessonIdentifier(l.ID, 32)
+	l.ErrorCode = strings.ToUpper(sanitizeLessonIdentifier(l.ErrorCode, 48))
+	l.Scope = normalizeLessonScope(l.Scope, l.ErrorCode)
+	l.Tool = sanitizeLessonIdentifier(l.Tool, 64)
+	if l.ErrorCode == "UNKNOWN_TOOL" {
+		l.Tool = "unknown_tool"
+	}
+	l.Mistake = sanitizeLessonText(l.Mistake, maxLessonTextBytes)
+	l.CorrectUsage = sanitizeLessonText(l.CorrectUsage, maxLessonTextBytes)
+	l.AgentID = sanitizeLessonIdentifier(l.AgentID, 64)
+	l.CreatedUTC = sanitizeSingleLine(l.CreatedUTC, 48)
+	l.UpdatedUTC = sanitizeSingleLine(l.UpdatedUTC, 48)
+	return l
 }
 
 func (s *Store) persistLessonsLocked() error {
@@ -405,7 +424,7 @@ func canonicalLessonFix(tool, errCode string) string {
 		}
 		return "Initialize project memory with copatel_memory_record or copatel_project_context before read-only queries."
 	case "UNAUTHORIZED":
-		return "Pass the admin bearer token in the Authorization header (COPATEL_ADMIN_TOKEN) over HTTP, or run local stdio copatel mcp."
+		return "Pass COPATEL_ADMIN_TOKEN via HTTP Authorization header (RFC 6750), or run local stdio copatel mcp."
 	case "ALREADY_SPOKE_IN_ROUND":
 		return "Each agent proposes once per brainstorm round; wait for peers or pass advance_round=true to open the next round."
 	case "BRAINSTORM_NOT_FOUND":

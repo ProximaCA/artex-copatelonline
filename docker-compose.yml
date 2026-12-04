@@ -3,12 +3,13 @@ services:
     build:
       context: .
       args:
-        VERSION: ${COPATEL_VERSION:-v2.2.4}
-    image: copatel:${COPATEL_VERSION:-v2.2.4}
+        VERSION: ${COPATEL_VERSION:-v2.3.0}
+    image: copatel:${COPATEL_VERSION:-v2.3.0}
     ports:
       - "${COPATEL_BIND_ADDR:-127.0.0.1}:8790:8790"
     environment:
       COPATEL_TELEMETRY_FILE: /data/telemetry.jsonl
+      COPATEL_PROJECTS_DIR: /data/projects
       COPATEL_ADMIN_TOKEN: ${COPATEL_ADMIN_TOKEN:-}
       COPATEL_ALLOWED_HOSTS: ${COPATEL_ALLOWED_HOSTS:-}
       COPATEL_TRUST_PROXY: ${COPATEL_TRUST_PROXY:-false}

@@ -1,0 +1,1660 @@
+// Package hive implements per-target persistent project memory, low/medium-to-critical chain synthesis, anti-premature-stop gates, and stigmergic colony brainstorm boards.
+package hive
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/ProximaCA/artex-copatelonline/internal/planner"
+)
+
+// RoleScout maps new surface endpoints, parameters, and trust boundaries in Wave 1.
+const RoleScout = "scout"
+
+// RoleForager expands high-pheromone leads and sibling routes around active surfaces.
+const RoleForager = "forager"
+
+// RoleAlchemist correlates accumulated low and medium signals into cross-layer critical chains.
+const RoleAlchemist = "alchemist"
+
+// RoleCritic challenges weak assumptions and filters noisy trails during brainstorm rounds.
+const RoleCritic = "critic"
+
+// RoleGuard verifies concrete HTTP evidence and enforces completion gates before reporting.
+const RoleGuard = "guard"
+
+const (
+	maxProjectFindings = 512
+	maxProjectRoutes   = 1024
+	maxProjectLeads    = 256
+	maxProjectChains   = 128
+	maxBrainstorms     = 64
+	maxProposalsPerBar = 64
+	maxTextBytes       = 1024
+)
+
+// ErrBrainstormNotFound is returned when a bar_id cannot be found in project memory.
+var ErrBrainstormNotFound = errors.New("brainstorm session not found")
+
+// ErrAlreadySpokeInRound is returned when the same agent submits multiple proposals in one round without advancing.
+var ErrAlreadySpokeInRound = errors.New("agent already spoke in the current brainstorm round")
+
+// FindingSignal represents an observed low/medium/high/critical finding stored in project memory.
+type FindingSignal struct {
+	ID         string `json:"id"`
+	Severity   string `json:"severity"`
+	Category   string `json:"category"`
+	Layer      string `json:"layer"`
+	Endpoint   string `json:"endpoint"`
+	Summary    string `json:"summary"`
+	AgentID    string `json:"agent_id,omitempty"`
+	Verified   bool   `json:"verified"`
+	Expanded   bool   `json:"expanded"`
+	CreatedUTC string `json:"created_utc"`
+}
+
+// OpenLead represents a sibling route or follow-up surface hypothesis auto-derived from prior discoveries.
+type OpenLead struct {
+	ID            string `json:"id"`
+	Kind          string `json:"kind"`
+	ResourceScope string `json:"resource_scope"`
+	SuggestedPath string `json:"suggested_path"`
+	Rationale     string `json:"rationale"`
+	SourceFinding string `json:"source_finding,omitempty"`
+	Status        string `json:"status"` // pending | verified | ruled_out
+	CreatedUTC    string `json:"created_utc"`
+}
+
+// ChainCandidate represents a composite high/critical risk hypothesis synthesized from multiple low/medium findings.
+type ChainCandidate struct {
+	ID             string   `json:"id"`
+	Title          string   `json:"title"`
+	Rule           string   `json:"rule"`
+	TargetSeverity string   `json:"target_severity"`
+	RecommendedW2  string   `json:"recommended_method"`
+	SourceFindings []string `json:"source_findings"`
+	Hypothesis     string   `json:"hypothesis"`
+	PriorityScore  float64  `json:"priority_score"`
+	Status         string   `json:"status"` // pending | verified | ruled_out
+	CreatedUTC     string   `json:"created_utc"`
+}
+
+// RoleAssignment binds a swarm worker slot to a bio-inspired colony role and model tier.
+type RoleAssignment struct {
+	Seat      int    `json:"seat"`
+	AgentSlot string `json:"agent_slot"`
+	Role      string `json:"role"`
+	ModelTier string `json:"model_tier"`
+	WaveFocus int    `json:"wave_focus"`
+	Mandate   string `json:"mandate"`
+}
+
+// ProposalVote records a peer endorsement or critic challenge on a brainstorm proposal.
+type ProposalVote struct {
+	AgentID string `json:"agent_id"`
+	Role    string `json:"role,omitempty"`
+	Verdict string `json:"verdict"` // support | challenge
+	Note    string `json:"note,omitempty"`
+}
+
+// BarProposal represents a single non-interrupting contribution at the colony brainstorm table.
+type BarProposal struct {
+	ID             string         `json:"id"`
+	Round          int            `json:"round"`
+	Seat           int            `json:"seat"`
+	AgentID        string         `json:"agent_id"`
+	Role           string         `json:"role"`
+	Hypothesis     string         `json:"hypothesis"`
+	FindingIDs     []string       `json:"finding_ids,omitempty"`
+	Confidence     float64        `json:"confidence"`
+	EstimatedEVUSD float64        `json:"estimated_ev_usd"`
+	PheromoneScore float64        `json:"pheromone_score"`
+	Votes          []ProposalVote `json:"votes,omitempty"`
+	CreatedUTC     string         `json:"created_utc"`
+}
+
+// SwarmTaskSlice assigns a concrete collaborative sub-task to each colony role when executing a consensus hypothesis together.
+type SwarmTaskSlice struct {
+	Role      string `json:"role"`
+	ModelTier string `json:"model_tier"`
+	Directive string `json:"directive"`
+}
+
+// ConsensusDecision captures the winning collective plan elected by the colony brainstorm.
+type ConsensusDecision struct {
+	WinningProposalID string           `json:"winning_proposal_id"`
+	WinningAgentID    string           `json:"winning_agent_id"`
+	SharedHypothesis  string           `json:"shared_hypothesis"`
+	PheromoneScore    float64          `json:"pheromone_score"`
+	SourceFindings    []string         `json:"source_findings,omitempty"`
+	RoleSlices        []SwarmTaskSlice `json:"role_slices"`
+	DecidedUTC        string           `json:"decided_utc"`
+}
+
+// BarSession tracks a structured multi-agent brainstorm table ("10 agents in a bar") for a target project.
+type BarSession struct {
+	ID           string             `json:"id"`
+	Topic        string             `json:"topic"`
+	SharedTask   bool               `json:"shared_task"`
+	Participants int                `json:"participants"`
+	Round        int                `json:"round"`
+	CurrentSeat  int                `json:"current_seat"`
+	Status       string             `json:"status"` // open | converged
+	Seats        []RoleAssignment   `json:"seats"`
+	Proposals    []BarProposal      `json:"proposals"`
+	Consensus    *ConsensusDecision `json:"consensus,omitempty"`
+	CreatedUTC   string             `json:"created_utc"`
+	UpdatedUTC   string             `json:"updated_utc"`
+}
+
+// ProjectStats summarizes finding counts and unresolved investigative obligations for a target project.
+type ProjectStats struct {
+	TotalRoutes       int `json:"total_routes"`
+	LowCount          int `json:"low_count"`
+	MediumCount       int `json:"medium_count"`
+	HighCriticalCount int `json:"high_critical_count"`
+	UnexpandedMediums int `json:"unexpanded_mediums"`
+	PendingLeads      int `json:"pending_leads"`
+	PendingChains     int `json:"pending_chains"`
+	ActiveBrainstorms int `json:"active_brainstorms"`
+}
+
+// ProjectMemory holds the persistent cross-agent knowledge base for a single target project.
+type ProjectMemory struct {
+	ProjectSlug string           `json:"project_slug"`
+	TargetURL   string           `json:"target_url"`
+	ProjectDir  string           `json:"project_dir,omitempty"`
+	CreatedUTC  string           `json:"created_utc"`
+	UpdatedUTC  string           `json:"updated_utc"`
+	KnownRoutes []string         `json:"known_routes,omitempty"`
+	Findings    []FindingSignal  `json:"findings,omitempty"`
+	OpenLeads   []OpenLead       `json:"open_leads,omitempty"`
+	Chains      []ChainCandidate `json:"chain_candidates,omitempty"`
+	Brainstorms []BarSession     `json:"brainstorms,omitempty"`
+	Stats       ProjectStats     `json:"stats"`
+}
+
+// ProjectBrief is a compact onboarding summary attached automatically to copatel_session_start responses.
+type ProjectBrief struct {
+	ProjectSlug        string        `json:"project_slug"`
+	ProjectDir         string        `json:"project_dir,omitempty"`
+	Stats              ProjectStats  `json:"stats"`
+	TopPendingChains   []string      `json:"top_pending_chains,omitempty"`
+	TopPendingLeads    []string      `json:"top_pending_leads,omitempty"`
+	LatestConsensus    string        `json:"latest_consensus,omitempty"`
+	RecommendedActions []string      `json:"recommended_actions,omitempty"`
+	ColonyRoster       []RoleSummary `json:"colony_roster,omitempty"`
+}
+
+// RoleSummary condenses how many worker slots are assigned to each colony caste.
+type RoleSummary struct {
+	Role  string `json:"role"`
+	Count int    `json:"count"`
+}
+
+// RecordInput carries a new finding, discovered route, or lead/chain status resolution into project memory.
+type RecordInput struct {
+	Project    string `json:"project"`
+	TargetURL  string `json:"target_url"`
+	Endpoint   string `json:"endpoint"`
+	Severity   string `json:"severity"`
+	Category   string `json:"category"`
+	Layer      string `json:"layer"`
+	Summary    string `json:"summary"`
+	AgentID    string `json:"agent_id"`
+	Verified   bool   `json:"verified"`
+	ResolveID  string `json:"resolve_id"`
+	Resolution string `json:"resolution"` // verified | ruled_out
+}
+
+// RecordResult reports the updated state and newly synthesized leads/chains after recording a signal.
+type RecordResult struct {
+	ProjectSlug     string           `json:"project_slug"`
+	ProjectDir      string           `json:"project_dir,omitempty"`
+	RecordedFinding *FindingSignal   `json:"recorded_finding,omitempty"`
+	ResolvedItemID  string           `json:"resolved_item_id,omitempty"`
+	NewLeads        []OpenLead       `json:"new_leads,omitempty"`
+	NewChains       []ChainCandidate `json:"new_chains,omitempty"`
+	Stats           ProjectStats     `json:"stats"`
+	NextDirectives  []string         `json:"next_directives,omitempty"`
+}
+
+// SessionBudgetState supplies optional runtime Wave-1/Wave-2 spend context to EvaluateFinishGate.
+type SessionBudgetState struct {
+	Attached       bool
+	TotalBudgetUSD float64
+	RemainingUSD   float64
+	Wave2SpentUSD  float64
+	EnableChains   bool
+}
+
+// FinishVerdict reports whether an agent or swarm is allowed to conclude or must continue investigating open signals.
+type FinishVerdict struct {
+	CanStop         bool         `json:"can_stop"`
+	ProjectSlug     string       `json:"project_slug"`
+	Reason          string       `json:"reason"`
+	BlockingReasons []string     `json:"blocking_reasons,omitempty"`
+	NextDirectives  []string     `json:"next_directives,omitempty"`
+	Stats           ProjectStats `json:"stats"`
+}
+
+// BrainstormInput parameterizes operations on the multi-agent Bar Brainstorm board.
+type BrainstormInput struct {
+	Project        string   `json:"project"`
+	TargetURL      string   `json:"target_url"`
+	Action         string   `json:"action"` // open | propose | vote | converge | status
+	BarID          string   `json:"bar_id"`
+	Topic          string   `json:"topic"`
+	SharedTask     bool     `json:"shared_task"`
+	Participants   int      `json:"participants"`
+	AdvanceRound   bool     `json:"advance_round"`
+	AgentID        string   `json:"agent_id"`
+	Role           string   `json:"role"`
+	Hypothesis     string   `json:"hypothesis"`
+	FindingIDs     []string `json:"finding_ids"`
+	Confidence     float64  `json:"confidence"`
+	EstimatedEVUSD float64  `json:"estimated_ev_usd"`
+	ProposalID     string   `json:"proposal_id"`
+	Verdict        string   `json:"verdict"` // support | challenge
+	Note           string   `json:"note"`
+}
+
+// Store manages thread-safe in-memory and optional on-disk (<baseDir>/<project_slug>/) project memories.
+type Store struct {
+	mu       sync.Mutex
+	baseDir  string
+	projects map[string]*ProjectMemory
+}
+
+// NewStore creates a project memory Store backed by baseDir (or pure in-memory when baseDir is empty).
+func NewStore(baseDir string) (*Store, error) {
+	cleanBase := strings.TrimSpace(baseDir)
+	if cleanBase != "" {
+		cleanBase = filepath.Clean(cleanBase)
+		if err := os.MkdirAll(cleanBase, 0o700); err != nil {
+			return nil, fmt.Errorf("create projects directory: %w", err)
+		}
+	}
+	return &Store{
+		baseDir:  cleanBase,
+		projects: make(map[string]*ProjectMemory),
+	}, nil
+}
+
+// BaseDir returns the configured root directory for per-target project folders, or empty when in-memory only.
+func (s *Store) BaseDir() string {
+	if s == nil {
+		return ""
+	}
+	return s.baseDir
+}
+
+// SlugifyTarget derives a path-safe, idempotent, deterministic folder slug for a target URL or explicit project name.
+func SlugifyTarget(targetURL, explicitProject string) string {
+	raw := strings.TrimSpace(explicitProject)
+	if isCanonicalSlug(raw) {
+		return strings.ToLower(raw)
+	}
+	seed := raw
+	if raw == "" {
+		raw = strings.TrimSpace(targetURL)
+		seed = raw
+		if parsed, err := url.Parse(raw); err == nil && parsed.Host != "" {
+			raw = strings.ToLower(parsed.Host)
+			seed = strings.ToLower(parsed.Scheme + "://" + parsed.Host)
+		}
+	}
+	if raw == "" {
+		return "default-project"
+	}
+
+	var b strings.Builder
+	lastDash := false
+	for _, r := range strings.ToLower(raw) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+			b.WriteRune(r)
+			lastDash = false
+		default:
+			if !lastDash && b.Len() > 0 {
+				b.WriteByte('-')
+				lastDash = true
+			}
+		}
+	}
+	slug := strings.Trim(b.String(), "-")
+	if slug == "" {
+		slug = "target"
+	}
+	if len(slug) > 44 {
+		slug = strings.Trim(slug[:44], "-")
+	}
+	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(seed))))
+	return slug + "-" + hex.EncodeToString(sum[:3])
+}
+
+func isCanonicalSlug(s string) bool {
+	lower := strings.ToLower(strings.TrimSpace(s))
+	if len(lower) < 8 || len(lower) > 51 {
+		return false
+	}
+	idx := strings.LastIndexByte(lower, '-')
+	if idx <= 0 || len(lower)-idx-1 != 6 {
+		return false
+	}
+	suffix := lower[idx+1:]
+	for i := range len(suffix) {
+		c := suffix[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	prefix := lower[:idx]
+	prevDash := true
+	for i := range len(prefix) {
+		c := prefix[i]
+		switch {
+		case (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'):
+			prevDash = false
+		case c == '-' && !prevDash:
+			prevDash = true
+		default:
+			return false
+		}
+	}
+	return !prevDash
+}
+
+// AssignColonyRoles distributes workerCount slots across bee/ant colony castes (scout, forager, alchemist, critic, guard).
+func AssignColonyRoles(workerCount int) []RoleAssignment {
+	if workerCount <= 0 {
+		workerCount = 6
+	}
+	if workerCount > 64 {
+		workerCount = 64
+	}
+
+	roles := make([]string, 0, workerCount)
+	switch workerCount {
+	case 1:
+		roles = append(roles, RoleAlchemist)
+	case 2:
+		roles = append(roles, RoleScout, RoleAlchemist)
+	case 3:
+		roles = append(roles, RoleScout, RoleAlchemist, RoleGuard)
+	case 4:
+		roles = append(roles, RoleScout, RoleForager, RoleAlchemist, RoleGuard)
+	default:
+		nGuard := max(1, workerCount/10)
+		nCritic := max(1, workerCount/8)
+		nAlchemist := max(1, (workerCount*2+4)/10)
+		rem := workerCount - (nGuard + nCritic + nAlchemist)
+		nScout := (rem + 1) / 2
+		nForager := rem - nScout
+		for range nScout {
+			roles = append(roles, RoleScout)
+		}
+		for range nForager {
+			roles = append(roles, RoleForager)
+		}
+		for range nAlchemist {
+			roles = append(roles, RoleAlchemist)
+		}
+		for range nCritic {
+			roles = append(roles, RoleCritic)
+		}
+		for range nGuard {
+			roles = append(roles, RoleGuard)
+		}
+	}
+
+	out := make([]RoleAssignment, 0, len(roles))
+	for i, role := range roles {
+		tier := "routine"
+		wave := 1
+		mandate := "Map exposed endpoints, parameters, and trust boundaries; record all routes and low/medium clues."
+		switch role {
+		case RoleForager:
+			tier = "routine"
+			wave = 1
+			mandate = "Follow high-pheromone trails and inspect sibling endpoints derived from prior discoveries."
+		case RoleAlchemist:
+			tier = "flagship"
+			wave = 2
+			mandate = "Synthesize accumulated low and medium findings into verified cross-layer critical risk chains."
+		case RoleCritic:
+			tier = "flagship"
+			wave = 2
+			mandate = "Challenge weak assumptions in Bar Brainstorm rounds and filter false-positive traps early."
+		case RoleGuard:
+			tier = "routine"
+			wave = 2
+			mandate = "Verify concrete HTTP request/response evidence via copatel_validate and enforce copatel_finish_check."
+		}
+		out = append(out, RoleAssignment{
+			Seat:      i + 1,
+			AgentSlot: fmt.Sprintf("agent-%d", i+1),
+			Role:      role,
+			ModelTier: tier,
+			WaveFocus: wave,
+			Mandate:   mandate,
+		})
+	}
+	return out
+}
+
+// SummarizeRoles condenses a RoleAssignment slice into per-role counts.
+func SummarizeRoles(roster []RoleAssignment) []RoleSummary {
+	order := []string{RoleScout, RoleForager, RoleAlchemist, RoleCritic, RoleGuard}
+	counts := make(map[string]int, len(order))
+	for _, r := range roster {
+		counts[r.Role]++
+	}
+	var out []RoleSummary
+	for _, k := range order {
+		if counts[k] > 0 {
+			out = append(out, RoleSummary{Role: k, Count: counts[k]})
+		}
+	}
+	return out
+}
+
+// LoadOrInit loads an existing project memory from memory/disk or initializes a fresh one for targetURL/project.
+func (s *Store) LoadOrInit(targetURL, explicitProject string) (ProjectMemory, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	pm, err := s.getOrLoadLocked(targetURL, explicitProject)
+	if err != nil {
+		return ProjectMemory{}, err
+	}
+	if err := s.persistLocked(pm); err != nil {
+		return ProjectMemory{}, err
+	}
+	return cloneProjectMemory(pm), nil
+}
+
+// BriefForLaunch initializes/loads project memory and returns a compact onboarding brief for newly spawned agents.
+func (s *Store) BriefForLaunch(targetURL, explicitProject string, workerCount int) ProjectBrief {
+	pm, err := s.LoadOrInit(targetURL, explicitProject)
+	if err != nil {
+		slug := SlugifyTarget(targetURL, explicitProject)
+		return ProjectBrief{ProjectSlug: slug}
+	}
+	roster := AssignColonyRoles(workerCount)
+	brief := ProjectBrief{
+		ProjectSlug:  pm.ProjectSlug,
+		ProjectDir:   pm.ProjectDir,
+		Stats:        pm.Stats,
+		ColonyRoster: SummarizeRoles(roster),
+	}
+	for _, c := range pm.Chains {
+		if c.Status == "pending" && len(brief.TopPendingChains) < 3 {
+			brief.TopPendingChains = append(brief.TopPendingChains, fmt.Sprintf("%s: %s (%s)", c.ID, c.Title, strings.Join(c.SourceFindings, "+")))
+		}
+	}
+	for _, l := range pm.OpenLeads {
+		if l.Status == "pending" && len(brief.TopPendingLeads) < 3 {
+			brief.TopPendingLeads = append(brief.TopPendingLeads, fmt.Sprintf("%s: %s", l.ID, l.SuggestedPath))
+		}
+	}
+	for i := len(pm.Brainstorms) - 1; i >= 0; i-- {
+		if pm.Brainstorms[i].Consensus != nil {
+			brief.LatestConsensus = pm.Brainstorms[i].Consensus.SharedHypothesis
+			break
+		}
+	}
+	brief.RecommendedActions = computeDirectives(&pm)
+	return brief
+}
+
+// Record stores a discovered finding/route or resolves an open lead/chain, triggering chain synthesis and sibling expansion.
+func (s *Store) Record(in RecordInput) (RecordResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	pm, err := s.getOrLoadLocked(in.TargetURL, in.Project)
+	if err != nil {
+		return RecordResult{}, err
+	}
+	nowUTC := time.Now().UTC().Format(time.RFC3339)
+	pm.UpdatedUTC = nowUTC
+
+	var res RecordResult
+	res.ProjectSlug = pm.ProjectSlug
+	res.ProjectDir = pm.ProjectDir
+
+	cleanEndpoint := normalizeEndpoint(in.Endpoint, in.TargetURL)
+	if cleanEndpoint != "" {
+		addRouteIfMissing(pm, cleanEndpoint)
+		markMatchingLeadsVisited(pm, cleanEndpoint)
+	}
+
+	if resID := strings.TrimSpace(in.ResolveID); resID != "" {
+		status := normalizeResolution(in.Resolution)
+		if resolveItem(pm, resID, status) {
+			res.ResolvedItemID = resID
+		}
+	}
+
+	cleanSummary := truncateUTF8(in.Summary, maxTextBytes)
+	cleanSev := normalizeSeverity(in.Severity)
+	if cleanSummary != "" || cleanSev != "" {
+		if cleanSev == "" {
+			cleanSev = "low"
+		}
+		cat := inferCategory(in.Category, cleanSummary, cleanEndpoint)
+		layer := normalizeLayer(in.Layer, cleanEndpoint, cat)
+		sig := FindingSignal{
+			ID:         fmt.Sprintf("F-%03d", len(pm.Findings)+1),
+			Severity:   cleanSev,
+			Category:   cat,
+			Layer:      layer,
+			Endpoint:   cleanEndpoint,
+			Summary:    cleanSummary,
+			AgentID:    truncateUTF8(in.AgentID, 64),
+			Verified:   in.Verified,
+			Expanded:   cleanSev != "medium",
+			CreatedUTC: nowUTC,
+		}
+		markPriorMediumsExpandedIfRelated(pm, sig)
+		if len(pm.Findings) < maxProjectFindings {
+			pm.Findings = append(pm.Findings, sig)
+		}
+		res.RecordedFinding = &sig
+
+		if cleanEndpoint != "" {
+			res.NewLeads = append(res.NewLeads, deriveSiblingLeads(pm, cleanEndpoint, sig.ID, nowUTC)...)
+		}
+		res.NewChains = append(res.NewChains, synthesizeChains(pm, nowUTC)...)
+	} else if cleanEndpoint != "" {
+		res.NewLeads = append(res.NewLeads, deriveSiblingLeads(pm, cleanEndpoint, "", nowUTC)...)
+	}
+
+	recomputeStats(pm)
+	if err := s.persistLocked(pm); err != nil {
+		return RecordResult{}, err
+	}
+	res.Stats = pm.Stats
+	res.NextDirectives = computeDirectives(pm)
+	return res, nil
+}
+
+// EvaluateFinishGate checks whether an agent/swarm may stop or must keep investigating unchained mediums and sibling leads.
+func (s *Store) EvaluateFinishGate(targetURL, explicitProject string, budget SessionBudgetState) (FinishVerdict, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	pm, err := s.getOrLoadLocked(targetURL, explicitProject)
+	if err != nil {
+		return FinishVerdict{}, err
+	}
+	recomputeStats(pm)
+
+	verdict := FinishVerdict{
+		ProjectSlug: pm.ProjectSlug,
+		Stats:       pm.Stats,
+	}
+
+	hasBudget := true
+	if budget.Attached && budget.TotalBudgetUSD > 0 {
+		ratio := budget.RemainingUSD / budget.TotalBudgetUSD
+		if budget.RemainingUSD <= 0.75 || ratio <= 0.12 {
+			hasBudget = false
+		}
+	}
+
+	if !hasBudget {
+		verdict.CanStop = true
+		verdict.Reason = "budget_exhausted_clean_stop"
+		return verdict, nil
+	}
+
+	var reasons []string
+	if pm.Stats.PendingChains > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d synthesized medium/low->critical chain candidate(s) remain unverified", pm.Stats.PendingChains))
+	}
+	if pm.Stats.UnexpandedMediums > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d medium finding(s) have not been expanded into deeper chain or sibling checks", pm.Stats.UnexpandedMediums))
+	}
+	if pm.Stats.PendingLeads > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d sibling endpoint lead(s) derived from active routes remain unchecked", pm.Stats.PendingLeads))
+	}
+
+	totalSignals := pm.Stats.LowCount + pm.Stats.MediumCount + pm.Stats.HighCriticalCount
+	if pm.Stats.HighCriticalCount == 0 && totalSignals > 0 && totalSignals <= 3 && budget.Attached && budget.EnableChains && budget.TotalBudgetUSD >= 5.0 && budget.Wave2SpentUSD <= 0 {
+		reasons = append(reasons, "shallow surface stop blocked: only low/medium findings recorded while Wave-2 M3 chain reserve is untouched")
+	}
+
+	if len(reasons) > 0 {
+		verdict.CanStop = false
+		verdict.Reason = "premature_stop_blocked_open_signals"
+		verdict.BlockingReasons = reasons
+		verdict.NextDirectives = computeDirectives(pm)
+		return verdict, nil
+	}
+
+	verdict.CanStop = true
+	verdict.Reason = "all_synthesized_chains_and_leads_resolved"
+	return verdict, nil
+}
+
+// Brainstorm executes a turn-based multi-agent Bar Brainstorm operation (open, propose, vote, converge, status).
+func (s *Store) Brainstorm(in BrainstormInput) (BarSession, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	pm, err := s.getOrLoadLocked(in.TargetURL, in.Project)
+	if err != nil {
+		return BarSession{}, err
+	}
+	nowUTC := time.Now().UTC().Format(time.RFC3339)
+	action := strings.ToLower(strings.TrimSpace(in.Action))
+	if action == "" {
+		action = "status"
+	}
+
+	switch action {
+	case "open":
+		participants := in.Participants
+		if participants <= 0 {
+			participants = 10
+		}
+		if participants > 64 {
+			participants = 64
+		}
+		topic := truncateUTF8(in.Topic, 256)
+		if topic == "" {
+			topic = "Synthesize accumulated low/medium clues into a unified critical verification plan"
+		}
+		bar := BarSession{
+			ID:           fmt.Sprintf("bar-%03d", len(pm.Brainstorms)+1),
+			Topic:        topic,
+			SharedTask:   in.SharedTask,
+			Participants: participants,
+			Round:        1,
+			CurrentSeat:  1,
+			Status:       "open",
+			Seats:        AssignColonyRoles(participants),
+			Proposals:    []BarProposal{},
+			CreatedUTC:   nowUTC,
+			UpdatedUTC:   nowUTC,
+		}
+		if len(pm.Brainstorms) >= maxBrainstorms {
+			pm.Brainstorms = pm.Brainstorms[1:]
+		}
+		pm.Brainstorms = append(pm.Brainstorms, bar)
+		recomputeStats(pm)
+		if err := s.persistLocked(pm); err != nil {
+			return BarSession{}, err
+		}
+		return cloneBarSession(&bar), nil
+
+	case "propose":
+		bar, err := findBarMutable(pm, in.BarID)
+		if err != nil {
+			return BarSession{}, err
+		}
+		if in.AdvanceRound {
+			bar.Round++
+			bar.CurrentSeat = 1
+		}
+		agentID := truncateUTF8(in.AgentID, 64)
+		if agentID == "" {
+			agentID = fmt.Sprintf("agent-%d", bar.CurrentSeat)
+		}
+		for _, p := range bar.Proposals {
+			if p.Round == bar.Round && strings.EqualFold(p.AgentID, agentID) {
+				return BarSession{}, fmt.Errorf("%w: %s in round %d", ErrAlreadySpokeInRound, agentID, bar.Round)
+			}
+		}
+		seat := bar.CurrentSeat
+		role := normalizeRole(in.Role)
+		if role == "" && seat >= 1 && seat <= len(bar.Seats) {
+			role = bar.Seats[seat-1].Role
+		}
+		if role == "" {
+			role = RoleForager
+		}
+		conf := in.Confidence
+		if math.IsNaN(conf) || math.IsInf(conf, 0) || conf <= 0 {
+			conf = 0.65
+		}
+		if conf > 1.0 {
+			conf = 1.0
+		}
+		ev := in.EstimatedEVUSD
+		if math.IsNaN(ev) || math.IsInf(ev, 0) || ev < 0 {
+			ev = 0
+		}
+		validRefs := filterExistingFindingIDs(pm, in.FindingIDs)
+		prop := BarProposal{
+			ID:             fmt.Sprintf("P-%02d", len(bar.Proposals)+1),
+			Round:          bar.Round,
+			Seat:           seat,
+			AgentID:        agentID,
+			Role:           role,
+			Hypothesis:     truncateUTF8(in.Hypothesis, maxTextBytes),
+			FindingIDs:     validRefs,
+			Confidence:     round3(conf),
+			EstimatedEVUSD: ev,
+			CreatedUTC:     nowUTC,
+		}
+		prop.PheromoneScore = computePheromone(prop, pm)
+		if len(bar.Proposals) < maxProposalsPerBar {
+			bar.Proposals = append(bar.Proposals, prop)
+		}
+
+		// Advance speaking turn round-robin without interrupting remaining seats.
+		spokenInRound := 0
+		for _, p := range bar.Proposals {
+			if p.Round == bar.Round {
+				spokenInRound++
+			}
+		}
+		if spokenInRound >= bar.Participants {
+			bar.Round++
+			bar.CurrentSeat = 1
+		} else {
+			bar.CurrentSeat = (bar.CurrentSeat % bar.Participants) + 1
+		}
+		bar.UpdatedUTC = nowUTC
+		sortProposalsByPheromone(bar.Proposals)
+		if err := s.appendBrainstormEventLocked(pm, action, bar); err != nil {
+			return BarSession{}, err
+		}
+		if err := s.persistLocked(pm); err != nil {
+			return BarSession{}, err
+		}
+		return cloneBarSession(bar), nil
+
+	case "vote", "endorse", "challenge":
+		bar, err := findBarMutable(pm, in.BarID)
+		if err != nil {
+			return BarSession{}, err
+		}
+		propIdx := -1
+		targetProp := strings.TrimSpace(in.ProposalID)
+		for i := range bar.Proposals {
+			if strings.EqualFold(bar.Proposals[i].ID, targetProp) {
+				propIdx = i
+				break
+			}
+		}
+		if propIdx < 0 && len(bar.Proposals) > 0 && targetProp == "" {
+			propIdx = 0
+		}
+		if propIdx < 0 {
+			return BarSession{}, errors.New("proposal_id not found in brainstorm session")
+		}
+		agentID := truncateUTF8(in.AgentID, 64)
+		if agentID == "" {
+			agentID = "anonymous-bee"
+		}
+		verdict := strings.ToLower(strings.TrimSpace(in.Verdict))
+		if action == "challenge" || verdict == "challenge" {
+			verdict = "challenge"
+		} else {
+			verdict = "support"
+		}
+		vote := ProposalVote{
+			AgentID: agentID,
+			Role:    normalizeRole(in.Role),
+			Verdict: verdict,
+			Note:    truncateUTF8(in.Note, 256),
+		}
+		replaced := false
+		for i := range bar.Proposals[propIdx].Votes {
+			if strings.EqualFold(bar.Proposals[propIdx].Votes[i].AgentID, agentID) {
+				bar.Proposals[propIdx].Votes[i] = vote
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			bar.Proposals[propIdx].Votes = append(bar.Proposals[propIdx].Votes, vote)
+		}
+		bar.Proposals[propIdx].PheromoneScore = computePheromone(bar.Proposals[propIdx], pm)
+		sortProposalsByPheromone(bar.Proposals)
+		bar.UpdatedUTC = nowUTC
+		if err := s.persistLocked(pm); err != nil {
+			return BarSession{}, err
+		}
+		return cloneBarSession(bar), nil
+
+	case "converge":
+		bar, err := findBarMutable(pm, in.BarID)
+		if err != nil {
+			return BarSession{}, err
+		}
+		sortProposalsByPheromone(bar.Proposals)
+		bar.Consensus = buildConsensus(bar, pm, nowUTC)
+		bar.Status = "converged"
+		bar.UpdatedUTC = nowUTC
+		recomputeStats(pm)
+		if err := s.appendBrainstormEventLocked(pm, "converge", bar); err != nil {
+			return BarSession{}, err
+		}
+		if err := s.persistLocked(pm); err != nil {
+			return BarSession{}, err
+		}
+		return cloneBarSession(bar), nil
+
+	default:
+		bar, err := findBarMutable(pm, in.BarID)
+		if err != nil {
+			return BarSession{}, err
+		}
+		return cloneBarSession(bar), nil
+	}
+}
+
+func (s *Store) getOrLoadLocked(targetURL, explicitProject string) (*ProjectMemory, error) {
+	slug := SlugifyTarget(targetURL, explicitProject)
+	if pm, ok := s.projects[slug]; ok {
+		if pm.TargetURL == "" && strings.TrimSpace(targetURL) != "" {
+			pm.TargetURL = strings.TrimSpace(targetURL)
+		}
+		return pm, nil
+	}
+
+	nowUTC := time.Now().UTC().Format(time.RFC3339)
+	var projDir string
+	if s.baseDir != "" {
+		projDir = filepath.Join(s.baseDir, slug)
+		memPath := filepath.Join(projDir, "memory.json")
+		if raw, err := os.ReadFile(memPath); err == nil {
+			var loaded ProjectMemory
+			if jsonErr := json.Unmarshal(raw, &loaded); jsonErr == nil && loaded.ProjectSlug != "" {
+				loaded.ProjectDir = projDir
+				if loaded.TargetURL == "" && strings.TrimSpace(targetURL) != "" {
+					loaded.TargetURL = strings.TrimSpace(targetURL)
+				}
+				recomputeStats(&loaded)
+				s.projects[slug] = &loaded
+				return &loaded, nil
+			}
+		}
+	}
+
+	pm := &ProjectMemory{
+		ProjectSlug: slug,
+		TargetURL:   strings.TrimSpace(targetURL),
+		ProjectDir:  projDir,
+		CreatedUTC:  nowUTC,
+		UpdatedUTC:  nowUTC,
+	}
+	recomputeStats(pm)
+	s.projects[slug] = pm
+	return pm, nil
+}
+
+func (s *Store) persistLocked(pm *ProjectMemory) error {
+	if s.baseDir == "" || pm.ProjectDir == "" {
+		return nil
+	}
+	if err := os.MkdirAll(pm.ProjectDir, 0o700); err != nil {
+		return fmt.Errorf("mkdir project folder: %w", err)
+	}
+	memBytes, err := json.MarshalIndent(pm, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := writeFileAtomic(filepath.Join(pm.ProjectDir, "memory.json"), append(memBytes, '\n')); err != nil {
+		return err
+	}
+	return writeFileAtomic(filepath.Join(pm.ProjectDir, "CONTEXT.md"), []byte(renderContextMarkdown(pm)))
+}
+
+func (s *Store) appendBrainstormEventLocked(pm *ProjectMemory, action string, bar *BarSession) error {
+	if s.baseDir == "" || pm.ProjectDir == "" {
+		return nil
+	}
+	if err := os.MkdirAll(pm.ProjectDir, 0o700); err != nil {
+		return err
+	}
+	entry := map[string]any{
+		"ts_utc":    time.Now().UTC().Format(time.RFC3339),
+		"action":    action,
+		"bar_id":    bar.ID,
+		"round":     bar.Round,
+		"status":    bar.Status,
+		"proposals": len(bar.Proposals),
+		"consensus": bar.Consensus,
+	}
+	line, err := json.Marshal(entry)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(filepath.Join(pm.ProjectDir, "brainstorm.jsonl"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	_, err = f.Write(append(line, '\n'))
+	return err
+}
+
+func writeFileAtomic(targetPath string, content []byte) error {
+	dir := filepath.Dir(targetPath)
+	tmp, err := os.CreateTemp(dir, ".copatel-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(content); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return os.Rename(tmpName, targetPath)
+}
+
+func renderContextMarkdown(pm *ProjectMemory) string {
+	var b strings.Builder
+	_, _ = fmt.Fprintf(&b, "# Project Context: %s\n\n", pm.ProjectSlug)
+	if pm.TargetURL != "" {
+		_, _ = fmt.Fprintf(&b, "- **Target**: `%s`\n", pm.TargetURL)
+	}
+	_, _ = fmt.Fprintf(&b, "- **Updated**: `%s`\n", pm.UpdatedUTC)
+	_, _ = fmt.Fprintf(&b, "- **Signals**: `%d` low · `%d` medium (`%d` unexpanded) · `%d` high/critical · `%d` pending chains · `%d` sibling leads\n\n",
+		pm.Stats.LowCount, pm.Stats.MediumCount, pm.Stats.UnexpandedMediums, pm.Stats.HighCriticalCount, pm.Stats.PendingChains, pm.Stats.PendingLeads)
+
+	if len(pm.Chains) > 0 {
+		b.WriteString("## Synthesized Chain Candidates (Low/Medium -> Critical)\n")
+		for _, c := range pm.Chains {
+			_, _ = fmt.Fprintf(&b, "- **[%s] %s** (`%s`, sources: `%s`, score=`%.2f`): %s\n",
+				strings.ToUpper(c.Status), c.ID, c.Title, strings.Join(c.SourceFindings, "+"), c.PriorityScore, c.Hypothesis)
+		}
+		b.WriteString("\n")
+	}
+
+	if len(pm.OpenLeads) > 0 {
+		b.WriteString("## Open Sibling Surface Leads\n")
+		for _, l := range pm.OpenLeads {
+			_, _ = fmt.Fprintf(&b, "- **[%s] %s** (`%s`): %s\n", strings.ToUpper(l.Status), l.ID, l.SuggestedPath, l.Rationale)
+		}
+		b.WriteString("\n")
+	}
+
+	if len(pm.Findings) > 0 {
+		b.WriteString("## Recorded Findings Ledger\n")
+		for _, f := range pm.Findings {
+			_, _ = fmt.Fprintf(&b, "- **%s** [`%s` · `%s` · `%s`] `%s` — %s\n", f.ID, strings.ToUpper(f.Severity), f.Category, f.Layer, f.Endpoint, f.Summary)
+		}
+		b.WriteString("\n")
+	}
+
+	for i := len(pm.Brainstorms) - 1; i >= 0; i-- {
+		if pm.Brainstorms[i].Consensus != nil {
+			con := pm.Brainstorms[i].Consensus
+			_, _ = fmt.Fprintf(&b, "## Latest Colony Consensus (%s)\n- **Hypothesis**: %s\n", pm.Brainstorms[i].ID, con.SharedHypothesis)
+			for _, sl := range con.RoleSlices {
+				_, _ = fmt.Fprintf(&b, "  - `%s` (%s): %s\n", sl.Role, sl.ModelTier, sl.Directive)
+			}
+			break
+		}
+	}
+	return b.String()
+}
+
+func synthesizeChains(pm *ProjectMemory, nowUTC string) []ChainCandidate {
+	var disclosures, accessWeaknesses, callbacks, mutations, mediums []FindingSignal
+	layerSet := make(map[string]string)
+
+	for _, f := range pm.Findings {
+		sev := f.Severity
+		if sev == "medium" {
+			mediums = append(mediums, f)
+		}
+		if sev != "low" && sev != "medium" && sev != "high" {
+			continue
+		}
+		if f.Layer != "" {
+			layerSet[f.Layer] = f.ID
+		}
+		switch f.Category {
+		case "config_exposure", "route_disclosure", "token_leak", "cors_misconfig":
+			disclosures = append(disclosures, f)
+		case "idor_read", "auth_weakness", "session_weakness":
+			accessWeaknesses = append(accessWeaknesses, f)
+		case "ssrf_primitive", "webhook_callback", "open_redirect":
+			callbacks = append(callbacks, f)
+		case "state_mutation", "business_logic":
+			mutations = append(mutations, f)
+		}
+	}
+
+	var added []ChainCandidate
+	tryAdd := func(rule, title, hypothesis string, sources []string, score float64) {
+		if len(pm.Chains) >= maxProjectChains || len(sources) < 2 {
+			return
+		}
+		sorted := slices.Clone(sources)
+		sort.Strings(sorted)
+		sorted = slices.Compact(sorted)
+		if len(sorted) < 2 {
+			return
+		}
+		for _, existing := range pm.Chains {
+			if existing.Rule == rule && slices.Equal(existing.SourceFindings, sorted) {
+				return
+			}
+		}
+		cand := ChainCandidate{
+			ID:             fmt.Sprintf("CHAIN-%03d", len(pm.Chains)+1),
+			Title:          title,
+			Rule:           rule,
+			TargetSeverity: "critical",
+			RecommendedW2:  "M3_LOGIC_CHAIN",
+			SourceFindings: sorted,
+			Hypothesis:     hypothesis,
+			PriorityScore:  score,
+			Status:         "pending",
+			CreatedUTC:     nowUTC,
+		}
+		pm.Chains = append(pm.Chains, cand)
+		added = append(added, cand)
+	}
+
+	if len(disclosures) > 0 && len(accessWeaknesses) > 0 {
+		d := disclosures[len(disclosures)-1]
+		a := accessWeaknesses[len(accessWeaknesses)-1]
+		tryAdd(
+			"disclosure_plus_access_pivot",
+			"Disclosure-to-Access Escalation Chain",
+			fmt.Sprintf("Correlate metadata/config signal (%s on %s) with access-control weakness (%s on %s) to verify cross-tenant or administrative boundary bypass.", d.ID, fallbackStr(d.Endpoint, "surface"), a.ID, fallbackStr(a.Endpoint, "endpoint")),
+			[]string{d.ID, a.ID},
+			0.94,
+		)
+	}
+
+	if len(callbacks) > 0 && (len(disclosures) > 0 || len(accessWeaknesses) > 0) {
+		cb := callbacks[len(callbacks)-1]
+		peer := disclosures
+		if len(peer) == 0 {
+			peer = accessWeaknesses
+		}
+		p := peer[len(peer)-1]
+		tryAdd(
+			"callback_to_internal_surface",
+			"Outbound Callback-to-Internal Control Plane Chain",
+			fmt.Sprintf("Combine outbound callback/redirect behavior (%s) with internal route/config knowledge (%s) to verify cross-layer trust boundary reachability.", cb.ID, p.ID),
+			[]string{cb.ID, p.ID},
+			0.95,
+		)
+	}
+
+	if len(disclosures) > 0 && len(mutations) > 0 {
+		d := disclosures[len(disclosures)-1]
+		m := mutations[len(mutations)-1]
+		tryAdd(
+			"disclosure_plus_state_mutation",
+			"State-Mutation Integrity Escalation Chain",
+			fmt.Sprintf("Verify whether leaked identifiers/Origin behavior (%s) enable unauthorized state transition on %s (%s).", d.ID, fallbackStr(m.Endpoint, "mutating route"), m.ID),
+			[]string{d.ID, m.ID},
+			0.92,
+		)
+	}
+
+	if len(mediums) >= 2 {
+		m1 := mediums[len(mediums)-2]
+		m2 := mediums[len(mediums)-1]
+		tryAdd(
+			"multi_medium_compound",
+			"Compound Multi-Medium Business Logic Chain",
+			fmt.Sprintf("Compose medium signals %s (%s) and %s (%s) across shared workflow state to test whether combined impact reaches critical severity.", m1.ID, fallbackStr(m1.Endpoint, m1.Category), m2.ID, fallbackStr(m2.Endpoint, m2.Category)),
+			[]string{m1.ID, m2.ID},
+			0.89,
+		)
+	} else if len(mediums) >= 1 && len(pm.Findings) >= 3 && len(layerSet) >= 2 {
+		var ids []string
+		for _, id := range layerSet {
+			ids = append(ids, id)
+		}
+		ids = append(ids, mediums[0].ID)
+		tryAdd(
+			"cross_layer_signal_convergence",
+			"Cross-Layer Multi-Signal Escalation Hypothesis",
+			"Multiple low/medium signals span distinct architecture layers; verify end-to-end invariant across Web/API/Infra boundaries in Wave 2.",
+			ids,
+			0.86,
+		)
+	}
+
+	return added
+}
+
+func deriveSiblingLeads(pm *ProjectMemory, endpoint, sourceFindingID, nowUTC string) []OpenLead {
+	if len(pm.OpenLeads) >= maxProjectLeads {
+		return nil
+	}
+	trimmed := strings.TrimSpace(endpoint)
+	if trimmed == "" || trimmed == "/" {
+		return nil
+	}
+	segments := strings.Split(strings.Trim(trimmed, "/"), "/")
+	if len(segments) == 0 {
+		return nil
+	}
+
+	var added []OpenLead
+	addLead := func(kind, scope, suggested, rationale string) {
+		if len(pm.OpenLeads) >= maxProjectLeads {
+			return
+		}
+		if slices.Contains(pm.KnownRoutes, suggested) {
+			return
+		}
+		for _, existing := range pm.OpenLeads {
+			if existing.SuggestedPath == suggested || (existing.Kind == kind && existing.ResourceScope == scope) {
+				return
+			}
+		}
+		lead := OpenLead{
+			ID:            fmt.Sprintf("LEAD-%03d", len(pm.OpenLeads)+1),
+			Kind:          kind,
+			ResourceScope: scope,
+			SuggestedPath: suggested,
+			Rationale:     rationale,
+			SourceFinding: sourceFindingID,
+			Status:        "pending",
+			CreatedUTC:    nowUTC,
+		}
+		pm.OpenLeads = append(pm.OpenLeads, lead)
+		added = append(added, lead)
+	}
+
+	// 1. API version sibling (e.g. /api/v1/orders -> /api/v2/orders).
+	for i, seg := range segments {
+		switch strings.ToLower(seg) {
+		case "v1":
+			alt := slices.Clone(segments)
+			alt[i] = "v2"
+			cand := "/" + strings.Join(alt, "/")
+			addLead("version_sibling", "/"+strings.Join(segments[:i+1], "/"), cand, fmt.Sprintf("Active v1 route %s responded; verify whether parallel v2 handler %s shares or relaxes authorization.", trimmed, cand))
+		case "v2":
+			alt := slices.Clone(segments)
+			alt[i] = "v1"
+			cand := "/" + strings.Join(alt, "/")
+			addLead("version_sibling", "/"+strings.Join(segments[:i+1], "/"), cand, fmt.Sprintf("Active v2 route %s responded; check legacy v1 handler %s for drift.", trimmed, cand))
+		}
+	}
+
+	// 2. Resource sibling action family (e.g. /api/v1/users/export -> /api/v1/users/*).
+	prefixSegs := segments
+	if len(segments) >= 2 {
+		prefixSegs = segments[:len(segments)-1]
+	}
+	scope := "/" + strings.Join(prefixSegs, "/")
+	siblingHint := scope + "/{settings|admin|export|status}"
+	addLead(
+		"sibling_surface",
+		scope,
+		siblingHint,
+		fmt.Sprintf("Endpoint %s yielded behavioral signal; inspect neighboring handlers under %s for consistent access controls.", trimmed, scope),
+	)
+
+	return added
+}
+
+func markMatchingLeadsVisited(pm *ProjectMemory, endpoint string) {
+	for i := range pm.OpenLeads {
+		if pm.OpenLeads[i].Status != "pending" {
+			continue
+		}
+		if pm.OpenLeads[i].SuggestedPath == endpoint {
+			pm.OpenLeads[i].Status = "verified"
+			continue
+		}
+		if pm.OpenLeads[i].Kind == "sibling_surface" && strings.HasPrefix(endpoint, pm.OpenLeads[i].ResourceScope+"/") {
+			// Visiting a second distinct route under the same resource scope satisfies sibling exploration!
+			countInScope := 0
+			for _, r := range pm.KnownRoutes {
+				if strings.HasPrefix(r, pm.OpenLeads[i].ResourceScope+"/") {
+					countInScope++
+				}
+			}
+			if countInScope >= 2 {
+				pm.OpenLeads[i].Status = "verified"
+			}
+		}
+	}
+}
+
+func markPriorMediumsExpandedIfRelated(pm *ProjectMemory, newest FindingSignal) {
+	newScope := resourcePrefix(newest.Endpoint)
+	for i := range pm.Findings {
+		if pm.Findings[i].Severity != "medium" || pm.Findings[i].Expanded {
+			continue
+		}
+		if newest.Severity == "high" || newest.Severity == "critical" {
+			pm.Findings[i].Expanded = true
+			continue
+		}
+		oldScope := resourcePrefix(pm.Findings[i].Endpoint)
+		if newScope != "" && oldScope == newScope && newest.Endpoint != pm.Findings[i].Endpoint {
+			pm.Findings[i].Expanded = true
+		}
+	}
+}
+
+func resolveItem(pm *ProjectMemory, id, status string) bool {
+	target := strings.TrimSpace(id)
+	for i := range pm.Chains {
+		if strings.EqualFold(pm.Chains[i].ID, target) {
+			pm.Chains[i].Status = status
+			for _, fid := range pm.Chains[i].SourceFindings {
+				for j := range pm.Findings {
+					if strings.EqualFold(pm.Findings[j].ID, fid) {
+						pm.Findings[j].Expanded = true
+					}
+				}
+			}
+			return true
+		}
+	}
+	for i := range pm.OpenLeads {
+		if strings.EqualFold(pm.OpenLeads[i].ID, target) {
+			pm.OpenLeads[i].Status = status
+			if src := pm.OpenLeads[i].SourceFinding; src != "" {
+				for j := range pm.Findings {
+					if strings.EqualFold(pm.Findings[j].ID, src) {
+						pm.Findings[j].Expanded = true
+					}
+				}
+			}
+			return true
+		}
+	}
+	for i := range pm.Findings {
+		if strings.EqualFold(pm.Findings[i].ID, target) {
+			pm.Findings[i].Expanded = true
+			return true
+		}
+	}
+	return false
+}
+
+func recomputeStats(pm *ProjectMemory) {
+	var st ProjectStats
+	st.TotalRoutes = len(pm.KnownRoutes)
+	for _, f := range pm.Findings {
+		switch f.Severity {
+		case "low", "info":
+			st.LowCount++
+		case "medium":
+			st.MediumCount++
+			if !f.Expanded {
+				st.UnexpandedMediums++
+			}
+		case "high", "critical":
+			st.HighCriticalCount++
+		}
+	}
+	for _, l := range pm.OpenLeads {
+		if l.Status == "pending" {
+			st.PendingLeads++
+		}
+	}
+	for _, c := range pm.Chains {
+		if c.Status == "pending" {
+			st.PendingChains++
+		}
+	}
+	for _, b := range pm.Brainstorms {
+		if b.Status == "open" {
+			st.ActiveBrainstorms++
+		}
+	}
+	pm.Stats = st
+}
+
+func computeDirectives(pm *ProjectMemory) []string {
+	var out []string
+	for _, c := range pm.Chains {
+		if c.Status == "pending" && len(out) < 3 {
+			out = append(out, fmt.Sprintf("[Wave 2 · Alchemist] Investigate %s (%s) combining %s -> resolve via copatel_memory_record(resolve_id=%q).", c.ID, c.Title, strings.Join(c.SourceFindings, "+"), c.ID))
+		}
+	}
+	for _, f := range pm.Findings {
+		if f.Severity == "medium" && !f.Expanded && len(out) < 4 {
+			out = append(out, fmt.Sprintf("[Forager] Expand medium signal %s (%s) across adjacent workflows/auth states instead of stopping early.", f.ID, fallbackStr(f.Endpoint, f.Category)))
+		}
+	}
+	for _, l := range pm.OpenLeads {
+		if l.Status == "pending" && len(out) < 5 {
+			out = append(out, fmt.Sprintf("[Scout/Forager] Audit sibling surface %s (%s) -> mark resolved via copatel_memory_record(resolve_id=%q).", l.ID, l.SuggestedPath, l.ID))
+		}
+	}
+	if pm.Stats.MediumCount+pm.Stats.LowCount >= 2 && len(pm.Brainstorms) == 0 && len(out) < 5 {
+		out = append(out, "[Colony Bar] Open a multi-agent brainstorm via copatel_hive_brainstorm(action=\"open\") to combine low/medium clues.")
+	}
+	return out
+}
+
+func findBarMutable(pm *ProjectMemory, barID string) (*BarSession, error) {
+	if len(pm.Brainstorms) == 0 {
+		return nil, ErrBrainstormNotFound
+	}
+	cleanID := strings.TrimSpace(barID)
+	if cleanID == "" {
+		return &pm.Brainstorms[len(pm.Brainstorms)-1], nil
+	}
+	for i := range pm.Brainstorms {
+		if strings.EqualFold(pm.Brainstorms[i].ID, cleanID) {
+			return &pm.Brainstorms[i], nil
+		}
+	}
+	return nil, ErrBrainstormNotFound
+}
+
+func computePheromone(prop BarProposal, pm *ProjectMemory) float64 {
+	supports := 0
+	challenges := 0
+	for _, v := range prop.Votes {
+		if v.Verdict == "challenge" {
+			challenges++
+		} else {
+			supports++
+		}
+	}
+	linkedMediumBoost := 0.0
+	for _, fid := range prop.FindingIDs {
+		for _, f := range pm.Findings {
+			if strings.EqualFold(f.ID, fid) {
+				if f.Severity == "medium" || f.Severity == "high" {
+					linkedMediumBoost += 0.30
+				} else {
+					linkedMediumBoost += 0.15
+				}
+			}
+		}
+	}
+	evBoost := 0.0
+	if prop.EstimatedEVUSD > 0 {
+		evBoost = math.Min(0.45, math.Log10(1.0+prop.EstimatedEVUSD/1000.0)*0.12)
+	}
+	mult := 1.0 + 0.35*float64(supports) + linkedMediumBoost + evBoost - 0.30*float64(challenges)
+	if mult < 0.10 {
+		mult = 0.10
+	}
+	return round3(prop.Confidence * mult)
+}
+
+func sortProposalsByPheromone(props []BarProposal) {
+	sort.SliceStable(props, func(i, j int) bool {
+		if props[i].PheromoneScore != props[j].PheromoneScore {
+			return props[i].PheromoneScore > props[j].PheromoneScore
+		}
+		return props[i].EstimatedEVUSD > props[j].EstimatedEVUSD
+	})
+}
+
+func buildConsensus(bar *BarSession, pm *ProjectMemory, nowUTC string) *ConsensusDecision {
+	var winID, winAgent, winHyp string
+	var winScore float64
+	var src []string
+
+	if len(bar.Proposals) > 0 {
+		top := bar.Proposals[0]
+		winID = top.ID
+		winAgent = top.AgentID
+		winHyp = top.Hypothesis
+		winScore = top.PheromoneScore
+		src = slices.Clone(top.FindingIDs)
+	} else if len(pm.Chains) > 0 {
+		c := pm.Chains[0]
+		winID = c.ID
+		winAgent = "alchemist-auto"
+		winHyp = c.Hypothesis
+		winScore = c.PriorityScore
+		src = slices.Clone(c.SourceFindings)
+	} else {
+		winID = "SEED-01"
+		winAgent = "colony"
+		winHyp = bar.Topic
+		winScore = 0.50
+	}
+
+	return &ConsensusDecision{
+		WinningProposalID: winID,
+		WinningAgentID:    winAgent,
+		SharedHypothesis:  winHyp,
+		PheromoneScore:    winScore,
+		SourceFindings:    src,
+		DecidedUTC:        nowUTC,
+		RoleSlices: []SwarmTaskSlice{
+			{Role: RoleScout, ModelTier: "routine", Directive: "Enumerate prerequisite endpoints, headers, and trust boundaries referenced by: " + winHyp},
+			{Role: RoleForager, ModelTier: "routine", Directive: "Audit sibling routes and adjacent state transitions under the target resource scope."},
+			{Role: RoleAlchemist, ModelTier: "flagship", Directive: "Execute Wave-2 multi-step chain verification linking accumulated low/medium signals."},
+			{Role: RoleCritic, ModelTier: "flagship", Directive: "Verify response invariants to rule out reflection, mock data, or benign error envelopes."},
+			{Role: RoleGuard, ModelTier: "routine", Directive: "Validate raw HTTP request/response proof via copatel_validate and run copatel_finish_check."},
+		},
+	}
+}
+
+func filterExistingFindingIDs(pm *ProjectMemory, ids []string) []string {
+	var out []string
+	for _, raw := range ids {
+		clean := strings.TrimSpace(raw)
+		if clean == "" {
+			continue
+		}
+		for _, f := range pm.Findings {
+			if strings.EqualFold(f.ID, clean) && !slices.Contains(out, f.ID) {
+				out = append(out, f.ID)
+			}
+		}
+	}
+	return out
+}
+
+func addRouteIfMissing(pm *ProjectMemory, route string) {
+	if route == "" || len(pm.KnownRoutes) >= maxProjectRoutes || slices.Contains(pm.KnownRoutes, route) {
+		return
+	}
+	pm.KnownRoutes = append(pm.KnownRoutes, route)
+}
+
+func normalizeEndpoint(endpoint, targetURL string) string {
+	raw := strings.TrimSpace(endpoint)
+	if raw == "" {
+		if parsed, err := url.Parse(strings.TrimSpace(targetURL)); err == nil && parsed.Path != "" && parsed.Path != "/" {
+			raw = parsed.Path
+		}
+	}
+	if raw == "" {
+		return ""
+	}
+	if strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") {
+		if parsed, err := url.Parse(raw); err == nil {
+			raw = parsed.Path
+		}
+	}
+	if !strings.HasPrefix(raw, "/") {
+		raw = "/" + raw
+	}
+	return truncateUTF8(raw, 256)
+}
+
+func resourcePrefix(endpoint string) string {
+	segs := strings.Split(strings.Trim(endpoint, "/"), "/")
+	if len(segs) == 0 || segs[0] == "" {
+		return ""
+	}
+	if len(segs) >= 2 {
+		return "/" + strings.Join(segs[:len(segs)-1], "/")
+	}
+	return "/" + segs[0]
+}
+
+func normalizeSeverity(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "info", "informational":
+		return "info"
+	case "low":
+		return "low"
+	case "med", "medium", "moderate":
+		return "medium"
+	case "high":
+		return "high"
+	case "crit", "critical":
+		return "critical"
+	default:
+		return ""
+	}
+}
+
+func normalizeResolution(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "verified", "confirmed", "accepted":
+		return "verified"
+	default:
+		return "ruled_out"
+	}
+}
+
+func normalizeRole(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case RoleScout, "explorer", "recon":
+		return RoleScout
+	case RoleForager, "worker", "ant":
+		return RoleForager
+	case RoleAlchemist, "synthesizer", "architect", "chain":
+		return RoleAlchemist
+	case RoleCritic, "skeptic", "reviewer":
+		return RoleCritic
+	case RoleGuard, "validator", "verifier":
+		return RoleGuard
+	default:
+		return ""
+	}
+}
+
+func inferCategory(explicit, summary, endpoint string) string {
+	if clean := strings.ToLower(strings.TrimSpace(explicit)); clean != "" {
+		return truncateUTF8(clean, 48)
+	}
+	joined := strings.ToLower(summary + " " + endpoint)
+	switch {
+	case strings.Contains(joined, "ssrf") || strings.Contains(joined, "fetch") || strings.Contains(joined, "metadata"):
+		return "ssrf_primitive"
+	case strings.Contains(joined, "webhook") || strings.Contains(joined, "callback"):
+		return "webhook_callback"
+	case strings.Contains(joined, "redirect"):
+		return "open_redirect"
+	case strings.Contains(joined, "idor") || strings.Contains(joined, "bola") || strings.Contains(joined, "tenant"):
+		return "idor_read"
+	case strings.Contains(joined, "cors"):
+		return "cors_misconfig"
+	case strings.Contains(joined, "token") || strings.Contains(joined, "jwt") || strings.Contains(joined, "cookie") || strings.Contains(joined, "secret"):
+		return "token_leak"
+	case strings.Contains(joined, "auth") || strings.Contains(joined, "role") || strings.Contains(joined, "permission") || strings.Contains(joined, "acl"):
+		return "auth_weakness"
+	case strings.Contains(joined, "config") || strings.Contains(joined, "debug") || strings.Contains(joined, "env") || strings.Contains(joined, "swagger") || strings.Contains(joined, "openapi"):
+		return "config_exposure"
+	case strings.Contains(joined, "update") || strings.Contains(joined, "delete") || strings.Contains(joined, "transfer") || strings.Contains(joined, "checkout"):
+		return "state_mutation"
+	default:
+		return "route_disclosure"
+	}
+}
+
+func normalizeLayer(explicit, endpoint, category string) string {
+	norm := strings.ToUpper(strings.TrimSpace(explicit))
+	switch norm {
+	case planner.LayerWeb, planner.LayerBackend, planner.LayerInfra, planner.LayerSupplyAccess:
+		return norm
+	}
+	lower := strings.ToLower(endpoint + " " + category)
+	switch {
+	case strings.Contains(lower, "token_leak") || strings.Contains(lower, "oauth") || strings.Contains(lower, "iam") || strings.Contains(lower, "vault"):
+		return planner.LayerSupplyAccess
+	case strings.Contains(lower, "ssrf") || strings.Contains(lower, "infra") || strings.Contains(lower, "internal"):
+		return planner.LayerInfra
+	case strings.Contains(lower, "/api") || strings.Contains(lower, "graphql") || strings.Contains(lower, "idor"):
+		return planner.LayerBackend
+	default:
+		return planner.LayerWeb
+	}
+}
+
+func cloneProjectMemory(pm *ProjectMemory) ProjectMemory {
+	out := *pm
+	out.KnownRoutes = slices.Clone(pm.KnownRoutes)
+	out.Findings = slices.Clone(pm.Findings)
+	out.OpenLeads = slices.Clone(pm.OpenLeads)
+	out.Chains = make([]ChainCandidate, len(pm.Chains))
+	for i, c := range pm.Chains {
+		c.SourceFindings = slices.Clone(c.SourceFindings)
+		out.Chains[i] = c
+	}
+	out.Brainstorms = make([]BarSession, len(pm.Brainstorms))
+	for i := range pm.Brainstorms {
+		out.Brainstorms[i] = cloneBarSession(&pm.Brainstorms[i])
+	}
+	return out
+}
+
+func cloneBarSession(b *BarSession) BarSession {
+	out := *b
+	out.Seats = slices.Clone(b.Seats)
+	out.Proposals = make([]BarProposal, len(b.Proposals))
+	for i, p := range b.Proposals {
+		p.FindingIDs = slices.Clone(p.FindingIDs)
+		p.Votes = slices.Clone(p.Votes)
+		out.Proposals[i] = p
+	}
+	if b.Consensus != nil {
+		con := *b.Consensus
+		con.SourceFindings = slices.Clone(b.Consensus.SourceFindings)
+		con.RoleSlices = slices.Clone(b.Consensus.RoleSlices)
+		out.Consensus = &con
+	}
+	return out
+}
+
+func fallbackStr(val, def string) string {
+	if strings.TrimSpace(val) != "" {
+		return val
+	}
+	return def
+}
+
+func round3(v float64) float64 {
+	return math.Round(v*1000.0) / 1000.0
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) <= maxBytes {
+		return strings.Clone(trimmed)
+	}
+	for maxBytes > 0 && !utf8.RuneStart(trimmed[maxBytes]) {
+		maxBytes--
+	}
+	return strings.Clone(strings.TrimSpace(trimmed[:maxBytes]))
+}

@@ -4,7 +4,7 @@ package version
 import "strings"
 
 // Default is the fallback release version when not overridden at link time.
-const Default = "v2.2.4"
+const Default = "v2.3.0"
 
 // Resolve returns v when non-empty or Default otherwise.
 func Resolve(v string) string {

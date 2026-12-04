@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/apperr"
+	"github.com/ProximaCA/artex-copatelonline/internal/hive"
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
 	"github.com/ProximaCA/artex-copatelonline/internal/validator"
 )
@@ -306,6 +307,7 @@ type LaunchResult struct {
 	SessionID         string                  `json:"session_id"`
 	Plan              planner.SwarmPlan       `json:"plan"`
 	ARTEXBridge       *validator.BridgeStatus `json:"artex_bridge,omitempty"`
+	ProjectBrief      *hive.ProjectBrief      `json:"project_brief,omitempty"`
 }
 
 // DispatchTask submits a task using upstream ARTEX public POST /api/tasks fields.

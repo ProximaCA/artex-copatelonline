@@ -48,6 +48,12 @@ const CodeARTEXTimeout = "ARTEX_TIMEOUT"
 // CodeARTEXDispatchFailed indicates that task creation on the bridged ARTEX server failed.
 const CodeARTEXDispatchFailed = "ARTEX_DISPATCH_FAILED"
 
+// CodeBrainstormNotFound indicates that the requested hive brainstorm session ID does not exist.
+const CodeBrainstormNotFound = "BRAINSTORM_NOT_FOUND"
+
+// CodeAlreadySpokeInRound indicates that an agent attempted to speak twice in the same brainstorm round.
+const CodeAlreadySpokeInRound = "ALREADY_SPOKE_IN_ROUND"
+
 // Detail represents a standardized, machine-readable operational error for agents and clients.
 type Detail struct {
 	Code      string `json:"code"`

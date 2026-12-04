@@ -16,6 +16,7 @@ import (
 
 	"github.com/ProximaCA/artex-copatelonline/internal/apperr"
 	"github.com/ProximaCA/artex-copatelonline/internal/bridge"
+	"github.com/ProximaCA/artex-copatelonline/internal/hive"
 	"github.com/ProximaCA/artex-copatelonline/internal/telemetry"
 	"github.com/ProximaCA/artex-copatelonline/internal/validator"
 )
@@ -354,5 +355,68 @@ func TestAliasesStandardizedErrorsAndDegradedSessionStatus(t *testing.T) {
 	fbStart := callTool(bridgedSrv, "session_start", `{"target":"https://vault.example.com","objective":"offline guard","fallback_local":true}`)
 	if fbStart.IsError {
 		t.Fatalf("expected fallback_local=true session_start to succeed while ARTEX is down, got %+v", fbStart)
+	}
+
+	// 4. End-to-end Hive Project Memory, Medium->Critical Synthesis, Anti-Early-Stop Gate & Bar Brainstorm via MCP tools.
+	hvStore, err := hive.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("hive.NewStore: %v", err)
+	}
+	hiveMCP := New(Config{
+		Version:  "v2.3.0",
+		Registry: validator.NewRegistry(),
+		Hive:     hvStore,
+	})
+
+	s1 := callTool(hiveMCP, "session_start", `{"target":"https://orders.example.com","objective":"audit orders","budget":25,"workers":10}`)
+	if s1.IsError {
+		t.Fatalf("hive session_start failed: %+v", s1)
+	}
+	s1Raw, _ := json.Marshal(s1.StructuredContent)
+	var s1Launch bridge.LaunchResult
+	_ = json.Unmarshal(s1Raw, &s1Launch)
+
+	// Record 1 low + 1 medium using only session_id (target auto-resolved from session!).
+	if rLow := callTool(hiveMCP, "record_finding", fmt.Sprintf(`{"id":%q,"route":"/api/v1/orders/debug","severity":"low","category":"config_exposure","summary":"Internal role header leaked"}`, s1Launch.SessionID)); rLow.IsError {
+		t.Fatalf("record_finding low failed: %+v", rLow)
+	}
+	rMed := callTool(hiveMCP, "memory_record", fmt.Sprintf(`{"id":%q,"endpoint":"/api/v1/orders/export","severity":"medium","category":"idor_read","summary":"Cross-account export metadata"}`, s1Launch.SessionID))
+	if rMed.IsError {
+		t.Fatalf("memory_record medium failed: %+v", rMed)
+	}
+
+	// Agent attempts to quit early -> finish_check blocks!
+	fc := callTool(hiveMCP, "finish_check", fmt.Sprintf(`{"id":%q}`, s1Launch.SessionID))
+	if fc.IsError {
+		t.Fatalf("finish_check errored: %+v", fc)
+	}
+	fcRaw, _ := json.Marshal(fc.StructuredContent)
+	var fcVerdict hive.FinishVerdict
+	_ = json.Unmarshal(fcRaw, &fcVerdict)
+	if fcVerdict.CanStop {
+		t.Fatalf("expected finish_check to block early stop when medium chains and sibling leads remain, got %+v", fcVerdict)
+	}
+
+	// Colony opens Bar Brainstorm, proposes, and converges.
+	if bOpen := callTool(hiveMCP, "brainstorm", fmt.Sprintf(`{"id":%q,"action":"open","participants":10,"shared_task":true}`, s1Launch.SessionID)); bOpen.IsError {
+		t.Fatalf("brainstorm open failed: %+v", bOpen)
+	}
+	if bProp := callTool(hiveMCP, "task_bar", fmt.Sprintf(`{"id":%q,"action":"propose","agent_id":"bee-7","role":"alchemist","proposal":"Chain F-001 + F-002 on /api/v2/orders/export","finding_ids":["F-001","F-002"],"ev":250000}`, s1Launch.SessionID)); bProp.IsError {
+		t.Fatalf("brainstorm propose failed: %+v", bProp)
+	}
+	if bDup := callTool(hiveMCP, "task_bar", fmt.Sprintf(`{"id":%q,"action":"propose","agent_id":"bee-7","proposal":"Interrupt"}`, s1Launch.SessionID)); !bDup.IsError {
+		t.Fatalf("expected ALREADY_SPOKE_IN_ROUND error on duplicate proposal in same round")
+	}
+	if bConv := callTool(hiveMCP, "brainstorm", fmt.Sprintf(`{"id":%q,"action":"converge"}`, s1Launch.SessionID)); bConv.IsError {
+		t.Fatalf("brainstorm converge failed: %+v", bConv)
+	}
+
+	// Newly spawned agent starting a second session on the same target automatically receives populated project_brief!
+	s2 := callTool(hiveMCP, "session_start", `{"target":"https://orders.example.com","objective":"wave 2 follow-up","budget":25}`)
+	s2Raw, _ := json.Marshal(s2.StructuredContent)
+	var s2Launch bridge.LaunchResult
+	_ = json.Unmarshal(s2Raw, &s2Launch)
+	if s2Launch.ProjectBrief == nil || s2Launch.ProjectBrief.Stats.PendingChains == 0 || s2Launch.ProjectBrief.LatestConsensus == "" {
+		t.Fatalf("expected newly spawned session to auto-hydrate project_brief with pending chains and consensus, got %+v", s2Launch.ProjectBrief)
 	}
 }

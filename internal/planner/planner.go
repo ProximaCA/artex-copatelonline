@@ -48,6 +48,7 @@ type ModelProfile struct {
 // PlanRequest defines user inputs for computing a swarm execution plan.
 type PlanRequest struct {
 	Name              string   `json:"name,omitempty"`
+	Project           string   `json:"project,omitempty"`
 	TargetURL         string   `json:"target_url"`
 	Description       string   `json:"description,omitempty"`
 	Layers            []string `json:"layers"`
@@ -69,6 +70,7 @@ func (r *PlanRequest) UnmarshalJSON(data []byte) error {
 		*alias
 		Target       string   `json:"target"`
 		URL          string   `json:"url"`
+		ProjectID    string   `json:"project_id"`
 		Objective    string   `json:"objective"`
 		Goal         string   `json:"goal"`
 		Budget       *float64 `json:"budget"`
@@ -89,6 +91,9 @@ func (r *PlanRequest) UnmarshalJSON(data []byte) error {
 		case strings.TrimSpace(aux.URL) != "":
 			r.TargetURL = aux.URL
 		}
+	}
+	if strings.TrimSpace(r.Project) == "" && strings.TrimSpace(aux.ProjectID) != "" {
+		r.Project = aux.ProjectID
 	}
 	if strings.TrimSpace(r.Description) == "" {
 		switch {

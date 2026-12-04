@@ -58,17 +58,19 @@ copatel skill --out ./skills/copatel-matrix-guard/SKILL.md
 
 ---
 
-## 2. MCP Tools Contract (Lego Primitives)
+## 2. MCP Tools Contract (10 Lego Primitives + Colony Hive Rules)
 
-Always execute tools in this order during multi-agent security assessments:
+Always execute tools in this order during solo or multi-agent security assessments:
 
-1. **`copatel_plan`** (alias: `plan`) — Call **first** with `target_url` (or `target` / `url`), `budget_usd` (or `budget`, or `token_budget` / `tokens`), and `max_workers` (or `workers`).
-   - Returns `regime` (`scarcity` <= $15, `balanced` <= $100, `abundance` > $100), `recommended_workers`, `wave1_cap_usd`, `wave2_reserve_usd`, `wave1_max_item_cost_usd`, and `routine_model` / `flagship_model`.
-2. **`copatel_session_start`** (aliases: `session_start`, `start_session`) — Create a stateful guard session (`session_id`). Accepts `target_url` (or `target` / `url`) and `description` (or `objective` / `goal`). If bridged to ARTEX (`COPATEL_ARTEX_URL`), dispatches automatically; pass `"fallback_local": true` to continue standalone if ARTEX is unreachable.
-3. **`copatel_session_authorize`** (alias: `session_authorize`) — Call **before** each expensive probe or `M3_LOGIC_CHAIN` turn (`session_id` or `id`, `wave`, `cost_usd` or `cost`, `estimated_ev_usd` or `ev`).
-   - Obey `allowed: false`: on `wave1_quota_exhausted_promote_to_wave2` transition to Wave 2; on `m3_circuit_breaker_tripped` stop the stalled branch and escalate the returned `HITLTicket`; on `marginal_ev_below_floor` stop early to save budget.
-4. **`copatel_validate`** (alias: `validate`) — Call **before** reporting any finding. Pass raw `request_raw` (or `request`), `status_code` (or `status`), and `response_body` (or `response` / `body`). Report only findings where `accepted == true`.
-5. **`copatel_session_status`** / **`copatel_profiles`** (aliases: `session_status`, `profiles`) — Inspect live Wave-1/Wave-2 spend, model pricing, and non-blocking `artex_bridge` health (`connected`, `degraded_offline`, `degraded_timeout`, or `standalone`). All tool/API errors use a standardized envelope (`code`, `message`, `retryable`, `hint`).
+1. **`copatel_project_context`** (aliases: `project_context`, `memory_load`) — Load persistent per-target project memory (`<projects_dir>/<slug>/memory.json` & `CONTEXT.md`) and bee/ant colony role assignments (`scout`, `forager`, `alchemist`, `critic`, `guard`) so newly spawned agents never start blind.
+2. **`copatel_plan`** (alias: `plan`) — Compute `regime` (`scarcity` <= $15, `balanced` <= $100, `abundance` > $100), `recommended_workers`, `wave1_cap_usd`, `wave2_reserve_usd`, and `routine_model` / `flagship_model`.
+3. **`copatel_session_start`** (aliases: `session_start`, `start_session`) — Create a stateful guard session (`session_id`), auto-hydrating `project_brief` from persistent memory (accepts `target_url`|`target`|`url`, `description`|`objective`|`goal`, `fallback_local`).
+4. **`copatel_session_authorize`** (alias: `session_authorize`) — Gate every probe against Wave-1/Wave-2 caps, EV floor, and sticky M3 stall breaker (`session_id`|`id`, `wave`, `cost_usd`|`cost`, `estimated_ev_usd`|`ev`).
+5. **`copatel_memory_record`** (aliases: `memory_record`, `record_finding`) — Record every discovered route and `low`/`medium` clue; automatically derives **sibling endpoint leads** (`LEAD-xxx`, e.g. `/v1 <-> /v2` and neighbor resource handlers) and synthesizes **`low/medium -> critical` chain candidates** (`CHAIN-xxx`). Pass `resolve_id` once investigated.
+6. **`copatel_hive_brainstorm`** (aliases: `hive_brainstorm`, `brainstorm`, `task_bar`) — Run a turn-based multi-agent "Bar Brainstorm" (`action: "open" | "propose" | "vote" | "converge" | "status"`). Each agent speaks once per round without interrupting, deposits pheromone (`support` / `challenge`), and converges on a shared colony execution plan.
+7. **`copatel_validate`** (alias: `validate`) — Verify raw `request_raw`, `status_code`, and `response_body` (`0% FP`). Report only findings where `accepted == true`.
+8. **`copatel_finish_check`** (aliases: `finish_check`, `can_stop`) — **Mandatory before stopping**: blocks premature exit after `2 low + 1 medium` while budget remains and uninvestigated `medium`s, `CHAIN-xxx` hypotheses, or sibling `LEAD-xxx` routes exist. Keep executing `next_directives` until `can_stop == true`.
+9. **`copatel_session_status`** / **`copatel_profiles`** (aliases: `session_status`, `profiles`) — Inspect live Wave-1/Wave-2 spend, model pricing, and non-blocking `artex_bridge` health (`0ms` circuit-broken fast-fail when ARTEX is offline).
 
 ---
 

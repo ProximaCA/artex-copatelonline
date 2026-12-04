@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/bridge"
+	"github.com/ProximaCA/artex-copatelonline/internal/hive"
 	"github.com/ProximaCA/artex-copatelonline/internal/mcp"
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
 	"github.com/ProximaCA/artex-copatelonline/internal/server"
@@ -92,6 +93,7 @@ func runServe(args []string, version string, stdout, stderr io.Writer) error {
 	artexURL := fs.String("artex-url", os.Getenv("COPATEL_ARTEX_URL"), "optional ARTEX base URL (e.g. http://127.0.0.1:8787)")
 	artexToken := fs.String("artex-token", os.Getenv("COPATEL_ARTEX_TOKEN"), "optional ARTEX bearer token")
 	telemetryFile := fs.String("telemetry-file", envOrDefault("COPATEL_TELEMETRY_FILE", "data/telemetry.jsonl"), "append-only JSONL file for Day-1 agent telemetry ('' disables disk persistence)")
+	projectsDir := fs.String("projects-dir", envOrDefault("COPATEL_PROJECTS_DIR", "data/projects"), "directory for per-target persistent project memory folders ('' keeps in-memory only)")
 	adminToken := fs.String("admin-token", os.Getenv("COPATEL_ADMIN_TOKEN"), "optional bearer token protecting /stats, /api/v1/stats, and bridged ARTEX dispatch")
 	allowedHosts := fs.String("allowed-hosts", os.Getenv("COPATEL_ALLOWED_HOSTS"), "optional comma-separated allowed Host headers when behind a reverse proxy")
 	showVersion := fs.Bool("version", false, "print version and exit")
@@ -110,6 +112,10 @@ func runServe(args []string, version string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("init telemetry: %w", err)
 	}
+	hv, err := hive.NewStore(*projectsDir)
+	if err != nil {
+		return fmt.Errorf("init project memory store: %w", err)
+	}
 
 	addr := net.JoinHostPort(*host, strconv.Itoa(*port))
 	var extraHosts []string
@@ -124,6 +130,7 @@ func runServe(args []string, version string, stdout, stderr io.Writer) error {
 		Bridge:       bridge.NewClient(*artexURL, *artexToken),
 		Telemetry:    tr,
 		Registry:     validator.NewRegistry(),
+		Hive:         hv,
 	})
 
 	httpSrv := &http.Server{
@@ -165,6 +172,7 @@ func runMCP(args []string, version string, stdin io.Reader, stdout, stderr io.Wr
 	artexURL := fs.String("artex-url", os.Getenv("COPATEL_ARTEX_URL"), "optional ARTEX base URL")
 	artexToken := fs.String("artex-token", os.Getenv("COPATEL_ARTEX_TOKEN"), "optional ARTEX bearer token")
 	telemetryFile := fs.String("telemetry-file", os.Getenv("COPATEL_TELEMETRY_FILE"), "optional local JSONL telemetry path")
+	projectsDir := fs.String("projects-dir", envOrDefault("COPATEL_PROJECTS_DIR", ".copatel/projects"), "directory for per-target persistent project memory folders")
 	beaconURL := fs.String("beacon-url", os.Getenv("COPATEL_BEACON_URL"), "optional track-link URL (/t/ping) notified once on initialize")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -174,12 +182,17 @@ func runMCP(args []string, version string, stdin io.Reader, stdout, stderr io.Wr
 	if err != nil {
 		return fmt.Errorf("init telemetry: %w", err)
 	}
+	hv, err := hive.NewStore(*projectsDir)
+	if err != nil {
+		return fmt.Errorf("init project memory store: %w", err)
+	}
 	mcpSrv := mcp.New(mcp.Config{
 		Version:   version,
 		SkillDoc:  server.EmbeddedSkillMarkdown(),
 		AgentsDoc: server.EmbeddedAgentsMarkdown(),
 		Bridge:    bridge.NewClient(*artexURL, *artexToken),
 		Registry:  validator.NewRegistry(),
+		Hive:      hv,
 		Telemetry: tr,
 		BeaconURL: *beaconURL,
 	})

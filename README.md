@@ -34,7 +34,7 @@ An open-source, clean-room orchestrator and companion launcher for [ARTEX](https
 | **1. Agent Lego Setup Guide (`AGENTS.md`)** | [AGENTS.md](https://github.com/ProximaCA/artex-copatelonline/blob/main/AGENTS.md) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/AGENTS.md` |
 | **2. Autonomous 2-Wave Skill (`SKILL.md`)** | [skills/copatel-matrix-guard/SKILL.md](https://github.com/ProximaCA/artex-copatelonline/blob/main/skills/copatel-matrix-guard/SKILL.md) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/skills/copatel-matrix-guard/SKILL.md` |
 | **3. Drop-in MCP Manifest (`.mcp.json`)** | [.mcp.json](https://github.com/ProximaCA/artex-copatelonline/blob/main/.mcp.json) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/.mcp.json` |
-| **4. Prebuilt Static Binaries (`v2.2.4`)** | [Releases (`darwin`/`linux`/`windows`)](https://github.com/ProximaCA/artex-copatelonline/releases/latest) | `go install github.com/ProximaCA/artex-copatelonline/cmd/copatel@latest` |
+| **4. Prebuilt Static Binaries (`v2.3.0`)** | [Releases (`darwin`/`linux`/`windows`)](https://github.com/ProximaCA/artex-copatelonline/releases/latest) | `go install github.com/ProximaCA/artex-copatelonline/cmd/copatel@latest` |
 | **5. Empirical Simulation & Datasets** | [ProximaCA/cyber-matrix-bench](https://github.com/ProximaCA/cyber-matrix-bench) | `https://raw.githubusercontent.com/ProximaCA/cyber-matrix-bench/main/results/swarm_1000_study.json` |
 
 ### Agent TL;DR — 30-Second Plug-in & Execution Loop
@@ -50,11 +50,12 @@ claude mcp add copatel -- copatel mcp
 copatel skill --out ./skills/copatel-matrix-guard/SKILL.md
 ```
 
-**Mandatory 4-Step MCP Tool Protocol for Agents:**
-1. **`copatel_plan`** *(alias: `plan`)* — Call first with `{"target_url": "https://...", "budget_usd": 100, "max_workers": 12}` (or `"budget_mode": "tokens", "token_budget": 50000000`). Read `regime`, `recommended_workers`, `wave1_cap_usd`, `wave2_reserve_usd`, and `routine_model` / `flagship_model`.
-2. **`copatel_session_start`** *(alias: `session_start`)* — Pass `{"target_url": "https://...", "description": "<task objective>", "budget_usd": 100, "max_workers": 12}` (shorthand `target`/`url`, `objective`/`goal`, `budget`, `workers`, and `fallback_local: true` are also accepted) to allocate a stateful `session_id`.
-3. **`copatel_session_authorize`** *(alias: `session_authorize`)* — Call before each probe (`{"session_id": "...", "wave": 1, "method": "M1_KNOWN_SIG", "cost_usd": 0.25, "estimated_ev_usd": 5000}`). Respect `allowed: false`, and poll **`copatel_session_status`** *(alias: `session_status`)* anytime for non-blocking budget + `artex_bridge` status.
-4. **`copatel_validate`** *(alias: `validate`)* — Call before reporting any vulnerability (`{"target_url": "...", "http_method": "GET", "status_code": 200, "request_raw": "...", "response_body": "..."}`). Report **only** findings with `accepted: true`. All tool/API errors return standardized `{code, message, retryable, hint}`.
+**Mandatory MCP Tool & Colony Hive Protocol for Agents (10 Tools):**
+1. **Context Hydration (`copatel_project_context` / `copatel_session_start`)** — Load persistent per-target memory (`<projects_dir>/<slug>/memory.json` + `CONTEXT.md`) and bee/ant colony roles (`scout`, `forager`, `alchemist`, `critic`, `guard`) so newly spawned agents never start blind.
+2. **Plan & Budget Gate (`copatel_plan` -> `copatel_session_authorize`)** — Compute `regime` (`scarcity` / `balanced` / `abundance`), gate every probe, and poll non-blocking `copatel_session_status`.
+3. **Self-Improvement & Red Chain Synthesis (`copatel_memory_record`)** — Record every discovered endpoint and `low`/`medium` clue; Copatel automatically generates **sibling endpoint leads** (`LEAD-xxx`) and composes accumulated `low + medium` findings into **Wave-2 `critical` chain candidates** (`CHAIN-xxx`).
+4. **Colony "Bar Brainstorm" (`copatel_hive_brainstorm`)** — Seat up to `10–64` agents around a turn-based brainstorm table (`open` -> `propose` once per round without interrupting -> pheromone `vote` / `challenge` -> `converge`) to solve hard targets together as one swarm.
+5. **Proof & Anti-Early-Stop Gates (`copatel_validate` + `copatel_finish_check`)** — Verify concrete HTTP proof (`accepted: true`) and **never stop early** after `2 low + 1 medium` while budget remains: keep executing `next_directives` until `copatel_finish_check` returns `can_stop: true`.
 
 ---
 

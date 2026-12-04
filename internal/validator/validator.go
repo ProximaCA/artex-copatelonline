@@ -419,6 +419,8 @@ type Session struct {
 	mu                sync.Mutex
 	ID                string
 	Plan              planner.SwarmPlan
+	TargetURL         string
+	ProjectSlug       string
 	DispatchedToARTEX bool
 	ARTEXTaskID       string
 	Wave1Spent        float64
@@ -449,6 +451,21 @@ type BridgeStatus struct {
 	CheckedAtUTC string `json:"checked_at_utc,omitempty"`
 }
 
+// SetTargetProject binds the canonical target URL and project memory slug to this guard session.
+func (s *Session) SetTargetProject(targetURL, projectSlug string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.TargetURL = strings.TrimSpace(targetURL)
+	s.ProjectSlug = strings.TrimSpace(projectSlug)
+}
+
+// TargetProject returns the target URL and project memory slug bound to this guard session.
+func (s *Session) TargetProject() (targetURL, projectSlug string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.TargetURL, s.ProjectSlug
+}
+
 // SetARTEXTask associates an upstream ARTEX task identifier with this guard session.
 func (s *Session) SetARTEXTask(taskID string) {
 	s.mu.Lock()
@@ -467,6 +484,7 @@ func (s *Session) ARTEXTask() (dispatched bool, taskID string) {
 // SessionSnapshot provides a read-only view of a Session's live spend and escalations.
 type SessionSnapshot struct {
 	ID                string            `json:"id"`
+	ProjectSlug       string            `json:"project_slug,omitempty"`
 	Plan              planner.SwarmPlan `json:"plan"`
 	DispatchedToARTEX bool              `json:"dispatched_to_artex"`
 	ARTEXTaskID       string            `json:"artex_task_id,omitempty"`
@@ -491,6 +509,7 @@ func (s *Session) Snapshot() SessionSnapshot {
 
 	return SessionSnapshot{
 		ID:                s.ID,
+		ProjectSlug:       s.ProjectSlug,
 		Plan:              s.Plan,
 		DispatchedToARTEX: s.DispatchedToARTEX,
 		ARTEXTaskID:       s.ARTEXTaskID,

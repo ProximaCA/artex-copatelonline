@@ -15,6 +15,7 @@ import (
 
 	"github.com/ProximaCA/artex-copatelonline/internal/apperr"
 	"github.com/ProximaCA/artex-copatelonline/internal/bridge"
+	"github.com/ProximaCA/artex-copatelonline/internal/hive"
 	"github.com/ProximaCA/artex-copatelonline/internal/mcp"
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
 	"github.com/ProximaCA/artex-copatelonline/internal/telemetry"
@@ -58,6 +59,7 @@ type Options struct {
 	Bridge       *bridge.Client
 	Telemetry    *telemetry.Tracker
 	Registry     *validator.Registry
+	Hive         *hive.Store
 }
 
 // Engine serves the Copatel Online console, Streamable HTTP MCP, planning API, and Day-1 telemetry.
@@ -69,6 +71,7 @@ type Engine struct {
 	artex        *bridge.Client
 	telemetry    *telemetry.Tracker
 	registry     *validator.Registry
+	hive         *hive.Store
 	mcpServer    *mcp.Server
 }
 
@@ -94,6 +97,9 @@ func NewWithOptions(opts Options) *Engine {
 	if opts.Registry == nil {
 		opts.Registry = validator.NewRegistry()
 	}
+	if opts.Hive == nil {
+		opts.Hive, _ = hive.NewStore("")
+	}
 	opts.Version = version.Resolve(opts.Version)
 
 	allowed, allowAny := mcp.BuildAllowedHosts(opts.BindHost, opts.AllowedHosts)
@@ -105,6 +111,7 @@ func NewWithOptions(opts Options) *Engine {
 		artex:        opts.Bridge,
 		telemetry:    opts.Telemetry,
 		registry:     opts.Registry,
+		hive:         opts.Hive,
 	}
 	eng.mcpServer = mcp.New(mcp.Config{
 		Version:      opts.Version,
@@ -112,10 +119,12 @@ func NewWithOptions(opts Options) *Engine {
 		AgentsDoc:    embeddedAgentsDoc,
 		Bridge:       opts.Bridge,
 		Registry:     opts.Registry,
+		Hive:         opts.Hive,
 		Telemetry:    opts.Telemetry,
 		BindHost:     opts.BindHost,
 		AllowedHosts: opts.AllowedHosts,
 		AdminAuth:    eng.authorizedBridgeDispatch,
+		ProjectAuth:  eng.authorizedAdmin,
 	})
 	return eng
 }
@@ -146,6 +155,10 @@ func (e *Engine) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/launch", e.handleLaunch)
 	mux.HandleFunc("GET /api/v1/sessions/{id}", e.handleSessionStatus)
 	mux.HandleFunc("POST /api/v1/sessions/{id}/authorize", e.handleAuthorize)
+	mux.HandleFunc("GET /api/v1/projects/{slug}", e.handleProjectGet)
+	mux.HandleFunc("POST /api/v1/projects/record", e.handleProjectRecord)
+	mux.HandleFunc("POST /api/v1/projects/finish-check", e.handleProjectFinishCheck)
+	mux.HandleFunc("POST /api/v1/projects/brainstorm", e.handleProjectBrainstorm)
 	return e.allowedHostGuard(mux)
 }
 
@@ -371,6 +384,7 @@ func (e *Engine) handleLaunch(w http.ResponseWriter, r *http.Request) {
 			}
 			plan := planner.Compute(req, planner.DefaultCatalog())
 			sess := e.registry.Create(plan)
+			res.ProjectBrief = e.attachProjectBrief(sess, req, plan, r)
 			bs := e.artex.ProbeSessionBridge(r.Context(), false, "")
 			res.SessionID = sess.ID
 			res.Plan = plan
@@ -388,6 +402,7 @@ func (e *Engine) handleLaunch(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			sess := e.registry.Create(plan)
+			res.ProjectBrief = e.attachProjectBrief(sess, req, plan, r)
 			bs := e.artex.ProbeSessionBridge(r.Context(), false, "")
 			res.SessionID = sess.ID
 			res.Plan = plan
@@ -398,6 +413,7 @@ func (e *Engine) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		}
 		sess := e.registry.Create(plan)
 		sess.SetARTEXTask(taskID)
+		res.ProjectBrief = e.attachProjectBrief(sess, req, plan, r)
 		res.DispatchedToARTEX = true
 		res.TaskID = taskID
 		res.SessionID = sess.ID
@@ -418,10 +434,21 @@ func (e *Engine) handleLaunch(w http.ResponseWriter, r *http.Request) {
 
 	plan := planner.Compute(req, planner.DefaultCatalog())
 	sess := e.registry.Create(plan)
+	res.ProjectBrief = e.attachProjectBrief(sess, req, plan, r)
 	res.SessionID = sess.ID
 	res.Plan = plan
 	e.telemetry.TrackHTTP(r, "api_launch", "", plan.Regime)
 	writeJSON(w, http.StatusCreated, res)
+}
+
+func (e *Engine) attachProjectBrief(sess *validator.Session, req planner.PlanRequest, plan planner.SwarmPlan, r *http.Request) *hive.ProjectBrief {
+	slug := hive.SlugifyTarget(req.TargetURL, req.Project)
+	sess.SetTargetProject(req.TargetURL, slug)
+	if e.hive == nil || !e.authorizedAdmin(r) {
+		return nil
+	}
+	brief := e.hive.BriefForLaunch(req.TargetURL, req.Project, plan.RecommendedWorkers)
+	return &brief
 }
 
 func (e *Engine) handleSessionStatus(w http.ResponseWriter, r *http.Request) {
@@ -503,6 +530,131 @@ func (e *Engine) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	}
 	dec := sess.Authorize(req.Wave, req.Method, req.AssetTier, req.resolvedBranch(), req.resolvedCost(), req.resolvedEV(), req.Tokens, req.MadeProgress, req.Hypothesis)
 	writeJSON(w, http.StatusOK, dec)
+}
+
+func (e *Engine) handleProjectGet(w http.ResponseWriter, r *http.Request) {
+	if !e.authorizedAdmin(r) {
+		writeDetailError(w, http.StatusUnauthorized, apperr.FromHTTPGuard(http.StatusUnauthorized, "admin token required"))
+		return
+	}
+	slug := strings.TrimSpace(r.PathValue("slug"))
+	target := strings.TrimSpace(r.URL.Query().Get("target"))
+	pm, err := e.hive.LoadOrInit(target, slug)
+	if err != nil {
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"memory":       pm,
+		"colony_roles": hive.AssignColonyRoles(10),
+	})
+}
+
+func (e *Engine) handleProjectRecord(w http.ResponseWriter, r *http.Request) {
+	if code, msg := e.checkJSONPostGuard(r); code != 0 {
+		writeDetailError(w, code, apperr.FromHTTPGuard(code, msg))
+		return
+	}
+	if !e.authorizedAdmin(r) {
+		writeDetailError(w, http.StatusUnauthorized, apperr.FromHTTPGuard(http.StatusUnauthorized, "admin token required"))
+		return
+	}
+	var in hive.RecordInput
+	if err := decodeBoundedJSON(w, r, &in); err != nil {
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidJSON, "invalid JSON payload: "+err.Error(), "", false))
+		return
+	}
+	if strings.TrimSpace(in.TargetURL) == "" && strings.TrimSpace(in.Project) == "" {
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeMissingTargetURL, "target_url or project is required", "", false))
+		return
+	}
+	res, err := e.hive.Record(in)
+	if err != nil {
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (e *Engine) handleProjectFinishCheck(w http.ResponseWriter, r *http.Request) {
+	if code, msg := e.checkJSONPostGuard(r); code != 0 {
+		writeDetailError(w, code, apperr.FromHTTPGuard(code, msg))
+		return
+	}
+	if !e.authorizedAdmin(r) {
+		writeDetailError(w, http.StatusUnauthorized, apperr.FromHTTPGuard(http.StatusUnauthorized, "admin token required"))
+		return
+	}
+	var req struct {
+		Project   string `json:"project"`
+		TargetURL string `json:"target_url"`
+		SessionID string `json:"session_id"`
+	}
+	if err := decodeBoundedJSON(w, r, &req); err != nil {
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidJSON, "invalid JSON payload: "+err.Error(), "", false))
+		return
+	}
+	targetURL := strings.TrimSpace(req.TargetURL)
+	proj := strings.TrimSpace(req.Project)
+	var budget hive.SessionBudgetState
+	if sid := strings.TrimSpace(req.SessionID); sid != "" {
+		if sess, ok := e.registry.Get(sid); ok {
+			if targetURL == "" && proj == "" {
+				targetURL, proj = sess.TargetProject()
+			}
+			snap := sess.Snapshot()
+			budget = hive.SessionBudgetState{
+				Attached:       true,
+				TotalBudgetUSD: snap.Plan.TotalBudgetUSD,
+				RemainingUSD:   snap.RemainingTotal,
+				Wave2SpentUSD:  snap.Wave2SpentUSD,
+				EnableChains:   snap.Plan.EnableChains,
+			}
+		}
+	}
+	if targetURL == "" && proj == "" {
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeMissingTargetURL, "session_id, target_url, or project is required", "", false))
+		return
+	}
+	verdict, err := e.hive.EvaluateFinishGate(targetURL, proj, budget)
+	if err != nil {
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
+		return
+	}
+	writeJSON(w, http.StatusOK, verdict)
+}
+
+func (e *Engine) handleProjectBrainstorm(w http.ResponseWriter, r *http.Request) {
+	if code, msg := e.checkJSONPostGuard(r); code != 0 {
+		writeDetailError(w, code, apperr.FromHTTPGuard(code, msg))
+		return
+	}
+	if !e.authorizedAdmin(r) {
+		writeDetailError(w, http.StatusUnauthorized, apperr.FromHTTPGuard(http.StatusUnauthorized, "admin token required"))
+		return
+	}
+	var in hive.BrainstormInput
+	if err := decodeBoundedJSON(w, r, &in); err != nil {
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidJSON, "invalid JSON payload: "+err.Error(), "", false))
+		return
+	}
+	if strings.TrimSpace(in.TargetURL) == "" && strings.TrimSpace(in.Project) == "" {
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeMissingTargetURL, "target_url or project is required", "", false))
+		return
+	}
+	bar, err := e.hive.Brainstorm(in)
+	if err != nil {
+		switch {
+		case errors.Is(err, hive.ErrBrainstormNotFound):
+			writeDetailError(w, http.StatusNotFound, apperr.New(apperr.CodeBrainstormNotFound, err.Error(), "Call brainstorm with action=open first.", false))
+		case errors.Is(err, hive.ErrAlreadySpokeInRound):
+			writeDetailError(w, http.StatusConflict, apperr.New(apperr.CodeAlreadySpokeInRound, err.Error(), "Each agent speaks once per round without interrupting.", false))
+		default:
+			writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, bar)
 }
 
 func (e *Engine) checkJSONPostGuard(r *http.Request) (int, string) {

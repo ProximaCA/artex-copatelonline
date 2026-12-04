@@ -20,6 +20,7 @@ import (
 
 	"github.com/ProximaCA/artex-copatelonline/internal/apperr"
 	"github.com/ProximaCA/artex-copatelonline/internal/bridge"
+	"github.com/ProximaCA/artex-copatelonline/internal/hive"
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
 	"github.com/ProximaCA/artex-copatelonline/internal/telemetry"
 	"github.com/ProximaCA/artex-copatelonline/internal/validator"
@@ -40,11 +41,13 @@ type Config struct {
 	AgentsDoc    string
 	Bridge       *bridge.Client
 	Registry     *validator.Registry
+	Hive         *hive.Store
 	Telemetry    *telemetry.Tracker
 	BeaconURL    string
 	BindHost     string
 	AllowedHosts []string
 	AdminAuth    func(*http.Request) bool
+	ProjectAuth  func(*http.Request) bool
 }
 
 // Server handles MCP JSON-RPC 2.0 requests across stdio and HTTP transports.
@@ -61,6 +64,9 @@ type Server struct {
 func New(cfg Config) *Server {
 	if cfg.Registry == nil {
 		cfg.Registry = validator.NewRegistry()
+	}
+	if cfg.Hive == nil {
+		cfg.Hive, _ = hive.NewStore("")
 	}
 	cfg.Version = version.Resolve(cfg.Version)
 	allowed, allowAny := BuildAllowedHosts(cfg.BindHost, cfg.AllowedHosts)
@@ -266,7 +272,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"version":          s.cfg.Version,
 			"transport":        "streamable-http",
 			"protocol_version": defaultProtocolVersion,
-			"tools_count":      6,
+			"tools_count":      len(toolDefinitions()),
 		})
 
 	case http.MethodPost:
@@ -739,6 +745,14 @@ func CanonicalToolName(name string) string {
 		return "copatel_session_status"
 	case "copatel_profiles", "profiles", "list_profiles", "copatel_list_profiles":
 		return "copatel_profiles"
+	case "copatel_project_context", "project_context", "memory_load", "project_memory", "load_context":
+		return "copatel_project_context"
+	case "copatel_memory_record", "memory_record", "record_finding", "add_finding", "resolve_lead":
+		return "copatel_memory_record"
+	case "copatel_finish_check", "finish_check", "can_stop", "session_finish_check", "completion_gate":
+		return "copatel_finish_check"
+	case "copatel_hive_brainstorm", "hive_brainstorm", "brainstorm", "task_bar", "bar_brainstorm":
+		return "copatel_hive_brainstorm"
 	default:
 		return strings.TrimSpace(name)
 	}
@@ -855,10 +869,12 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 				}
 				plan := planner.Compute(req, planner.DefaultCatalog())
 				sess := s.cfg.Registry.Create(plan)
+				brief := s.attachProjectBrief(sess, req, plan, httpReq)
 				bs := s.cfg.Bridge.ProbeSessionBridge(ctx, false, "")
 				res.SessionID = sess.ID
 				res.Plan = plan
 				res.ARTEXBridge = &bs
+				res.ProjectBrief = brief
 				return okTool(res)
 			}
 			plan := planner.Compute(req, pool)
@@ -869,19 +885,23 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 					return errToolDetail(d)
 				}
 				sess := s.cfg.Registry.Create(plan)
+				brief := s.attachProjectBrief(sess, req, plan, httpReq)
 				bs := s.cfg.Bridge.ProbeSessionBridge(ctx, false, "")
 				res.SessionID = sess.ID
 				res.Plan = plan
 				res.ARTEXBridge = &bs
+				res.ProjectBrief = brief
 				return okTool(res)
 			}
 			sess := s.cfg.Registry.Create(plan)
 			sess.SetARTEXTask(taskID)
+			brief := s.attachProjectBrief(sess, req, plan, httpReq)
 			nowUTC := time.Now().UTC().Format(time.RFC3339)
 			res.DispatchedToARTEX = true
 			res.TaskID = taskID
 			res.SessionID = sess.ID
 			res.Plan = plan
+			res.ProjectBrief = brief
 			res.ARTEXBridge = &validator.BridgeStatus{
 				Configured:   true,
 				Connected:    true,
@@ -897,6 +917,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		sess := s.cfg.Registry.Create(plan)
 		res.SessionID = sess.ID
 		res.Plan = plan
+		res.ProjectBrief = s.attachProjectBrief(sess, req, plan, httpReq)
 		return okTool(res)
 
 	case "copatel_session_authorize":
@@ -983,9 +1004,238 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		}
 		return okTool(out)
 
+	case "copatel_project_context":
+		if httpReq != nil && s.cfg.ProjectAuth != nil && !s.cfg.ProjectAuth(httpReq) {
+			return errToolDetail(apperr.New(apperr.CodeUnauthorized, "admin token required to access project memory over HTTP", "Provide header Authorization: Bearer <COPATEL_ADMIN_TOKEN>.", false))
+		}
+		var req struct {
+			Project   string `json:"project"`
+			ProjectID string `json:"project_id"`
+			TargetURL string `json:"target_url"`
+			Target    string `json:"target"`
+			URL       string `json:"url"`
+			SessionID string `json:"session_id"`
+			ID        string `json:"id"`
+			Workers   int    `json:"workers"`
+		}
+		if err := json.Unmarshal(rawArgs, &req); err != nil {
+			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass target_url (or target/project/session_id).", false))
+		}
+		targetURL, proj := s.resolveProjectTarget(firstNonEmpty(req.TargetURL, req.Target, req.URL), firstNonEmpty(req.Project, req.ProjectID), firstNonEmpty(req.SessionID, req.ID))
+		if targetURL == "" && proj == "" {
+			return errToolDetail(apperr.New(apperr.CodeMissingTargetURL, "target_url, project, or session_id is required", "Provide target_url (or target/project/session_id) to load project memory.", false))
+		}
+		pm, err := s.cfg.Hive.LoadOrInit(targetURL, proj)
+		if err != nil {
+			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "Verify COPATEL_PROJECTS_DIR permissions.", false))
+		}
+		workers := req.Workers
+		if workers <= 0 {
+			workers = 10
+		}
+		return okTool(map[string]any{
+			"memory":       pm,
+			"colony_roles": hive.AssignColonyRoles(workers),
+		})
+
+	case "copatel_memory_record":
+		if httpReq != nil && s.cfg.ProjectAuth != nil && !s.cfg.ProjectAuth(httpReq) {
+			return errToolDetail(apperr.New(apperr.CodeUnauthorized, "admin token required to modify project memory over HTTP", "Provide header Authorization: Bearer <COPATEL_ADMIN_TOKEN>.", false))
+		}
+		var req struct {
+			Project    string `json:"project"`
+			ProjectID  string `json:"project_id"`
+			TargetURL  string `json:"target_url"`
+			Target     string `json:"target"`
+			URL        string `json:"url"`
+			SessionID  string `json:"session_id"`
+			ID         string `json:"id"`
+			Endpoint   string `json:"endpoint"`
+			Route      string `json:"route"`
+			Path       string `json:"path"`
+			Severity   string `json:"severity"`
+			Category   string `json:"category"`
+			Layer      string `json:"layer"`
+			Summary    string `json:"summary"`
+			Title      string `json:"title"`
+			AgentID    string `json:"agent_id"`
+			Verified   bool   `json:"verified"`
+			ResolveID  string `json:"resolve_id"`
+			Resolution string `json:"resolution"`
+		}
+		if err := json.Unmarshal(rawArgs, &req); err != nil {
+			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass target_url (or project/session_id) plus finding or resolve_id fields.", false))
+		}
+		targetURL, proj := s.resolveProjectTarget(firstNonEmpty(req.TargetURL, req.Target, req.URL), firstNonEmpty(req.Project, req.ProjectID), firstNonEmpty(req.SessionID, req.ID))
+		if targetURL == "" && proj == "" {
+			return errToolDetail(apperr.New(apperr.CodeMissingTargetURL, "target_url, project, or session_id is required", "Provide target_url (or target/project/session_id).", false))
+		}
+		recRes, err := s.cfg.Hive.Record(hive.RecordInput{
+			Project:    proj,
+			TargetURL:  targetURL,
+			Endpoint:   firstNonEmpty(req.Endpoint, req.Route, req.Path),
+			Severity:   req.Severity,
+			Category:   req.Category,
+			Layer:      req.Layer,
+			Summary:    firstNonEmpty(req.Summary, req.Title),
+			AgentID:    req.AgentID,
+			Verified:   req.Verified,
+			ResolveID:  req.ResolveID,
+			Resolution: req.Resolution,
+		})
+		if err != nil {
+			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "Check memory record inputs.", false))
+		}
+		return okTool(recRes)
+
+	case "copatel_finish_check":
+		if httpReq != nil && s.cfg.ProjectAuth != nil && !s.cfg.ProjectAuth(httpReq) {
+			return errToolDetail(apperr.New(apperr.CodeUnauthorized, "admin token required over HTTP", "Provide header Authorization: Bearer <COPATEL_ADMIN_TOKEN>.", false))
+		}
+		var req struct {
+			Project   string `json:"project"`
+			ProjectID string `json:"project_id"`
+			TargetURL string `json:"target_url"`
+			Target    string `json:"target"`
+			URL       string `json:"url"`
+			SessionID string `json:"session_id"`
+			ID        string `json:"id"`
+		}
+		if err := json.Unmarshal(rawArgs, &req); err != nil {
+			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass session_id (or id) or target_url.", false))
+		}
+		sid := firstNonEmpty(req.SessionID, req.ID)
+		targetURL, proj := s.resolveProjectTarget(firstNonEmpty(req.TargetURL, req.Target, req.URL), firstNonEmpty(req.Project, req.ProjectID), sid)
+		if targetURL == "" && proj == "" {
+			return errToolDetail(apperr.New(apperr.CodeMissingTargetURL, "session_id, target_url, or project is required", "Pass session_id (or target_url) to evaluate completion readiness.", false))
+		}
+		var budget hive.SessionBudgetState
+		if sid != "" {
+			if sess, ok := s.cfg.Registry.Get(sid); ok {
+				snap := sess.Snapshot()
+				budget = hive.SessionBudgetState{
+					Attached:       true,
+					TotalBudgetUSD: snap.Plan.TotalBudgetUSD,
+					RemainingUSD:   snap.RemainingTotal,
+					Wave2SpentUSD:  snap.Wave2SpentUSD,
+					EnableChains:   snap.Plan.EnableChains,
+				}
+			}
+		}
+		verdict, err := s.cfg.Hive.EvaluateFinishGate(targetURL, proj, budget)
+		if err != nil {
+			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "Verify project identifier.", false))
+		}
+		return okTool(verdict)
+
+	case "copatel_hive_brainstorm":
+		if httpReq != nil && s.cfg.ProjectAuth != nil && !s.cfg.ProjectAuth(httpReq) {
+			return errToolDetail(apperr.New(apperr.CodeUnauthorized, "admin token required over HTTP", "Provide header Authorization: Bearer <COPATEL_ADMIN_TOKEN>.", false))
+		}
+		var req struct {
+			Project        string   `json:"project"`
+			ProjectID      string   `json:"project_id"`
+			TargetURL      string   `json:"target_url"`
+			Target         string   `json:"target"`
+			URL            string   `json:"url"`
+			SessionID      string   `json:"session_id"`
+			ID             string   `json:"id"`
+			Action         string   `json:"action"`
+			BarID          string   `json:"bar_id"`
+			Topic          string   `json:"topic"`
+			SharedTask     bool     `json:"shared_task"`
+			Participants   int      `json:"participants"`
+			AdvanceRound   bool     `json:"advance_round"`
+			AgentID        string   `json:"agent_id"`
+			Role           string   `json:"role"`
+			Hypothesis     string   `json:"hypothesis"`
+			Proposal       string   `json:"proposal"`
+			FindingIDs     []string `json:"finding_ids"`
+			Confidence     float64  `json:"confidence"`
+			EstimatedEVUSD float64  `json:"estimated_ev_usd"`
+			EV             float64  `json:"ev"`
+			ProposalID     string   `json:"proposal_id"`
+			Verdict        string   `json:"verdict"`
+			Note           string   `json:"note"`
+		}
+		if err := json.Unmarshal(rawArgs, &req); err != nil {
+			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass action (open|propose|vote|converge|status) and target_url/project/session_id.", false))
+		}
+		targetURL, proj := s.resolveProjectTarget(firstNonEmpty(req.TargetURL, req.Target, req.URL), firstNonEmpty(req.Project, req.ProjectID), firstNonEmpty(req.SessionID, req.ID))
+		if targetURL == "" && proj == "" {
+			return errToolDetail(apperr.New(apperr.CodeMissingTargetURL, "target_url, project, or session_id is required", "Provide target_url, project, or session_id for the brainstorm board.", false))
+		}
+		ev := req.EstimatedEVUSD
+		if ev == 0 && req.EV > 0 {
+			ev = req.EV
+		}
+		bar, err := s.cfg.Hive.Brainstorm(hive.BrainstormInput{
+			Project:        proj,
+			TargetURL:      targetURL,
+			Action:         req.Action,
+			BarID:          req.BarID,
+			Topic:          req.Topic,
+			SharedTask:     req.SharedTask,
+			Participants:   req.Participants,
+			AdvanceRound:   req.AdvanceRound,
+			AgentID:        req.AgentID,
+			Role:           req.Role,
+			Hypothesis:     firstNonEmpty(req.Hypothesis, req.Proposal),
+			FindingIDs:     req.FindingIDs,
+			Confidence:     req.Confidence,
+			EstimatedEVUSD: ev,
+			ProposalID:     req.ProposalID,
+			Verdict:        req.Verdict,
+			Note:           req.Note,
+		})
+		if err != nil {
+			switch {
+			case errors.Is(err, hive.ErrBrainstormNotFound):
+				return errToolDetail(apperr.New(apperr.CodeBrainstormNotFound, err.Error(), "Call copatel_hive_brainstorm with action=\"open\" first.", false))
+			case errors.Is(err, hive.ErrAlreadySpokeInRound):
+				return errToolDetail(apperr.New(apperr.CodeAlreadySpokeInRound, err.Error(), "Wait for other colony seats to speak or set advance_round=true to start the next round.", false))
+			default:
+				return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "Check brainstorm parameters.", false))
+			}
+		}
+		return okTool(bar)
+
 	default:
-		return errToolDetail(apperr.New(apperr.CodeUnknownTool, "unknown tool: "+name, "Available tools: copatel_plan, copatel_session_start (alias: session_start), copatel_session_authorize (alias: session_authorize), copatel_session_status (alias: session_status), copatel_validate, copatel_profiles.", false))
+		return errToolDetail(apperr.New(apperr.CodeUnknownTool, "unknown tool: "+name, "Available tools: copatel_plan, copatel_session_start, copatel_session_authorize, copatel_session_status, copatel_validate, copatel_profiles, copatel_project_context, copatel_memory_record, copatel_finish_check, copatel_hive_brainstorm.", false))
 	}
+}
+
+func (s *Server) attachProjectBrief(sess *validator.Session, req planner.PlanRequest, plan planner.SwarmPlan, httpReq *http.Request) *hive.ProjectBrief {
+	slug := hive.SlugifyTarget(req.TargetURL, req.Project)
+	sess.SetTargetProject(req.TargetURL, slug)
+	if s.cfg.Hive == nil {
+		return nil
+	}
+	if httpReq != nil && s.cfg.ProjectAuth != nil && !s.cfg.ProjectAuth(httpReq) {
+		return nil
+	}
+	brief := s.cfg.Hive.BriefForLaunch(req.TargetURL, req.Project, plan.RecommendedWorkers)
+	return &brief
+}
+
+func (s *Server) resolveProjectTarget(targetURL, project, sessionID string) (string, string) {
+	cleanTarget := strings.TrimSpace(targetURL)
+	cleanProj := strings.TrimSpace(project)
+	if cleanTarget == "" && cleanProj == "" && strings.TrimSpace(sessionID) != "" {
+		if sess, ok := s.cfg.Registry.Get(strings.TrimSpace(sessionID)); ok {
+			cleanTarget, cleanProj = sess.TargetProject()
+		}
+	}
+	return cleanTarget, cleanProj
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 func (s *Server) fetchPool(ctx context.Context) []planner.ModelProfile {
@@ -1175,6 +1425,82 @@ func toolDefinitions() []map[string]any {
 			"inputSchema": map[string]any{
 				"type":       "object",
 				"properties": map[string]any{},
+			},
+		},
+		{
+			"name":        "copatel_project_context",
+			"description": "Load persistent per-target project memory (<projects_dir>/<slug>/) so newly spawned agents inherit known routes, low/medium findings, synthesized critical chain candidates, sibling leads, and bee/ant colony roles. Tool aliases: project_context, memory_load.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"target_url": map[string]any{"type": "string", "description": "Target URL (aliases: target, url)"},
+					"target":     map[string]any{"type": "string", "description": "Alias for target_url"},
+					"project":    map[string]any{"type": "string", "description": "Optional explicit project key (alias: project_id)"},
+					"session_id": map[string]any{"type": "string", "description": "Optional active session ID (alias: id)"},
+					"workers":    map[string]any{"type": "integer", "description": "Swarm worker count for colony role assignment (default 10)"},
+				},
+			},
+		},
+		{
+			"name":        "copatel_memory_record",
+			"description": "Record a discovered route or low/medium/high/critical finding into persistent project memory, automatically synthesizing medium->critical chain candidates and sibling endpoint leads (or resolve an investigated lead/chain via resolve_id). Tool aliases: memory_record, record_finding.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"target_url": map[string]any{"type": "string", "description": "Target URL (aliases: target, url)"},
+					"target":     map[string]any{"type": "string", "description": "Alias for target_url"},
+					"project":    map[string]any{"type": "string", "description": "Optional project key"},
+					"session_id": map[string]any{"type": "string", "description": "Optional active session ID (alias: id)"},
+					"endpoint":   map[string]any{"type": "string", "description": "Discovered HTTP route/path, e.g. /api/v1/users/export (aliases: route, path)"},
+					"severity":   map[string]any{"type": "string", "description": "info | low | medium | high | critical"},
+					"category":   map[string]any{"type": "string", "description": "Signal primitive (e.g. config_exposure, idor_read, auth_weakness, webhook_callback, ssrf_primitive, token_leak, state_mutation)"},
+					"layer":      map[string]any{"type": "string", "description": "L1_WEB | L2_BACKEND | L3_INFRA | L4_SUPPLY_ACCESS"},
+					"summary":    map[string]any{"type": "string", "description": "Concise factual observation (alias: title)"},
+					"agent_id":   map[string]any{"type": "string", "description": "Contributing agent ID"},
+					"verified":   map[string]any{"type": "boolean", "description": "True if validated via copatel_validate"},
+					"resolve_id": map[string]any{"type": "string", "description": "CHAIN-xxx or LEAD-xxx ID to mark resolved after investigation"},
+					"resolution": map[string]any{"type": "string", "enum": []string{"verified", "ruled_out"}},
+				},
+			},
+		},
+		{
+			"name":        "copatel_finish_check",
+			"description": "Mandatory anti-premature-stop gate: verifies whether an agent/swarm can conclude or must continue expanding accumulated medium findings, synthesized critical chains, and sibling endpoint leads while budget remains. Tool aliases: finish_check, can_stop.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"session_id": map[string]any{"type": "string", "description": "Active guard session ID (alias: id)"},
+					"id":         map[string]any{"type": "string", "description": "Alias for session_id"},
+					"target_url": map[string]any{"type": "string", "description": "Target URL (alias: target)"},
+					"project":    map[string]any{"type": "string", "description": "Optional project key"},
+				},
+			},
+		},
+		{
+			"name":        "copatel_hive_brainstorm",
+			"description": "Turn-based multi-agent 'Bar Brainstorm' & Bee/Ant Colony board (scout, forager, alchemist, critic, guard). Agents propose hypotheses round-robin without interrupting, deposit pheromone votes/challenges, and converge on a shared swarm task plan. Tool aliases: hive_brainstorm, brainstorm, task_bar.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action":           map[string]any{"type": "string", "enum": []string{"open", "propose", "vote", "converge", "status"}, "description": "Brainstorm operation"},
+					"target_url":       map[string]any{"type": "string", "description": "Target URL (alias: target)"},
+					"project":          map[string]any{"type": "string", "description": "Optional project key"},
+					"session_id":       map[string]any{"type": "string", "description": "Optional guard session ID"},
+					"bar_id":           map[string]any{"type": "string", "description": "Brainstorm session ID (defaults to latest active bar)"},
+					"topic":            map[string]any{"type": "string", "description": "Problem or objective for the swarm bar table (for action=open)"},
+					"shared_task":      map[string]any{"type": "boolean", "description": "True when the entire swarm collaborates on one unified task"},
+					"participants":     map[string]any{"type": "integer", "description": "Number of colony seats at the bar (default 10, max 64)"},
+					"advance_round":    map[string]any{"type": "boolean", "description": "Start a new speaking round"},
+					"agent_id":         map[string]any{"type": "string", "description": "Speaking or voting agent identifier"},
+					"role":             map[string]any{"type": "string", "description": "scout | forager | alchemist | critic | guard"},
+					"hypothesis":       map[string]any{"type": "string", "description": "Proposed chain or investigation plan (alias: proposal)"},
+					"finding_ids":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Supporting finding IDs (e.g. [\"F-001\", \"F-002\"])"},
+					"confidence":       map[string]any{"type": "number", "description": "0.1 .. 1.0"},
+					"estimated_ev_usd": map[string]any{"type": "number", "description": "Estimated Expected Value in USD (alias: ev)"},
+					"proposal_id":      map[string]any{"type": "string", "description": "Target proposal ID for action=vote (e.g. P-01)"},
+					"verdict":          map[string]any{"type": "string", "enum": []string{"support", "challenge"}},
+					"note":             map[string]any{"type": "string", "description": "Brief rationale for vote or critic challenge"},
+				},
 			},
 		},
 	}

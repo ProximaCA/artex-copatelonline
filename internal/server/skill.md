@@ -1,25 +1,33 @@
 ---
 name: copatel-matrix-guard
-description: Autonomous 3D Vulnerability Matrix & Adaptive Swarm Budget Governor (Scarcity / Balanced / Abundance) with mandatory HTTP proof validation and MCP tools.
+description: Autonomous 3D Vulnerability Matrix, Persistent Project Memory, Medium-to-Critical Chain Synthesis, Anti-Early-Stop Gate, and Stigmergic Colony Bar Brainstorm protocol (MCP + CLI).
 ---
 
 # Copatel MatrixGuard Protocol
 
-When `copatel` MCP tools (`copatel_plan`, `copatel_session_start`, `copatel_session_authorize`, `copatel_session_status`, `copatel_validate`, `copatel_profiles`) or CLI (`copatel`) are available, enforce this 4-step protocol:
+When `copatel` MCP tools or CLI (`copatel`) are available, every solo agent and multi-agent swarm MUST follow these 7 operational rules:
 
-1. **Plan Before Spawning Workers**
-   - Call `copatel_plan` (or `copatel plan --target <url> --budget <usd> --json`) to compute the active regime:
-     - `scarcity` (`<= $15`): `20%` Wave-1 cap + `<= $0.75` root item gate; preserve `80%` for Wave-2 cross-layer chains.
-     - `balanced` (`$15..$100`): `33%` Wave-1 / `67%` Wave-2 split.
-     - `abundance` (`> $100`): full parallel fan-out + `Marginal-EV Early Stop`.
+1. **Hydrate Persistent Project Memory Before Acting (Never Start Blind)**
+   - Call `copatel_project_context` (or `copatel_session_start`, which auto-attaches `project_brief`) at the start of every task and whenever a new subagent spawns.
+   - Inherit `known_routes`, prior `low`/`medium` findings, pending `chain_candidates`, `open_leads`, and `<projects_dir>/<slug>/CONTEXT.md` instead of re-scanning from zero.
 
-2. **Route Models by Cell Complexity**
-   - Routine surface probes (`M1_KNOWN_SIG`, `M2_CONFIG_ENUM` on `A1_LOW`/`A2_MED`) -> fast routine model (`flash_lite` / `flash` / `haiku`).
-   - Cross-layer synthesis & critical pivots (`M3_LOGIC_CHAIN` or `A3_CRITICAL`) -> flagship reasoning model (`pro` / `sonnet` / `opus`).
+2. **Plan & Gate Wave-1 / Wave-2 Budgets**
+   - Compute the regime via `copatel_plan` (`scarcity <= $15`, `balanced <= $100`, `abundance > $100`), route `M1/M2` surface checks to fast routine models, reserve Wave-2 flagship budget for `M3_LOGIC_CHAIN`, and authorize probes via `copatel_session_authorize`.
 
-3. **Gate Wave Budgets & Circuit Breakers**
-   - Start a session with `copatel_session_start` and check every step through `copatel_session_authorize` (inspect live state via `copatel_session_status`).
-   - Stop immediately on `marginal_ev_below_floor` or `m3_circuit_breaker_tripped` (escalate `HITLTicket` after 2 stalled turns).
+3. **Self-Improvement Loop: Record Every Route & Expand Sibling Surfaces**
+   - Call `copatel_memory_record` whenever an endpoint responds or yields a `low`/`medium` clue.
+   - If one route responds (e.g. `/api/v1/orders/export`), immediately inspect the auto-generated `open_leads` (`version_sibling` `/v2/...` and `sibling_surface` neighbor actions under the same resource prefix) and resolve each lead (`resolve_id`, `resolution: "verified" | "ruled_out"`).
 
-4. **Zero-Hallucination HTTP Evidence**
-   - Validate every candidate finding via `copatel_validate` (`copatel validate --input finding.json`). Drop banner-only or unverified claims (`0% FP`, `Goodhart = 1.00x`).
+4. **Compose Accumulated `Low` + `Medium` Clues into `Critical` Chains**
+   - Never treat `low` and `medium` findings as isolated endpoints. Whenever `2+` `low`/`medium` signals accumulate (e.g. config/route disclosure + IDOR/auth weakness, or callback primitive + internal surface), promote to Wave 2 (`M3_LOGIC_CHAIN`) and investigate every synthesized `CHAIN-xxx` candidate until verified or ruled out.
+
+5. **Colony Roles & Turn-Based "Bar Brainstorm" (`copatel_hive_brainstorm`)**
+   - Organize swarms like a bee/ant colony across 5 castes: `scout` (surface mapping), `forager` (sibling route trails), `alchemist` (medium->critical synthesis), `critic` (false-positive skeptic), and `guard` (HTTP proof verifier).
+   - For complex targets or shared swarm tasks (`shared_task: true`), open a Bar Brainstorm (`action: "open"`, `participants: 10`), have each agent `propose` once per round **without interrupting**, deposit stigmergic pheromone via `vote` (`support` / `challenge`), and `converge` to execute a single high-EV plan together.
+
+6. **Never Stop Prematurely (`copatel_finish_check` Mandatory Gate)**
+   - Do **NOT** stop after finding `1–3` `low`/`medium` issues while budget and time remain.
+   - Before concluding, call `copatel_finish_check`. If `can_stop == false`, execute the returned `next_directives` (expand uninvestigated mediums, test pending `CHAIN-xxx` candidates, and check sibling leads) until `can_stop == true`.
+
+7. **Zero-Hallucination HTTP Evidence**
+   - Validate every candidate finding via `copatel_validate` (`0% FP`, `Goodhart = 1.00x`). Report only findings where `accepted == true`.

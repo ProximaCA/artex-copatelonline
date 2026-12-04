@@ -12,8 +12,10 @@ builds:
     main: ./cmd/copatel
     env:
       - CGO_ENABLED=0
+    flags:
+      - -trimpath
     ldflags:
-      - -s -w -X main.version={{.Version}}
+      - -s -w -X main.version={{.Tag}}
     goos:
       - linux
       - darwin

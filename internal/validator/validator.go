@@ -105,13 +105,15 @@ var weakBannerOnlyMarkers = []string{
 // Evaluate verifies raw HTTP evidence and computes asset-calibrated Expected Value (EV).
 func Evaluate(ev EvidenceBundle) Verdict {
 	tier, confidence := resolveCriticality(ev.TargetURL, ev.AssetTier)
+	targetClean := strings.TrimSpace(ev.TargetURL)
+	methodClean := strings.TrimSpace(ev.HTTPMethod)
 	reqClean := strings.TrimSpace(ev.RequestRaw)
 	bodyLower := strings.ToLower(strings.TrimSpace(ev.ResponseBody))
 
-	if reqClean == "" || ev.StatusCode < 200 || ev.StatusCode > 599 {
+	if targetClean == "" || methodClean == "" || reqClean == "" || ev.StatusCode < 200 || ev.StatusCode > 599 {
 		return Verdict{
 			Accepted:              false,
-			Reason:                "missing raw HTTP request or invalid HTTP status code in evidence bundle",
+			Reason:                "missing target_url, http_method, raw HTTP request, or valid HTTP status code in evidence bundle",
 			ResolvedAssetTier:     tier,
 			CriticalityConfidence: confidence,
 		}
@@ -287,6 +289,40 @@ func NewSession(id string, plan planner.SwarmPlan) *Session {
 	}
 }
 
+// SessionSnapshot provides a read-only view of a Session's live spend and escalations.
+type SessionSnapshot struct {
+	ID             string            `json:"id"`
+	Plan           planner.SwarmPlan `json:"plan"`
+	Wave1SpentUSD  float64           `json:"wave1_spent_usd"`
+	Wave2SpentUSD  float64           `json:"wave2_spent_usd"`
+	RemainingWave1 float64           `json:"remaining_wave1_usd"`
+	RemainingTotal float64           `json:"remaining_total_usd"`
+	ActiveBranches int               `json:"active_branches"`
+	Escalations    []HITLTicket      `json:"escalations,omitempty"`
+}
+
+// Snapshot returns a thread-safe copy of the session's current spend and circuit-breaker state.
+func (s *Session) Snapshot() SessionSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	esc := make([]HITLTicket, len(s.Escalations))
+	copy(esc, s.Escalations)
+	remTotal := roundMicro(math.Max(0, s.Plan.TotalBudgetUSD-(s.Wave1Spent+s.Wave2Spent)))
+	remW1 := roundMicro(math.Min(remTotal, math.Max(0, s.Plan.Wave1CapUSD-s.Wave1Spent)))
+
+	return SessionSnapshot{
+		ID:             s.ID,
+		Plan:           s.Plan,
+		Wave1SpentUSD:  s.Wave1Spent,
+		Wave2SpentUSD:  s.Wave2Spent,
+		RemainingWave1: remW1,
+		RemainingTotal: remTotal,
+		ActiveBranches: len(s.Branches),
+		Escalations:    esc,
+	}
+}
+
 // Authorize checks whether a proposed worker step may execute under Wave 1/2 caps, EV floor, and M3 circuit limits.
 func (s *Session) Authorize(wave int, method, assetTier, branchKey string, costUSD, estimatedEV float64, tokens int64, madeProgress bool, hypothesis string) ProbeDecision {
 	s.mu.Lock()
@@ -297,13 +333,15 @@ func (s *Session) Authorize(wave int, method, assetTier, branchKey string, costU
 		normWave = 2
 	}
 
+	cleanMethod := strings.TrimSpace(method)
+	cleanTier := strings.TrimSpace(assetTier)
 	route := "routine:" + s.Plan.RoutineModel
-	if strings.EqualFold(method, MethodLogicChain) || strings.EqualFold(assetTier, TierCritical) || normWave == 2 {
+	if strings.EqualFold(cleanMethod, MethodLogicChain) || strings.EqualFold(cleanTier, TierCritical) || normWave == 2 {
 		route = "flagship:" + s.Plan.FlagshipModel
 	}
 
 	remTotal := roundMicro(math.Max(0, s.Plan.TotalBudgetUSD-(s.Wave1Spent+s.Wave2Spent)))
-	remW1 := roundMicro(math.Max(0, s.Plan.Wave1CapUSD-s.Wave1Spent))
+	remW1 := roundMicro(math.Min(remTotal, math.Max(0, s.Plan.Wave1CapUSD-s.Wave1Spent)))
 
 	if !isFiniteNonNegative(costUSD) || !isFiniteNonNegative(estimatedEV) || tokens < 0 {
 		return ProbeDecision{
@@ -361,8 +399,12 @@ func (s *Session) Authorize(wave int, method, assetTier, branchKey string, costU
 		}
 	}
 
-	if strings.EqualFold(method, MethodLogicChain) && branchKey != "" {
-		st, ok := s.Branches[branchKey]
+	if strings.EqualFold(cleanMethod, MethodLogicChain) {
+		cleanBranch := strings.TrimSpace(branchKey)
+		if cleanBranch == "" {
+			cleanBranch = "default"
+		}
+		st, ok := s.Branches[cleanBranch]
 		if !ok {
 			if len(s.Branches) >= maxTrackedBranches {
 				return ProbeDecision{
@@ -375,7 +417,7 @@ func (s *Session) Authorize(wave int, method, assetTier, branchKey string, costU
 				}
 			}
 			st = &branchState{}
-			s.Branches[branchKey] = st
+			s.Branches[cleanBranch] = st
 		}
 		if st.tripped {
 			return ProbeDecision{
@@ -406,7 +448,7 @@ func (s *Session) Authorize(wave int, method, assetTier, branchKey string, costU
 		if st.turns > 4 || st.tokens > 16000 || st.stalled >= 2 {
 			ticket := HITLTicket{
 				SessionID:  s.ID,
-				BranchKey:  branchKey,
+				BranchKey:  cleanBranch,
 				Reason:     "m3_circuit_breaker_tripped",
 				TurnsUsed:  st.turns,
 				TokensUsed: st.tokens,
@@ -433,7 +475,7 @@ func (s *Session) Authorize(wave int, method, assetTier, branchKey string, costU
 		s.Wave2Spent = roundMicro(s.Wave2Spent + costUSD)
 	}
 	remTotal = roundMicro(math.Max(0, s.Plan.TotalBudgetUSD-(s.Wave1Spent+s.Wave2Spent)))
-	remW1 = roundMicro(math.Max(0, s.Plan.Wave1CapUSD-s.Wave1Spent))
+	remW1 = roundMicro(math.Min(remTotal, math.Max(0, s.Plan.Wave1CapUSD-s.Wave1Spent)))
 
 	return ProbeDecision{
 		Allowed:         true,

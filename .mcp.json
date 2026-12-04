@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "copatel": {
+      "command": "copatel",
+      "args": ["mcp"]
+    }
+  }
+}

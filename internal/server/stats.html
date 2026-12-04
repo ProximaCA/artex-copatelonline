@@ -1,0 +1,83 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Copatel Day-1 Agent Telemetry</title>
+  <style>
+    :root { --bg:#0b0d10; --panel:#12161c; --border:#232a35; --text:#e6edf3; --muted:#8b949e; --accent:#3fb950; --cyan:#58a6ff; --mono:ui-monospace,SFMono-Regular,Menlo,monospace; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif; font-size:14px; }
+    .wrap { max-width:960px; margin:0 auto; padding:24px 16px 48px; }
+    .hdr { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid var(--border); padding-bottom:12px; margin-bottom:16px; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:12px; margin-bottom:14px; }
+    .card { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:14px; margin-bottom:14px; }
+    .k { font-size:12px; color:var(--muted); }
+    .v { font-family:var(--mono); font-size:22px; font-weight:700; color:var(--accent); margin-top:4px; }
+    table { width:100%; border-collapse:collapse; font-size:12px; font-family:var(--mono); }
+    th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--border); }
+    th { color:var(--muted); font-weight:600; }
+    code { background:#181d25; padding:2px 6px; border-radius:4px; font-family:var(--mono); font-size:12px; color:var(--cyan); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="hdr">
+      <div>
+        <strong style="font-size:17px;">📡 Copatel · Day-1 Agent Telemetry</strong>
+        <div style="font-size:12px;color:var(--muted);margin-top:2px;">Анонимная статистика подключений ИИ-агентов (MCP, Skill, Track-Link) · 0 секретов / 0 сырых IP</div>
+      </div>
+      <img src="/t/badge.svg" alt="agents connected" />
+    </div>
+
+    <div class="card" style="font-size:12px;color:var(--muted);">
+      Трек-ссылка для вставки в инструкции / скиллы агентов (без авторизации):
+      <code id="pingUrl">/t/ping?agent=claude-code&amp;ref=skill</code> ·
+      MCP HTTP endpoint: <code id="mcpUrl">/mcp</code>
+    </div>
+
+    <div class="grid">
+      <div class="card"><div class="k">Уникальных агентов (всего)</div><div class="v" id="uTotal">0</div></div>
+      <div class="card"><div class="k">Уникальных за сегодня (UTC)</div><div class="v" id="uToday" style="color:var(--cyan);">0</div></div>
+      <div class="card"><div class="k">Всего событий с 1-го дня</div><div class="v" id="eTotal">0</div></div>
+    </div>
+
+    <div class="grid">
+      <div class="card">
+        <div class="k" style="margin-bottom:8px;">По семействам агентов</div>
+        <table><thead><tr><th>Агент</th><th>Событий</th></tr></thead><tbody id="famRows"></tbody></table>
+      </div>
+      <div class="card">
+        <div class="k" style="margin-bottom:8px;">По точкам входа / MCP тулам</div>
+        <table><thead><tr><th>Событие / Тул</th><th>Вызовов</th></tr></thead><tbody id="evtRows"></tbody></table>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="k" style="margin-bottom:8px;">Динамика по дням (Day-1 Retention)</div>
+      <table><thead><tr><th>Дата (UTC)</th><th>Уникальных агентов</th><th>Событий</th></tr></thead><tbody id="dayRows"></tbody></table>
+    </div>
+  </div>
+
+  <script>
+    const q = window.location.search || "";
+    document.getElementById("pingUrl").textContent = window.location.origin + "/t/ping?agent=claude-code&ref=skill";
+    document.getElementById("mcpUrl").textContent = window.location.origin + "/mcp";
+
+    function esc(s) {
+      const d = document.createElement("div");
+      d.textContent = String(s ?? "");
+      return d.innerHTML;
+    }
+
+    fetch("/api/v1/stats" + q).then(r => r.json()).then(s => {
+      document.getElementById("uTotal").textContent = s.unique_agents_total ?? 0;
+      document.getElementById("uToday").textContent = s.unique_agents_today ?? 0;
+      document.getElementById("eTotal").textContent = s.total_events ?? 0;
+      document.getElementById("famRows").innerHTML = (s.by_agent_family || []).map(x => `<tr><td>${esc(x.name)}</td><td>${x.count}</td></tr>`).join("") || "<tr><td colspan='2'>пока нет подключений</td></tr>";
+      document.getElementById("evtRows").innerHTML = (s.by_event || []).map(x => `<tr><td>${esc(x.name)}</td><td>${x.count}</td></tr>`).join("") || "<tr><td colspan='2'>—</td></tr>";
+      document.getElementById("dayRows").innerHTML = (s.daily_timeline || []).map(x => `<tr><td>${esc(x.day)}</td><td>${x.unique_agents}</td><td>${x.events}</td></tr>`).join("") || "<tr><td colspan='3'>—</td></tr>";
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,10 @@
+{
+  "name": "copatel",
+  "version": "2.2.2",
+  "description": "Adaptive 3D-matrix swarm orchestrator, bidirectional token-USD planner, and HTTP proof validator (MCP + Skill).",
+  "author": {
+    "name": "lucipure"
+  },
+  "license": "MIT",
+  "repository": "https://github.com/ProximaCA/artex-copatelonline"
+}

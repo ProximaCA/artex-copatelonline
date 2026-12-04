@@ -8,7 +8,7 @@ import (
 	"github.com/ProximaCA/artex-copatelonline/internal/cli"
 )
 
-var version = "v1.0.0"
+var version = "v2.2.2"
 
 func main() {
 	if err := cli.Run(os.Args[1:], version, os.Stdout, os.Stderr); err != nil {

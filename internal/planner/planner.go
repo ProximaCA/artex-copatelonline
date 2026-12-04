@@ -2,6 +2,7 @@
 package planner
 
 import (
+	"encoding/json"
 	"math"
 	"slices"
 	"strings"
@@ -46,6 +47,7 @@ type ModelProfile struct {
 
 // PlanRequest defines user inputs for computing a swarm execution plan.
 type PlanRequest struct {
+	Name              string   `json:"name,omitempty"`
 	TargetURL         string   `json:"target_url"`
 	Description       string   `json:"description,omitempty"`
 	Layers            []string `json:"layers"`
@@ -57,6 +59,24 @@ type PlanRequest struct {
 	MaxWorkers        int      `json:"max_workers"`
 	RoutineProfileID  string   `json:"routine_profile_id,omitempty"`
 	FlagshipProfileID string   `json:"flagship_profile_id,omitempty"`
+}
+
+// UnmarshalJSON decodes PlanRequest while defaulting omitted enable_chains and early_stop_ev fields to true.
+func (r *PlanRequest) UnmarshalJSON(data []byte) error {
+	type alias PlanRequest
+	aux := struct {
+		*alias
+		EnableChains *bool `json:"enable_chains"`
+		EarlyStopEV  *bool `json:"early_stop_ev"`
+	}{
+		alias: (*alias)(r),
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	r.EnableChains = aux.EnableChains == nil || *aux.EnableChains
+	r.EarlyStopEV = aux.EarlyStopEV == nil || *aux.EarlyStopEV
+	return nil
 }
 
 // SwarmPlan holds the orchestrator's resolved concurrency, wave quotas, and routing parameters.

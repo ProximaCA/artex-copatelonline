@@ -180,8 +180,9 @@
       };
     }
 
+    let planTimer = null;
     async function refreshPlan() {
-      const res = await fetch("/api/v1/plan", {
+      const res = await fetch("/api/v1/plan?source=ui", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(payload())
@@ -198,6 +199,11 @@
       document.getElementById("kRate").textContent = "$" + p.blended_swarm_per_m.toFixed(2) + "/1M";
     }
 
+    function schedulePlan() {
+      clearTimeout(planTimer);
+      planTimer = setTimeout(refreshPlan, 180);
+    }
+
     function setPreset(usd, workers) {
       mode = "usd";
       usdEl.value = usd;
@@ -205,8 +211,8 @@
       refreshPlan();
     }
 
-    usdEl.addEventListener("input", () => { mode = "usd"; refreshPlan(); });
-    tokEl.addEventListener("input", () => { mode = "tokens"; refreshPlan(); });
+    usdEl.addEventListener("input", () => { mode = "usd"; schedulePlan(); });
+    tokEl.addEventListener("input", () => { mode = "tokens"; schedulePlan(); });
     [maxWEl, flagEl, routEl, document.getElementById("enableChains"), document.getElementById("earlyStop")].forEach(el => el.addEventListener("change", refreshPlan));
     document.querySelectorAll("#layersGrid input").forEach(el => el.addEventListener("change", refreshPlan));
 
@@ -224,7 +230,7 @@
     document.getElementById("digForm").addEventListener("submit", async (e) => {
       e.preventDefault();
       const body = { ...payload(), name: document.getElementById("taskName").value.trim() };
-      const res = await fetch("/api/v1/launch", {
+      const res = await fetch("/api/v1/launch" + (window.location.search || ""), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body)

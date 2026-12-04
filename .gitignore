@@ -5,9 +5,14 @@ artex-copatelonline
 
 # Release artifacts
 /dist/
+*.tar.gz
+*.zip
+checksums.txt
 
 # Local runtime output
+/data/
 *.jsonl
+*.salt
 *.tmp
 
 # OS / editor

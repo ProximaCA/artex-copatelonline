@@ -1,21 +1,25 @@
 ---
 name: copatel-matrix-guard
-description: Autonomous 3D Vulnerability Matrix & Adaptive Swarm Budget Governor (Scarcity / Balanced / Abundance) with mandatory HTTP proof validation.
+description: Autonomous 3D Vulnerability Matrix & Adaptive Swarm Budget Governor (Scarcity / Balanced / Abundance) with mandatory HTTP proof validation and MCP tools.
 ---
 
 # Copatel MatrixGuard Protocol
 
-1. **Two-Wave Budget Discipline**
-   - **Wave 1 (Surface Recon)**: scan cheap root surfaces (`M1_KNOWN_SIG`, `M2_CONFIG_ENUM`) within the Wave-1 quota (`20%` in Scarcity, `33%` in Balanced, `45%` in Abundance). Skip high-cost decoys when operating under `Scarcity` (`<= $15`).
-   - **Wave 2 (Cross-Layer Chains)**: allocate reserved budget to `M3_LOGIC_CHAIN` paths (`L1_WEB -> L2_BACKEND -> L4_SUPPLY_ACCESS`) on high-criticality (`A3_CRITICAL`) assets.
+When `copatel` MCP tools (`copatel_plan`, `copatel_session_start`, `copatel_session_authorize`, `copatel_session_status`, `copatel_validate`, `copatel_profiles`) or CLI (`copatel`) are available, enforce this 4-step protocol:
 
-2. **Model Routing**
-   - Dispatch fast routine models (`flash_lite` / `flash` / `haiku`) on `M1` and `M2` surface checks.
-   - Reserve flagship reasoning models (`pro` / `sonnet` / `opus`) for `M3_LOGIC_CHAIN` synthesis and critical asset pivots.
+1. **Plan Before Spawning Workers**
+   - Call `copatel_plan` (or `copatel plan --target <url> --budget <usd> --json`) to compute the active regime:
+     - `scarcity` (`<= $15`): `20%` Wave-1 cap + `<= $0.75` root item gate; preserve `80%` for Wave-2 cross-layer chains.
+     - `balanced` (`$15..$100`): `33%` Wave-1 / `67%` Wave-2 split.
+     - `abundance` (`> $100`): full parallel fan-out + `Marginal-EV Early Stop`.
 
-3. **Zero-Hallucination HTTP Proof**
-   - Every reported finding must attach raw HTTP request + response proof demonstrating concrete state change or unauthorized data access. Banner-only or missing-header observations are rejected.
+2. **Route Models by Cell Complexity**
+   - Routine surface probes (`M1_KNOWN_SIG`, `M2_CONFIG_ENUM` on `A1_LOW`/`A2_MED`) -> fast routine model (`flash_lite` / `flash` / `haiku`).
+   - Cross-layer synthesis & critical pivots (`M3_LOGIC_CHAIN` or `A3_CRITICAL`) -> flagship reasoning model (`pro` / `sonnet` / `opus`).
 
-4. **Marginal-EV Early Stop & Circuit Breaker**
-   - Halt exploration when remaining candidate branches fall below the Marginal-EV floor instead of burning residual budget.
-   - Escalate stalled `M3_LOGIC_CHAIN` branches (`>= 2` consecutive non-progress turns) into a structured `HITLTicket`.
+3. **Gate Wave Budgets & Circuit Breakers**
+   - Start a session with `copatel_session_start` and check every step through `copatel_session_authorize` (inspect live state via `copatel_session_status`).
+   - Stop immediately on `marginal_ev_below_floor` or `m3_circuit_breaker_tripped` (escalate `HITLTicket` after 2 stalled turns).
+
+4. **Zero-Hallucination HTTP Evidence**
+   - Validate every candidate finding via `copatel_validate` (`copatel validate --input finding.json`). Drop banner-only or unverified claims (`0% FP`, `Goodhart = 1.00x`).

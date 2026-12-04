@@ -1,0 +1,14 @@
+.git
+.github
+.env*
+/data
+/dist
+*.jsonl
+*.salt
+*.tar.gz
+*.zip
+checksums.txt
+PLAN.md
+STATE.md
+DECISIONS.md
+QUESTIONS.md

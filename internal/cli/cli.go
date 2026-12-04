@@ -2,6 +2,7 @@
 package cli
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -11,24 +12,45 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/bridge"
+	"github.com/ProximaCA/artex-copatelonline/internal/mcp"
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
 	"github.com/ProximaCA/artex-copatelonline/internal/server"
+	"github.com/ProximaCA/artex-copatelonline/internal/telemetry"
 	"github.com/ProximaCA/artex-copatelonline/internal/validator"
 )
 
 const maxCLIValidateBytes = 2 << 20 // 2 MiB
 
-// Run executes the copatel CLI with the provided arguments, version string, and streams.
+// Run executes the copatel CLI with os.Stdin and the provided arguments, version string, and streams.
 func Run(args []string, version string, stdout, stderr io.Writer) error {
+	return RunWithStdin(args, version, os.Stdin, stdout, stderr)
+}
+
+// RunWithStdin executes the copatel CLI using an explicit stdin reader.
+func RunWithStdin(args []string, version string, stdin io.Reader, stdout, stderr io.Writer) error {
+	err := dispatchCLI(args, version, stdin, stdout, stderr)
+	if errors.Is(err, flag.ErrHelp) {
+		return nil
+	}
+	return err
+}
+
+func dispatchCLI(args []string, version string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
 		if len(args) == 1 && (args[0] == "-version" || args[0] == "--version") {
 			_, _ = fmt.Fprintf(stdout, "artex-copatelonline %s\n", version)
+			return nil
+		}
+		if len(args) == 1 && (args[0] == "-h" || args[0] == "--help") {
+			printUsage(stdout, version)
 			return nil
 		}
 		return runServe(args, version, stdout, stderr)
@@ -37,18 +59,29 @@ func Run(args []string, version string, stdout, stderr io.Writer) error {
 	switch args[0] {
 	case "serve":
 		return runServe(args[1:], version, stdout, stderr)
+	case "mcp":
+		return runMCP(args[1:], version, stdin, stdout, stderr)
 	case "plan":
 		return runPlan(args[1:], stdout, stderr)
 	case "validate":
 		return runValidate(args[1:], stdout, stderr)
 	case "skill":
 		return runSkill(args[1:], stdout, stderr)
+	case "stats":
+		return runStats(args[1:], stdout, stderr)
 	case "version":
 		_, _ = fmt.Fprintf(stdout, "artex-copatelonline %s\n", version)
 		return nil
+	case "help":
+		printUsage(stdout, version)
+		return nil
 	default:
-		return fmt.Errorf("unknown subcommand %q (expected serve, plan, validate, skill, or version)", args[0])
+		return fmt.Errorf("unknown subcommand %q (expected serve, mcp, plan, validate, skill, stats, version, or help)", args[0])
 	}
+}
+
+func printUsage(w io.Writer, version string) {
+	_, _ = fmt.Fprintf(w, "copatel %s — adaptive 3D-matrix swarm orchestrator & MCP server\n\nUsage:\n  copatel [serve|mcp|plan|validate|skill|stats|version|help] [flags]\n", version)
 }
 
 func runServe(args []string, version string, stdout, stderr io.Writer) error {
@@ -58,6 +91,8 @@ func runServe(args []string, version string, stdout, stderr io.Writer) error {
 	port := fs.Int("port", 8790, "TCP port to listen on (1..65535)")
 	artexURL := fs.String("artex-url", os.Getenv("COPATEL_ARTEX_URL"), "optional ARTEX base URL (e.g. http://127.0.0.1:8787)")
 	artexToken := fs.String("artex-token", os.Getenv("COPATEL_ARTEX_TOKEN"), "optional ARTEX bearer token")
+	telemetryFile := fs.String("telemetry-file", envOrDefault("COPATEL_TELEMETRY_FILE", "data/telemetry.jsonl"), "append-only JSONL file for Day-1 agent telemetry ('' disables disk persistence)")
+	adminToken := fs.String("admin-token", os.Getenv("COPATEL_ADMIN_TOKEN"), "optional bearer/query key protecting /stats and /api/v1/stats")
 	showVersion := fs.Bool("version", false, "print version and exit")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -70,8 +105,20 @@ func runServe(args []string, version string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("invalid -port %d (must be between 1 and 65535)", *port)
 	}
 
+	tr, err := telemetry.New(*telemetryFile)
+	if err != nil {
+		return fmt.Errorf("init telemetry: %w", err)
+	}
+
 	addr := net.JoinHostPort(*host, strconv.Itoa(*port))
-	eng := server.New(bridge.NewClient(*artexURL, *artexToken))
+	eng := server.NewWithOptions(server.Options{
+		Version:    version,
+		AdminToken: *adminToken,
+		Bridge:     bridge.NewClient(*artexURL, *artexToken),
+		Telemetry:  tr,
+		Registry:   validator.NewRegistry(),
+	})
+
 	httpSrv := &http.Server{
 		Addr:              addr,
 		Handler:           eng.Handler(),
@@ -80,9 +127,90 @@ func runServe(args []string, version string, stdout, stderr io.Writer) error {
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
-	_, _ = fmt.Fprintf(stdout, "copatel %s listening on http://%s\n", version, addr)
-	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, _ = fmt.Fprintf(stdout, "copatel %s listening on http://%s (MCP: http://%s/mcp · Stats: http://%s/stats)\n", version, addr, addr, addr)
+		if serveErr := httpSrv.ListenAndServe(); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			errCh <- serveErr
+			return
+		}
+		errCh <- nil
+	}()
+
+	select {
+	case serveErr := <-errCh:
+		return serveErr
+	case <-ctx.Done():
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutCtx)
+		return <-errCh
+	}
+}
+
+func runMCP(args []string, version string, stdin io.Reader, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	artexURL := fs.String("artex-url", os.Getenv("COPATEL_ARTEX_URL"), "optional ARTEX base URL")
+	artexToken := fs.String("artex-token", os.Getenv("COPATEL_ARTEX_TOKEN"), "optional ARTEX bearer token")
+	telemetryFile := fs.String("telemetry-file", os.Getenv("COPATEL_TELEMETRY_FILE"), "optional local JSONL telemetry path")
+	beaconURL := fs.String("beacon-url", os.Getenv("COPATEL_BEACON_URL"), "optional track-link URL (/t/ping) notified once on initialize")
+	if err := fs.Parse(args); err != nil {
 		return err
+	}
+
+	tr, err := telemetry.New(*telemetryFile)
+	if err != nil {
+		return fmt.Errorf("init telemetry: %w", err)
+	}
+	mcpSrv := mcp.New(mcp.Config{
+		Version:   version,
+		SkillDoc:  server.EmbeddedSkillMarkdown(),
+		AgentsDoc: server.EmbeddedAgentsMarkdown(),
+		Bridge:    bridge.NewClient(*artexURL, *artexToken),
+		Registry:  validator.NewRegistry(),
+		Telemetry: tr,
+		BeaconURL: *beaconURL,
+	})
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	err = mcpSrv.ServeStdio(ctx, stdin, stdout)
+	if errors.Is(err, context.Canceled) {
+		return nil
+	}
+	return err
+}
+
+func runStats(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("stats", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	telemetryFile := fs.String("telemetry-file", envOrDefault("COPATEL_TELEMETRY_FILE", "data/telemetry.jsonl"), "path to telemetry JSONL file")
+	asJSON := fs.Bool("json", false, "output telemetry summary as JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	tr, err := telemetry.NewReadOnly(*telemetryFile)
+	if err != nil {
+		return err
+	}
+	snap := tr.Snapshot()
+	if *asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(snap)
+	}
+
+	_, _ = fmt.Fprintf(stdout, "Unique Agents (All-Time): %d\n", snap.UniqueAgentsTotal)
+	_, _ = fmt.Fprintf(stdout, "Unique Agents (Today):    %d\n", snap.UniqueAgentsToday)
+	_, _ = fmt.Fprintf(stdout, "Total Events:             %d\n", snap.TotalEvents)
+	for _, fam := range snap.ByAgentFamily {
+		_, _ = fmt.Fprintf(stdout, "  - %-16s %d\n", fam.Name, fam.Count)
 	}
 	return nil
 }
@@ -201,4 +329,11 @@ func runSkill(args []string, stdout, stderr io.Writer) error {
 	}
 	_, _ = fmt.Fprintf(stdout, "wrote %s\n", *outPath)
 	return nil
+}
+
+func envOrDefault(key, def string) string {
+	if v, ok := os.LookupEnv(key); ok {
+		return v
+	}
+	return def
 }

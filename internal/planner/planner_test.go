@@ -1,6 +1,7 @@
 package planner
 
 import (
+	"encoding/json"
 	"math"
 	"testing"
 )
@@ -70,5 +71,13 @@ func TestComputeThreeRegimesAndBidirectionalTokens(t *testing.T) {
 	}, []ModelProfile{{ID: "x", Model: "pro", InputPerMillion: math.NaN(), OutPerMillion: math.Inf(1)}})
 	if math.IsInf(extreme.TotalBudgetUSD, 0) || math.IsNaN(extreme.TotalBudgetUSD) || extreme.TokenBudget <= 0 {
 		t.Fatalf("expected clamped finite plan on extreme float, got %+v", extreme)
+	}
+
+	var decoded PlanRequest
+	if err := json.Unmarshal([]byte(`{"name":"Custom-Audit","target_url":"https://x.test"}`), &decoded); err != nil {
+		t.Fatalf("unmarshal PlanRequest failed: %v", err)
+	}
+	if decoded.Name != "Custom-Audit" || !decoded.EnableChains || !decoded.EarlyStopEV {
+		t.Fatalf("expected Name preserved and booleans defaulted to true, got %+v", decoded)
 	}
 }

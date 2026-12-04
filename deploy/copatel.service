@@ -1,0 +1,22 @@
+[Unit]
+Description=Copatel Online — Matrix Swarm Orchestrator & MCP Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=www-data
+Group=www-data
+StateDirectory=copatel
+WorkingDirectory=/var/lib/copatel
+Environment=COPATEL_TELEMETRY_FILE=/var/lib/copatel/telemetry.jsonl
+EnvironmentFile=-/etc/copatel/copatel.env
+ExecStart=/usr/local/bin/copatel serve --host 127.0.0.1 --port 8790
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/copatel
+
+[Install]
+WantedBy=multi-user.target

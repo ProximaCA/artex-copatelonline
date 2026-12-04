@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/hive"
+	"github.com/ProximaCA/artex-copatelonline/internal/mcp"
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
 	"github.com/ProximaCA/artex-copatelonline/internal/rci"
 	"github.com/ProximaCA/artex-copatelonline/internal/validator"
@@ -43,7 +44,8 @@ func TestOpenProtocolConformanceVectors(t *testing.T) {
 	var manifest struct {
 		SpecVersion string `json:"spec_version"`
 		MCPTools    []struct {
-			Name string `json:"name"`
+			Name    string   `json:"name"`
+			Aliases []string `json:"aliases"`
 		} `json:"mcp_tools"`
 	}
 	if err := json.Unmarshal(protoRaw, &manifest); err != nil {
@@ -51,6 +53,30 @@ func TestOpenProtocolConformanceVectors(t *testing.T) {
 	}
 	if manifest.SpecVersion != "copatel-protocol/1.0" || len(manifest.MCPTools) != 13 {
 		t.Fatalf("expected copatel-protocol/1.0 with 13 MCP tools, got %+v", manifest)
+	}
+	seenAliases := make(map[string]string)
+	for _, tool := range manifest.MCPTools {
+		if got := mcp.CanonicalToolName(tool.Name); got != tool.Name {
+			t.Fatalf("manifest tool %q did not canonicalize to itself (got %q)", tool.Name, got)
+		}
+		for _, alias := range tool.Aliases {
+			if prev, dup := seenAliases[alias]; dup {
+				t.Fatalf("duplicate alias %q listed for both %q and %q", alias, prev, tool.Name)
+			}
+			seenAliases[alias] = tool.Name
+			if got := mcp.CanonicalToolName(alias); got != tool.Name {
+				t.Fatalf("manifest alias %q expected %q from CanonicalToolName, got %q", alias, tool.Name, got)
+			}
+		}
+	}
+	for _, requiredAlias := range []string{
+		"copatel_list_profiles", "copatel_authorize", "copatel_authorize_probe",
+		"copatel_start_session", "copatel_session_create", "copatel_status",
+		"copatel_get_session", "copatel_validate_evidence",
+	} {
+		if _, ok := seenAliases[requiredAlias]; !ok {
+			t.Fatalf("expected implemented alias %q documented in spec/copatel-protocol.v1.json", requiredAlias)
+		}
 	}
 
 	// 2. Execute canonical plan & validate conformance vectors.

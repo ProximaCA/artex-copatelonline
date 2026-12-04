@@ -305,6 +305,7 @@ func runValidate(args []string, stdin io.Reader, stdout, stderr io.Writer) error
 	fs := flag.NewFlagSet("validate", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	inputPath := fs.String("input", "-", "path to evidence JSON file ('-' for stdin)")
+	_ = fs.Bool("json", true, "output validation verdict as JSON (always enabled)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}

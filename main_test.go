@@ -210,3 +210,14 @@ func TestCIDeslopStepPinsChecksumAndUsesIsolatedTempDir(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIValidateAcceptsJSONFlag(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	in := strings.NewReader(`{"target_url":"https://target.example.com/api/v1/imds","http_method":"GET","status_code":200,"request_raw":"GET /api/v1/imds HTTP/1.1\r\nHost: target.example.com\r\n\r\n","response_body":"{\"AccessKeyId\":\"ASIAIOSFODNN7EXAMPLE\",\"SecretAccessKey\":\"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\",\"Token\":\"IQoJb3JpZ2luX2VjEC0=\"}"}`)
+	if err := cli.RunWithStdin([]string{"validate", "--json"}, "v2.7.0", in, &out, &errBuf); err != nil {
+		t.Fatalf("copatel validate --json failed: %v (stderr=%s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"accepted": true`) {
+		t.Fatalf("expected accepted verdict JSON from copatel validate --json, got %s", out.String())
+	}
+}

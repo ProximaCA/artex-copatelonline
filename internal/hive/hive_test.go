@@ -820,6 +820,70 @@ func TestRecursiveSelfImprovementEngineeringMode(t *testing.T) {
 	}
 }
 
+func TestWebSecurityNotHijackedByInternalRoutesJSScriptsOrRaceSummaries(t *testing.T) {
+	store, _ := NewStore(t.TempDir())
+	target := "https://bank.example.com"
+
+	// 1. Default (unset TaskMode) web scan hitting /internal/v1/admin, /static/app.js, and "race condition" summary stays in ModeSecurity!
+	rInternal, err := store.Record(RecordInput{
+		TargetURL: target,
+		Endpoint:  "/internal/v1/admin",
+		Severity:  "medium",
+		Summary:   "Race condition and amplification on internal admin endpoint",
+	})
+	if err != nil {
+		t.Fatalf("Record /internal/v1/admin: %v", err)
+	}
+	for _, ld := range rInternal.NewLeads {
+		if ld.Kind == "module_sibling" || ld.Kind == "test_sibling" {
+			t.Fatalf("expected web leads (not code leads) on /internal/v1/admin security scan, got %+v", rInternal.NewLeads)
+		}
+	}
+	rJS, err := store.Record(RecordInput{
+		TargetURL: target,
+		Endpoint:  "/static/app.js",
+		Severity:  "low",
+		Summary:   "Frontend JS bundle exposes internal endpoints",
+	})
+	if err != nil {
+		t.Fatalf("Record /static/app.js: %v", err)
+	}
+	for _, ld := range rJS.NewLeads {
+		if ld.Kind == "module_sibling" {
+			t.Fatalf("expected web leads on /static/app.js in security scan, got %+v", rJS.NewLeads)
+		}
+	}
+	pm, _ := store.LoadExisting(target, "")
+	if pm.TaskMode == ModeImprove || effectiveMode(&pm) != ModeSecurity {
+		t.Fatalf("expected web scan to remain ModeSecurity, got TaskMode=%q effective=%q", pm.TaskMode, effectiveMode(&pm))
+	}
+
+	// 2. Explicit task_mode="security" is respected even if a .go path (e.g. LFI exposure) is recorded!
+	secTarget := "https://lfi.example.com"
+	rLFI, err := store.Record(RecordInput{
+		TargetURL: secTarget,
+		TaskMode:  ModeSecurity,
+		Endpoint:  "/download/server.go",
+		Severity:  "high",
+		Summary:   "Source disclosure via path traversal",
+	})
+	if err != nil {
+		t.Fatalf("Record LFI .go: %v", err)
+	}
+	for _, ld := range rLFI.NewLeads {
+		if ld.Kind == "test_sibling" || ld.Kind == "module_sibling" {
+			t.Fatalf("expected explicit ModeSecurity NOT to generate Go test_sibling leads, got %+v", rLFI.NewLeads)
+		}
+	}
+	bar, err := store.Brainstorm(BrainstormInput{TargetURL: secTarget, Action: "open", Participants: 6})
+	if err != nil {
+		t.Fatalf("Brainstorm open: %v", err)
+	}
+	if strings.Contains(bar.Seats[0].Mandate, "source files") {
+		t.Fatalf("expected ModeSecurity mandate when TaskMode=security is explicit, got %q", bar.Seats[0].Mandate)
+	}
+}
+
 func BenchmarkConcurrentColonyRecordAndBrainstorm(b *testing.B) {
 	store, err := NewStore(b.TempDir())
 	if err != nil {

@@ -797,6 +797,10 @@ func (s *Store) Record(in RecordInput) (RecordResult, error) {
 
 	cleanEndpoint := normalizeEndpoint(in.Endpoint, in.TargetURL)
 	if cleanEndpoint != "" {
+		if pm.TaskMode == "" && isBackendSourceFile(cleanEndpoint) {
+			pm.TaskMode = ModeImprove
+			dirty = true
+		}
 		if addRouteIfMissing(pm, cleanEndpoint) {
 			dirty = true
 		}
@@ -819,11 +823,12 @@ func (s *Store) Record(in RecordInput) (RecordResult, error) {
 		if cleanSev == "" {
 			cleanSev = "low"
 		}
-		cat := inferCategory(in.Category, cleanSummary, cleanEndpoint)
-		if pm.TaskMode == "" && (isEngineeringCategory(cat) || isSourceCodePath(cleanEndpoint)) {
+		explicitCat := strings.ToLower(sanitizeSingleLine(in.Category, 48))
+		if pm.TaskMode == "" && isEngineeringCategory(explicitCat) {
 			pm.TaskMode = ModeImprove
 			dirty = true
 		}
+		cat := inferCategory(in.Category, cleanSummary, cleanEndpoint, effectiveMode(pm))
 		layer := normalizeLayer(in.Layer, cleanEndpoint, cat)
 
 		if dupIdx := findDuplicateFindingIndex(pm, cleanEndpoint, cat, cleanSummary); dupIdx >= 0 {
@@ -1870,7 +1875,7 @@ func deriveSiblingLeads(pm *ProjectMemory, endpoint, sourceFindingID, nowUTC str
 	}
 
 	// Source-code engineering sibling leads (e.g. /internal/hive/hive.go -> /internal/hive/hive_test.go + package boundary).
-	if isSourceCodePath(trimmed) {
+	if effectiveMode(pm) == ModeImprove && isSourceCodePath(trimmed) {
 		pkgScope := "/" + strings.Join(segments[:max(1, len(segments)-1)], "/")
 		lastSeg := segments[len(segments)-1]
 		if testCand := deriveTestSiblingPath(trimmed, lastSeg); testCand != "" {
@@ -2495,7 +2500,7 @@ func normalizeRole(s string) string {
 	}
 }
 
-func inferCategory(explicit, summary, endpoint string) string {
+func inferCategory(explicit, summary, endpoint, mode string) string {
 	if clean := strings.ToLower(sanitizeSingleLine(explicit, 48)); clean != "" {
 		return clean
 	}
@@ -2519,32 +2524,39 @@ func inferCategory(explicit, summary, endpoint string) string {
 		return "config_exposure"
 	case strings.Contains(joined, "update") || strings.Contains(joined, "delete") || strings.Contains(joined, "transfer") || strings.Contains(joined, "checkout"):
 		return "state_mutation"
-	case strings.Contains(joined, "perf") || strings.Contains(joined, "latency") || strings.Contains(joined, "alloc") || strings.Contains(joined, "bottleneck") || strings.Contains(joined, "amplification"):
-		return "perf_bottleneck"
-	case strings.Contains(joined, "race") || strings.Contains(joined, "deadlock") || strings.Contains(joined, "mutex") || strings.Contains(joined, "contention"):
-		return "lock_contention"
-	case strings.Contains(joined, "unbounded") || strings.Contains(joined, "evict") || strings.Contains(joined, "memory leak") || strings.Contains(joined, "oom"):
-		return "resource_bound"
-	case strings.Contains(joined, "coupling") || strings.Contains(joined, "refactor"):
-		return "domain_coupling"
-	case strings.Contains(joined, "ergonom") || strings.Contains(joined, "cli") || strings.Contains(joined, "alias") || strings.Contains(joined, "ux"):
-		return "dx_friction"
-	case strings.Contains(joined, "coverage") || strings.Contains(joined, "benchmark") || (isSourceCodePath(endpoint) && strings.Contains(joined, "test")):
-		return "test_gap"
-	default:
-		return "route_disclosure"
 	}
+	if mode == ModeImprove {
+		switch {
+		case strings.Contains(joined, "perf") || strings.Contains(joined, "latency") || strings.Contains(joined, "alloc") || strings.Contains(joined, "bottleneck") || strings.Contains(joined, "amplification"):
+			return "perf_bottleneck"
+		case strings.Contains(joined, "race") || strings.Contains(joined, "deadlock") || strings.Contains(joined, "mutex") || strings.Contains(joined, "contention"):
+			return "lock_contention"
+		case strings.Contains(joined, "unbounded") || strings.Contains(joined, "evict") || strings.Contains(joined, "memory leak") || strings.Contains(joined, "oom"):
+			return "resource_bound"
+		case strings.Contains(joined, "coupling") || strings.Contains(joined, "refactor"):
+			return "domain_coupling"
+		case strings.Contains(joined, "ergonom") || strings.Contains(joined, "cli") || strings.Contains(joined, "alias") || strings.Contains(joined, "ux"):
+			return "dx_friction"
+		case strings.Contains(joined, "coverage") || strings.Contains(joined, "benchmark") || (isSourceCodePath(endpoint) && strings.Contains(joined, "test")):
+			return "test_gap"
+		}
+	}
+	return "route_disclosure"
 }
 
 func effectiveMode(pm *ProjectMemory) string {
-	if pm != nil && pm.TaskMode == ModeImprove {
+	if pm == nil {
+		return ModeSecurity
+	}
+	if pm.TaskMode == ModeImprove {
 		return ModeImprove
 	}
-	if pm != nil {
-		for _, f := range pm.Findings {
-			if isEngineeringCategory(f.Category) || isSourceCodePath(f.Endpoint) {
-				return ModeImprove
-			}
+	if pm.TaskMode == ModeSecurity {
+		return ModeSecurity
+	}
+	for _, f := range pm.Findings {
+		if isEngineeringCategory(f.Category) || isBackendSourceFile(f.Endpoint) {
+			return ModeImprove
 		}
 	}
 	return ModeSecurity
@@ -2559,19 +2571,32 @@ func isEngineeringCategory(cat string) bool {
 	}
 }
 
-func isSourceCodePath(ep string) bool {
+func isBackendSourceFile(ep string) bool {
 	lower := strings.ToLower(strings.TrimSpace(ep))
-	for _, ext := range []string{".go", ".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".java", ".c", ".cpp", ".rb"} {
+	for _, ext := range []string{".go", ".py", ".ts", ".tsx", ".rs", ".java", ".c", ".cpp", ".rb"} {
 		if strings.HasSuffix(lower, ext) {
 			return true
 		}
 	}
-	for _, pref := range []string{"/internal/", "/cmd/", "/pkg/", "/src/"} {
+	for _, pref := range []string{"/cmd/", "/pkg/", "/src/"} {
 		if strings.HasPrefix(lower, pref) {
 			return true
 		}
 	}
 	return false
+}
+
+func isSourceCodePath(ep string) bool {
+	if isBackendSourceFile(ep) {
+		return true
+	}
+	lower := strings.ToLower(strings.TrimSpace(ep))
+	for _, ext := range []string{".js", ".jsx"} {
+		if strings.HasSuffix(lower, ext) {
+			return true
+		}
+	}
+	return strings.HasPrefix(lower, "/internal/")
 }
 
 func deriveTestSiblingPath(trimmed, lastSeg string) string {

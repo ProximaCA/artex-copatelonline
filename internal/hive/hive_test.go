@@ -884,6 +884,70 @@ func TestWebSecurityNotHijackedByInternalRoutesJSScriptsOrRaceSummaries(t *testi
 	}
 }
 
+func TestRootSourceSiblingAndModeImproveCategoryAndChainPriority(t *testing.T) {
+	store, _ := NewStore(t.TempDir())
+	target := "https://github.com/ProximaCA/artex-copatelonline"
+
+	// 1. Relative "./main.go" normalizes to "/main.go", derives "/*.go" (scope "/"), and visiting "/main_test.go" resolves both leads!
+	rMain, err := store.Record(RecordInput{
+		TargetURL: target,
+		TaskMode:  ModeImprove,
+		Endpoint:  "./main.go",
+		Severity:  "medium",
+		Summary:   "FetchProfiles allocates slice on config update", // contains "fetch", "config", "update", "alloc"
+	})
+	if err != nil {
+		t.Fatalf("Record ./main.go: %v", err)
+	}
+	if rMain.RecordedFinding.Endpoint != "/main.go" || rMain.RecordedFinding.Category != "perf_bottleneck" {
+		t.Fatalf("expected /main.go with perf_bottleneck (engineering priority over fetch/config/update), got %+v", rMain.RecordedFinding)
+	}
+	hasRootModSibling := false
+	for _, ld := range rMain.NewLeads {
+		if ld.Kind == "module_sibling" && ld.ResourceScope == "/" && ld.SuggestedPath == "/*.go" {
+			hasRootModSibling = true
+		}
+	}
+	if !hasRootModSibling {
+		t.Fatalf("expected root module_sibling lead (scope='/', suggested='/*.go'), got %+v", rMain.NewLeads)
+	}
+
+	// Visiting /main_test.go resolves both /main_test.go test_sibling AND root /*.go module_sibling!
+	_, _ = store.Record(RecordInput{TargetURL: target, TaskMode: ModeImprove, Endpoint: "./main_test.go"})
+	pmRoot, _ := store.LoadExisting(target, "")
+	for _, ld := range pmRoot.OpenLeads {
+		if ld.SourceFinding == rMain.RecordedFinding.ID && ld.Status == "pending" {
+			t.Fatalf("expected root leads resolved after visiting /main_test.go, got %+v", pmRoot.OpenLeads)
+		}
+	}
+
+	// 2. Two medium findings under /src/<pkg>/ get distinct serviceKey values and synthesize perf_architecture_upgrade (not multi_medium_compound)!
+	srcTarget := "https://github.com/org/monorepo"
+	_, _ = store.Record(RecordInput{
+		TargetURL: srcTarget,
+		TaskMode:  ModeImprove,
+		Endpoint:  "./src/billing/engine.ts",
+		Severity:  "medium",
+		Summary:   "Latency bottleneck when fetching token config",
+	})
+	rSecond, err := store.Record(RecordInput{
+		TargetURL: srcTarget,
+		TaskMode:  ModeImprove,
+		Endpoint:  "./src/billing/store.ts",
+		Severity:  "medium",
+		Summary:   "Mutex lock contention on update",
+	})
+	if err != nil {
+		t.Fatalf("Record second medium: %v", err)
+	}
+	if len(rSecond.NewChains) == 0 || rSecond.NewChains[0].Rule != "perf_architecture_upgrade" {
+		t.Fatalf("expected perf_architecture_upgrade to beat multi_medium_compound on same-package mediums, got %+v", rSecond.NewChains)
+	}
+	if serviceKey("/src/billing/engine.ts") != "billing" || serviceKey("/pkg/hive/hive.go") != "hive" || serviceKey("/cmd/copatel/main.go") != "copatel" {
+		t.Fatalf("expected serviceKey to skip src/pkg/cmd prefixes")
+	}
+}
+
 func BenchmarkConcurrentColonyRecordAndBrainstorm(b *testing.B) {
 	store, err := NewStore(b.TempDir())
 	if err != nil {

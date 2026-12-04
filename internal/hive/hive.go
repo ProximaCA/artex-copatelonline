@@ -1623,7 +1623,35 @@ func synthesizeChains(pm *ProjectMemory, nowUTC string) []ChainCandidate {
 		added = append(added, retCand)
 	}
 
-	// 1. Disclosure + Access Weakness: pair every access weakness with its highest-affinity disclosure (preferring same microservice).
+	// 1. Engineering Self-Improvement: Performance/I/O + Concurrency/Resource Bounds or Architecture (runs before generic compound rule).
+	engPool := append(slices.Clone(concurrencyAndBounds), archAndReliab...)
+	for _, pf := range perfSignals {
+		if bestPeer, score, ok := bestPartnerFor(pf, engPool, true); ok {
+			tryAdd(
+				"perf_architecture_upgrade",
+				"Performance & Concurrency Architecture Upgrade Chain",
+				fmt.Sprintf("Unify bottleneck %s (%s) with structural constraint %s (%s) into one atomic refactor verified by go test -race and benchmarks.", pf.ID, fallbackStr(pf.Endpoint, pf.Category), bestPeer.ID, fallbackStr(bestPeer.Endpoint, bestPeer.Category)),
+				[]string{pf.ID, bestPeer.ID},
+				score,
+			)
+		}
+	}
+
+	// 2. Engineering Self-Improvement: Domain/Reliability Coupling + DX/CLI/Test Ergonomics across modules.
+	dxPeerPool := append(slices.Clone(archAndReliab), dxAndTests...)
+	for _, dx := range dxAndTests {
+		if bestPeer, score, ok := bestPartnerFor(dx, dxPeerPool, true); ok {
+			tryAdd(
+				"cross_module_dx_upgrade",
+				"Cross-Module Architecture & Ergonomics Upgrade Chain",
+				fmt.Sprintf("Combine %s (%s) and %s (%s) into a cohesive end-to-end capability with full CLI/MCP parity and regression tests.", bestPeer.ID, fallbackStr(bestPeer.Endpoint, bestPeer.Category), dx.ID, fallbackStr(dx.Endpoint, dx.Category)),
+				[]string{bestPeer.ID, dx.ID},
+				score,
+			)
+		}
+	}
+
+	// 3. Disclosure + Access Weakness: pair every access weakness with its highest-affinity disclosure (preferring same microservice).
 	for _, a := range accessWeaknesses {
 		if bestD, score, ok := bestPartnerFor(a, disclosures, false); ok {
 			tryAdd(
@@ -1636,7 +1664,7 @@ func synthesizeChains(pm *ProjectMemory, nowUTC string) []ChainCandidate {
 		}
 	}
 
-	// 2. Callback/SSRF + Internal Disclosure or Access Weakness: prefer same-service partner first, falling back to cross-layer internal targets.
+	// 4. Callback/SSRF + Internal Disclosure or Access Weakness: prefer same-service partner first, falling back to cross-layer internal targets.
 	peerPool := append(slices.Clone(accessWeaknesses), disclosures...)
 	for _, cb := range callbacks {
 		if bestP, score, ok := bestPartnerFor(cb, peerPool, true); ok {
@@ -1650,7 +1678,7 @@ func synthesizeChains(pm *ProjectMemory, nowUTC string) []ChainCandidate {
 		}
 	}
 
-	// 3. Disclosure + State Mutation: prefer same-service partner (or global token/CORS leak).
+	// 5. Disclosure + State Mutation: prefer same-service partner (or global token/CORS leak).
 	for _, m := range mutations {
 		allowGlobal := false
 		for _, d := range disclosures {
@@ -1670,7 +1698,8 @@ func synthesizeChains(pm *ProjectMemory, nowUTC string) []ChainCandidate {
 		}
 	}
 
-	// 4. Same-service Multi-Medium Compound: pair distinct medium findings within the same service boundary.
+	// 6. Same-service Multi-Medium Compound: pair distinct medium findings within the same service/package boundary.
+	isImprove := effectiveMode(pm) == ModeImprove
 	for i := 0; i < len(mediums); i++ {
 		for j := i + 1; j < len(mediums); j++ {
 			m1, m2 := mediums[i], mediums[j]
@@ -1679,6 +1708,16 @@ func synthesizeChains(pm *ProjectMemory, nowUTC string) []ChainCandidate {
 			}
 			s1, s2 := serviceKey(m1.Endpoint), serviceKey(m2.Endpoint)
 			if s1 != "" && s2 != "" && s1 != s2 {
+				continue
+			}
+			if isImprove || isEngineeringCategory(m1.Category) || isEngineeringCategory(m2.Category) {
+				tryAdd(
+					"compound_engineering_upgrade",
+					"Compound Multi-Signal Engineering Upgrade Chain",
+					fmt.Sprintf("Compose medium engineering signals %s (%s) and %s (%s) within shared package state into one cohesive refactor verified by go test -race.", m1.ID, fallbackStr(m1.Endpoint, m1.Category), m2.ID, fallbackStr(m2.Endpoint, m2.Category)),
+					[]string{m1.ID, m2.ID},
+					0.91,
+				)
 				continue
 			}
 			tryAdd(
@@ -1691,47 +1730,29 @@ func synthesizeChains(pm *ProjectMemory, nowUTC string) []ChainCandidate {
 		}
 	}
 
-	// 5. Engineering Self-Improvement: Performance/I/O + Concurrency/Resource Bounds or Architecture.
-	engPool := append(slices.Clone(concurrencyAndBounds), archAndReliab...)
-	for _, pf := range perfSignals {
-		if bestPeer, score, ok := bestPartnerFor(pf, engPool, true); ok {
-			tryAdd(
-				"perf_architecture_upgrade",
-				"Performance & Concurrency Architecture Upgrade Chain",
-				fmt.Sprintf("Unify bottleneck %s (%s) with structural constraint %s (%s) into one atomic refactor verified by go test -race and benchmarks.", pf.ID, fallbackStr(pf.Endpoint, pf.Category), bestPeer.ID, fallbackStr(bestPeer.Endpoint, bestPeer.Category)),
-				[]string{pf.ID, bestPeer.ID},
-				score,
-			)
-		}
-	}
-
-	// 6. Engineering Self-Improvement: Domain/Reliability Coupling + DX/CLI/Test Ergonomics across modules.
-	dxPeerPool := append(slices.Clone(archAndReliab), dxAndTests...)
-	for _, dx := range dxAndTests {
-		if bestPeer, score, ok := bestPartnerFor(dx, dxPeerPool, true); ok {
-			tryAdd(
-				"cross_module_dx_upgrade",
-				"Cross-Module Architecture & Ergonomics Upgrade Chain",
-				fmt.Sprintf("Combine %s (%s) and %s (%s) into a cohesive end-to-end capability with full CLI/MCP parity and regression tests.", bestPeer.ID, fallbackStr(bestPeer.Endpoint, bestPeer.Category), dx.ID, fallbackStr(dx.Endpoint, dx.Category)),
-				[]string{bestPeer.ID, dx.ID},
-				score,
-			)
-		}
-	}
-
 	if len(pm.Chains) == 0 && len(mediums) >= 1 && len(layerSet) >= 2 {
 		var ids []string
 		for _, id := range layerSet {
 			ids = append(ids, id)
 		}
 		ids = append(ids, mediums[0].ID)
-		tryAdd(
-			"cross_layer_signal_convergence",
-			"Cross-Layer Multi-Signal Escalation Hypothesis",
-			"Multiple low/medium signals span distinct architecture layers; verify end-to-end invariant across Web/API/Infra boundaries in Wave 2.",
-			ids,
-			0.86,
-		)
+		if isImprove {
+			tryAdd(
+				"cross_module_signal_convergence",
+				"Cross-Module Multi-Package Upgrade Hypothesis",
+				"Multiple engineering signals span distinct packages; unify contracts and verify end-to-end invariants with go test -race in Wave 2.",
+				ids,
+				0.86,
+			)
+		} else {
+			tryAdd(
+				"cross_layer_signal_convergence",
+				"Cross-Layer Multi-Signal Escalation Hypothesis",
+				"Multiple low/medium signals span distinct architecture layers; verify end-to-end invariant across Web/API/Infra boundaries in Wave 2.",
+				ids,
+				0.86,
+			)
+		}
 	}
 
 	return added
@@ -1811,7 +1832,8 @@ func severityRank(sev string) int {
 func serviceKey(endpoint string) string {
 	segs := strings.Split(strings.Trim(strings.ToLower(strings.TrimSpace(endpoint)), "/"), "/")
 	skip := map[string]bool{
-		"api": true, "internal": true, "v1": true, "v2": true, "v3": true, "v4": true, "rest": true, "graphql": true,
+		"api": true, "internal": true, "cmd": true, "pkg": true, "src": true,
+		"v1": true, "v2": true, "v3": true, "v4": true, "rest": true, "graphql": true,
 	}
 	for _, s := range segs {
 		if s == "" || skip[s] {
@@ -1876,7 +1898,10 @@ func deriveSiblingLeads(pm *ProjectMemory, endpoint, sourceFindingID, nowUTC str
 
 	// Source-code engineering sibling leads (e.g. /internal/hive/hive.go -> /internal/hive/hive_test.go + package boundary).
 	if effectiveMode(pm) == ModeImprove && isSourceCodePath(trimmed) {
-		pkgScope := "/" + strings.Join(segments[:max(1, len(segments)-1)], "/")
+		pkgScope := "/"
+		if len(segments) >= 2 {
+			pkgScope = "/" + strings.Join(segments[:len(segments)-1], "/")
+		}
 		lastSeg := segments[len(segments)-1]
 		if testCand := deriveTestSiblingPath(trimmed, lastSeg); testCand != "" {
 			addLead(
@@ -1886,9 +1911,13 @@ func deriveSiblingLeads(pm *ProjectMemory, endpoint, sourceFindingID, nowUTC str
 				fmt.Sprintf("Source file %s flagged; verify unit, -race, and benchmark coverage in %s.", trimmed, testCand),
 			)
 		}
-		modHint := pkgScope + "/*.go"
+		prefix := pkgScope
+		if prefix == "/" {
+			prefix = ""
+		}
+		modHint := prefix + "/*.go"
 		if !strings.HasSuffix(strings.ToLower(lastSeg), ".go") {
-			modHint = pkgScope + "/*"
+			modHint = prefix + "/*"
 		}
 		addLead(
 			"module_sibling",
@@ -1944,11 +1973,11 @@ func markMatchingLeadsVisited(pm *ProjectMemory, endpoint string) bool {
 			changed = true
 			continue
 		}
-		if (pm.OpenLeads[i].Kind == "sibling_surface" || pm.OpenLeads[i].Kind == "module_sibling") && strings.HasPrefix(endpoint, pm.OpenLeads[i].ResourceScope+"/") {
+		if (pm.OpenLeads[i].Kind == "sibling_surface" || pm.OpenLeads[i].Kind == "module_sibling") && inLeadResourceScope(endpoint, pm.OpenLeads[i].ResourceScope) {
 			// Visiting a second distinct route under the same resource scope satisfies sibling exploration!
 			countInScope := 0
 			for _, r := range pm.KnownRoutes {
-				if strings.HasPrefix(r, pm.OpenLeads[i].ResourceScope+"/") {
+				if inLeadResourceScope(r, pm.OpenLeads[i].ResourceScope) {
 					countInScope++
 				}
 			}
@@ -1960,6 +1989,16 @@ func markMatchingLeadsVisited(pm *ProjectMemory, endpoint string) bool {
 		}
 	}
 	return changed
+}
+
+func inLeadResourceScope(route, scope string) bool {
+	if scope == "" || route == "" || route == "/" {
+		return false
+	}
+	if scope == "/" {
+		return strings.HasPrefix(route, "/") && !strings.Contains(route[1:], "/")
+	}
+	return strings.HasPrefix(route, scope+"/")
 }
 
 func markSourceFindingExpanded(pm *ProjectMemory, sourceID string) {
@@ -2428,13 +2467,22 @@ func normalizeEndpoint(endpoint, targetURL string) string {
 			return ""
 		}
 	} else {
+		for strings.HasPrefix(raw, "./") {
+			raw = strings.TrimPrefix(raw, "./")
+		}
 		if parsed, err := url.Parse(raw); err == nil && parsed.Path != "" {
 			raw = parsed.Path
 		} else if idx := strings.IndexAny(raw, "?#"); idx >= 0 {
 			raw = raw[:idx]
 		}
 	}
-	if raw == "" {
+	for strings.HasPrefix(raw, "./") {
+		raw = strings.TrimPrefix(raw, "./")
+	}
+	for strings.HasPrefix(raw, "/./") {
+		raw = "/" + strings.TrimPrefix(raw, "/./")
+	}
+	if raw == "" || raw == "." || raw == "/." {
 		return ""
 	}
 	if !strings.HasPrefix(raw, "/") {
@@ -2453,6 +2501,9 @@ func resourcePrefix(endpoint string) string {
 	}
 	if len(segs) >= 2 {
 		return "/" + strings.Join(segs[:len(segs)-1], "/")
+	}
+	if isBackendSourceFile("/" + segs[0]) {
+		return "/"
 	}
 	return "/" + segs[0]
 }
@@ -2505,6 +2556,27 @@ func inferCategory(explicit, summary, endpoint, mode string) string {
 		return clean
 	}
 	joined := strings.ToLower(summary + " " + endpoint)
+	if mode == ModeImprove {
+		switch {
+		case strings.Contains(joined, "perf") || strings.Contains(joined, "latency") || strings.Contains(joined, "alloc") || strings.Contains(joined, "bottleneck") || strings.Contains(joined, "amplification"):
+			return "perf_bottleneck"
+		case strings.Contains(joined, "race") || strings.Contains(joined, "deadlock") || strings.Contains(joined, "mutex") || strings.Contains(joined, "contention"):
+			return "lock_contention"
+		case strings.Contains(joined, "unbounded") || strings.Contains(joined, "evict") || strings.Contains(joined, "memory leak") || strings.Contains(joined, "oom") || strings.Contains(joined, "cap"):
+			return "resource_bound"
+		case strings.Contains(joined, "coupling") || strings.Contains(joined, "refactor") || strings.Contains(joined, "architect"):
+			return "domain_coupling"
+		case strings.Contains(joined, "reliab") || strings.Contains(joined, "retry") || strings.Contains(joined, "timeout") || strings.Contains(joined, "circuit") || strings.Contains(joined, "fallback"):
+			return "reliability_gap"
+		case strings.Contains(joined, "ergonom") || strings.Contains(joined, "cli") || strings.Contains(joined, "alias") || strings.Contains(joined, "ux") || strings.Contains(joined, "dx"):
+			return "dx_friction"
+		case strings.Contains(joined, "coverage") || strings.Contains(joined, "benchmark") || strings.Contains(joined, "test"):
+			return "test_gap"
+		}
+		if isSourceCodePath(endpoint) {
+			return "domain_coupling"
+		}
+	}
 	switch {
 	case strings.Contains(joined, "ssrf") || strings.Contains(joined, "fetch") || strings.Contains(joined, "metadata"):
 		return "ssrf_primitive"
@@ -2524,24 +2596,9 @@ func inferCategory(explicit, summary, endpoint, mode string) string {
 		return "config_exposure"
 	case strings.Contains(joined, "update") || strings.Contains(joined, "delete") || strings.Contains(joined, "transfer") || strings.Contains(joined, "checkout"):
 		return "state_mutation"
+	default:
+		return "route_disclosure"
 	}
-	if mode == ModeImprove {
-		switch {
-		case strings.Contains(joined, "perf") || strings.Contains(joined, "latency") || strings.Contains(joined, "alloc") || strings.Contains(joined, "bottleneck") || strings.Contains(joined, "amplification"):
-			return "perf_bottleneck"
-		case strings.Contains(joined, "race") || strings.Contains(joined, "deadlock") || strings.Contains(joined, "mutex") || strings.Contains(joined, "contention"):
-			return "lock_contention"
-		case strings.Contains(joined, "unbounded") || strings.Contains(joined, "evict") || strings.Contains(joined, "memory leak") || strings.Contains(joined, "oom"):
-			return "resource_bound"
-		case strings.Contains(joined, "coupling") || strings.Contains(joined, "refactor"):
-			return "domain_coupling"
-		case strings.Contains(joined, "ergonom") || strings.Contains(joined, "cli") || strings.Contains(joined, "alias") || strings.Contains(joined, "ux"):
-			return "dx_friction"
-		case strings.Contains(joined, "coverage") || strings.Contains(joined, "benchmark") || (isSourceCodePath(endpoint) && strings.Contains(joined, "test")):
-			return "test_gap"
-		}
-	}
-	return "route_disclosure"
 }
 
 func effectiveMode(pm *ProjectMemory) string {

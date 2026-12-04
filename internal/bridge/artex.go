@@ -96,10 +96,22 @@ type artexProfilesEnvelope struct {
 
 // FetchProfiles loads configured LLM profiles from /api/llm/profiles on the target ARTEX instance.
 func (c *Client) FetchProfiles(ctx context.Context) ([]planner.ModelProfile, error) {
+	return c.fetchProfiles(ctx, defaultFetchTimeout)
+}
+
+func (c *Client) fetchProfiles(callerCtx context.Context, maxWait time.Duration) ([]planner.ModelProfile, error) {
 	if !c.Enabled() {
 		return planner.DefaultCatalog(), nil
 	}
-	fctx, cancel := withMaxTimeout(ctx, defaultFetchTimeout)
+	if callerCtx != nil && callerCtx.Err() != nil {
+		return nil, callerCtx.Err()
+	}
+	if err := c.checkCircuitOpen(); err != nil {
+		return nil, err
+	}
+
+	start := time.Now()
+	fctx, cancel := withMaxTimeout(callerCtx, maxWait)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(fctx, http.MethodGet, c.baseURL+"/api/llm/profiles", nil)
@@ -110,7 +122,9 @@ func (c *Client) FetchProfiles(ctx context.Context) ([]planner.ModelProfile, err
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		c.recordFailure(err, false)
+		if shouldTripOnTransportErr(callerCtx, start, min(maxWait, defaultProbeTimeout)) {
+			c.recordFailure(err, false)
+		}
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -118,7 +132,9 @@ func (c *Client) FetchProfiles(ctx context.Context) ([]planner.ModelProfile, err
 	if resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 		statusErr := fmt.Errorf("artex /api/llm/profiles status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-		c.recordFailure(statusErr, false)
+		if shouldTripOnHTTPStatus(resp.StatusCode) {
+			c.recordFailure(statusErr, false)
+		}
 		return nil, statusErr
 	}
 
@@ -126,7 +142,6 @@ func (c *Client) FetchProfiles(ctx context.Context) ([]planner.ModelProfile, err
 	dec := json.NewDecoder(io.LimitReader(resp.Body, maxBridgeResponseBytes))
 	dec.UseNumber()
 	if err := dec.Decode(&env); err != nil {
-		c.recordFailure(err, false)
 		return nil, err
 	}
 	if len(env.Profiles) == 0 {
@@ -179,9 +194,7 @@ func (c *Client) FetchProfilesCached(ctx context.Context) []planner.ModelProfile
 		return planner.DefaultCatalog()
 	}
 
-	pctx, cancel := withMaxTimeout(ctx, defaultCachedTimeout)
-	profs, err := c.FetchProfiles(pctx)
-	cancel()
+	profs, err := c.fetchProfiles(ctx, defaultCachedTimeout)
 	if err == nil && len(profs) > 0 {
 		return profs
 	}
@@ -227,6 +240,12 @@ func (c *Client) ProbeSessionBridge(ctx context.Context, dispatched bool, taskID
 	}
 	c.mu.Unlock()
 
+	if ctx != nil && ctx.Err() != nil {
+		d := apperr.ClassifyBridgeError(ctx.Err(), false)
+		return degradedBridgeStatus(cleanTask, d.Code, ctx.Err().Error(), nowUTC)
+	}
+
+	start := time.Now()
 	pctx, cancel := withMaxTimeout(ctx, defaultProbeTimeout)
 	defer cancel()
 
@@ -234,14 +253,19 @@ func (c *Client) ProbeSessionBridge(ctx context.Context, dispatched bool, taskID
 		endpoint := c.baseURL + "/api/tasks/" + url.PathEscape(cleanTask)
 		req, err := http.NewRequestWithContext(pctx, http.MethodGet, endpoint, nil)
 		if err != nil {
-			d := c.recordFailure(err, false)
+			d := apperr.ClassifyBridgeError(err, false)
 			return degradedBridgeStatus(cleanTask, d.Code, err.Error(), nowUTC)
 		}
 		c.attachAuth(req)
 
 		resp, err := c.httpClient.Do(req)
 		if err != nil {
-			d := c.recordFailure(err, false)
+			var d apperr.Detail
+			if shouldTripOnTransportErr(ctx, start, defaultProbeTimeout) {
+				d = c.recordFailure(err, false)
+			} else {
+				d = apperr.ClassifyBridgeError(err, false)
+			}
 			return degradedBridgeStatus(cleanTask, d.Code, err.Error(), nowUTC)
 		}
 		defer func() { _ = resp.Body.Close() }()
@@ -261,7 +285,12 @@ func (c *Client) ProbeSessionBridge(ctx context.Context, dispatched bool, taskID
 		if resp.StatusCode >= 300 {
 			body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 			statusErr := fmt.Errorf("artex /api/tasks/%s status %d: %s", cleanTask, resp.StatusCode, strings.TrimSpace(string(body)))
-			d := c.recordFailure(statusErr, false)
+			var d apperr.Detail
+			if shouldTripOnHTTPStatus(resp.StatusCode) {
+				d = c.recordFailure(statusErr, false)
+			} else {
+				d = apperr.ClassifyBridgeError(statusErr, false)
+			}
 			return degradedBridgeStatus(cleanTask, d.Code, statusErr.Error(), nowUTC)
 		}
 
@@ -286,7 +315,7 @@ func (c *Client) ProbeSessionBridge(ctx context.Context, dispatched bool, taskID
 		}
 	}
 
-	if _, err := c.FetchProfiles(pctx); err != nil {
+	if _, err := c.fetchProfiles(ctx, defaultProbeTimeout); err != nil {
 		d := apperr.ClassifyBridgeError(err, false)
 		return degradedBridgeStatus(cleanTask, d.Code, err.Error(), nowUTC)
 	}
@@ -323,6 +352,12 @@ func (c *Client) DispatchTask(ctx context.Context, name string, req planner.Plan
 	parsedTarget, err := url.Parse(cleanTarget)
 	if err != nil || (parsedTarget.Scheme != "http" && parsedTarget.Scheme != "https") || parsedTarget.Host == "" {
 		return "", errors.New("target_url must be a valid http or https URL")
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if err := c.checkCircuitOpen(); err != nil {
+		return "", err
 	}
 
 	host := parsedTarget.Host
@@ -362,6 +397,7 @@ func (c *Client) DispatchTask(ctx context.Context, name string, req planner.Plan
 	if err != nil {
 		return "", err
 	}
+	start := time.Now()
 	dctx, cancel := withMaxTimeout(ctx, defaultDispatchTimeout)
 	defer cancel()
 
@@ -374,7 +410,9 @@ func (c *Client) DispatchTask(ctx context.Context, name string, req planner.Plan
 
 	resp, err := c.httpClient.Do(httpReq)
 	if err != nil {
-		c.recordFailure(err, true)
+		if shouldTripOnTransportErr(ctx, start, defaultProbeTimeout) {
+			c.recordFailure(err, true)
+		}
 		return "", err
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -382,7 +420,9 @@ func (c *Client) DispatchTask(ctx context.Context, name string, req planner.Plan
 	if resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 		statusErr := fmt.Errorf("artex /api/tasks status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-		c.recordFailure(statusErr, true)
+		if shouldTripOnHTTPStatus(resp.StatusCode) {
+			c.recordFailure(statusErr, true)
+		}
 		return "", statusErr
 	}
 
@@ -392,16 +432,49 @@ func (c *Client) DispatchTask(ctx context.Context, name string, req planner.Plan
 	dec := json.NewDecoder(io.LimitReader(resp.Body, maxBridgeResponseBytes))
 	dec.UseNumber()
 	if err := dec.Decode(&created); err != nil {
-		c.recordFailure(err, true)
 		return "", err
 	}
 	id, err := parseRawID(created.ID)
 	if err != nil {
-		c.recordFailure(err, true)
 		return "", err
 	}
 	c.recordSuccess(nil)
 	return id, nil
+}
+
+func (c *Client) checkCircuitOpen() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !time.Now().Before(c.openUntil) {
+		return nil
+	}
+	if c.lastErrCode == apperr.CodeARTEXTimeout {
+		if c.lastErrMsg != "" {
+			return fmt.Errorf("%w: %s", context.DeadlineExceeded, c.lastErrMsg)
+		}
+		return context.DeadlineExceeded
+	}
+	if c.lastErrMsg != "" {
+		return errors.New(c.lastErrMsg)
+	}
+	return errors.New("artex circuit breaker open")
+}
+
+func shouldTripOnTransportErr(callerCtx context.Context, start time.Time, minWindow time.Duration) bool {
+	if callerCtx == nil {
+		return true
+	}
+	if errors.Is(callerCtx.Err(), context.Canceled) {
+		return false
+	}
+	if errors.Is(callerCtx.Err(), context.DeadlineExceeded) && time.Since(start) < minWindow {
+		return false
+	}
+	return true
+}
+
+func shouldTripOnHTTPStatus(statusCode int) bool {
+	return statusCode == http.StatusTooManyRequests || statusCode >= http.StatusInternalServerError
 }
 
 func (c *Client) recordSuccess(profiles []planner.ModelProfile) {

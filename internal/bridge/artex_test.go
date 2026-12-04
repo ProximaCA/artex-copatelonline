@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
 )
@@ -63,5 +65,77 @@ func TestFetchProfilesAndDispatchTask(t *testing.T) {
 		if _, err := cli.DispatchTask(context.Background(), "", badReq, plan); err == nil {
 			t.Fatalf("expected invalid/injected target_url %q to be rejected", badTarget)
 		}
+	}
+}
+
+func TestCircuitBreakerIgnoresCallerCancelAnd4xxAndFastFailsOpenCircuit(t *testing.T) {
+	var mode atomic.Int32 // 0=ok, 1=400, 2=503, 3=slow
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		switch mode.Load() {
+		case 1:
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		case 2:
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+			return
+		case 3:
+			<-r.Context().Done()
+			return
+		default:
+			if r.URL.Path == "/api/llm/profiles" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"profiles": []any{}})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "101"})
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewClient(srv.URL, "jwt")
+	req := planner.PlanRequest{TargetURL: "https://target.example.com", BudgetUSD: 25}
+	plan := planner.Compute(req, nil)
+
+	// 1. Caller context cancellation while slow does NOT trip global breaker for healthy peers.
+	mode.Store(3)
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		cancel()
+	}()
+	if _, err := cli.FetchProfiles(cancelCtx); err == nil {
+		t.Fatalf("expected canceled FetchProfiles to return error")
+	}
+	mode.Store(0)
+	if bs := cli.ProbeSessionBridge(context.Background(), false, ""); !bs.Connected || bs.Degraded {
+		t.Fatalf("expected global breaker to remain closed after caller context.Canceled, got %+v", bs)
+	}
+
+	// 2. Upstream 400 client error does NOT trip global breaker.
+	mode.Store(1)
+	if _, err := cli.DispatchTask(context.Background(), "", req, plan); err == nil {
+		t.Fatalf("expected 400 DispatchTask to fail")
+	}
+	mode.Store(0)
+	if bs := cli.ProbeSessionBridge(context.Background(), false, ""); !bs.Connected || bs.Degraded {
+		t.Fatalf("expected global breaker to remain closed after HTTP 400, got %+v", bs)
+	}
+
+	// 3. Upstream 503 DOES trip breaker, and both FetchProfiles & DispatchTask fast-fail in <50ms with zero hits!
+	mode.Store(2)
+	if _, err := cli.FetchProfiles(context.Background()); err == nil {
+		t.Fatalf("expected 503 FetchProfiles to fail")
+	}
+	beforeHits := hits.Load()
+	t0 := time.Now()
+	if _, err := cli.FetchProfiles(context.Background()); err == nil {
+		t.Fatalf("expected fast-fail FetchProfiles while breaker is open")
+	}
+	if _, err := cli.DispatchTask(context.Background(), "", req, plan); err == nil {
+		t.Fatalf("expected fast-fail DispatchTask while breaker is open")
+	}
+	if dur := time.Since(t0); dur > 50*time.Millisecond || hits.Load() != beforeHits {
+		t.Fatalf("expected 0ms fast-fail with zero upstream hits while breaker is open, took %v (hits %d -> %d)", dur, beforeHits, hits.Load())
 	}
 }

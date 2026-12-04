@@ -226,3 +226,45 @@ func TestRedactSensitiveTextEnvVarsQuotedAuthPathsPEMAndIPv6(t *testing.T) {
 		}
 	}
 }
+
+func TestRecordLessonPartialUpdatePreservesExistingCuratedFields(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	_, err = store.RecordLesson(LessonInput{
+		Tool:         "copatel_rci_propose",
+		ErrorCode:    "PROJECT_NOT_FOUND",
+		Mistake:      "curated mistake description",
+		CorrectUsage: "curated fix guidance",
+	})
+	if err != nil {
+		t.Fatalf("seed RecordLesson: %v", err)
+	}
+
+	// Partial update supplying only CorrectUsage must preserve curated Mistake.
+	u1, err := store.RecordLesson(LessonInput{
+		Tool:         "copatel_rci_propose",
+		ErrorCode:    "PROJECT_NOT_FOUND",
+		CorrectUsage: "refined fix guidance",
+	})
+	if err != nil {
+		t.Fatalf("partial update 1: %v", err)
+	}
+	if u1.Mistake != "curated mistake description" || u1.CorrectUsage != "refined fix guidance" || u1.Hits != 2 {
+		t.Fatalf("expected Mistake preserved and CorrectUsage updated, got %+v", u1)
+	}
+
+	// Partial update supplying only Mistake must preserve refined CorrectUsage.
+	u2, err := store.RecordLesson(LessonInput{
+		Tool:      "copatel_rci_propose",
+		ErrorCode: "PROJECT_NOT_FOUND",
+		Mistake:   "refined mistake description",
+	})
+	if err != nil {
+		t.Fatalf("partial update 2: %v", err)
+	}
+	if u2.Mistake != "refined mistake description" || u2.CorrectUsage != "refined fix guidance" || u2.Hits != 3 {
+		t.Fatalf("expected CorrectUsage preserved and Mistake updated, got %+v", u2)
+	}
+}

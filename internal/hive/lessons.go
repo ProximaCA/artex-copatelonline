@@ -113,15 +113,6 @@ func (s *Store) RecordLesson(in LessonInput) (AgentLesson, error) {
 	if mistake == "" && correct == "" {
 		return AgentLesson{}, errors.New("mistake or correct_usage is required")
 	}
-	if mistake == "" {
-		mistake = "recurring workflow friction"
-	}
-	if correct == "" {
-		correct = canonicalLessonFix(tool, errCode)
-		if correct == "" {
-			correct = "Verify required fields and retry once with canonical parameters."
-		}
-	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -153,6 +144,15 @@ func (s *Store) RecordLesson(in LessonInput) (AgentLesson, error) {
 		}
 		saved = *existing
 	} else {
+		if mistake == "" {
+			mistake = "recurring workflow friction"
+		}
+		if correct == "" {
+			correct = canonicalLessonFix(tool, errCode)
+			if correct == "" {
+				correct = "Verify required fields and retry once with canonical parameters."
+			}
+		}
 		if len(s.lessons) >= maxGlobalLessons {
 			evictLowestPriorityLesson(&s.lessons)
 		}

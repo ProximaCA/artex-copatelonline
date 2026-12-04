@@ -149,7 +149,7 @@ copatel stats --telemetry-file data/telemetry.jsonl
 ## 4. CLI Usage & HTTP / MCP Endpoints
 
 ```
-copatel [serve|mcp|plan|validate|hive|skill|stats|version|help] [flags]
+copatel [serve|mcp|plan|validate|hive|rci|skill|stats|version|help] [flags]
 
   serve (default)
     -host string            interface address to bind (default "127.0.0.1")
@@ -174,6 +174,15 @@ copatel [serve|mcp|plan|validate|hive|skill|stats|version|help] [flags]
     -projects-dir string    persistent project memory directory (default "data/projects", env COPATEL_PROJECTS_DIR)
     -rci                    export anonymized RCI² upstream upgrade bundle (requires user approval before publishing)
     -json                   output full project memory or RCI² bundle as JSON
+
+  rci
+    -target string          target URL or repository URL
+    -project string         explicit project slug or key
+    -projects-dir string    persistent project memory directory (default "data/projects", env COPATEL_PROJECTS_DIR)
+    -action string          RCI operation: cycle | diagnose | status | reset (default "cycle")
+    -auto-brainstorm        post synthesized RCI hypothesis to colony brainstorm board
+    -export-rci2            attach anonymized RCI² upstream bundle preview
+    -json                   output RCI report or state as JSON
 ```
 
 | Endpoint | Method | Purpose |
@@ -197,6 +206,8 @@ copatel [serve|mcp|plan|validate|hive|skill|stats|version|help] [flags]
 | `/api/v1/projects/finish-check` | `POST` | Evaluate anti-premature-stop completion gate (Bearer-protected) |
 | `/api/v1/projects/brainstorm` | `POST` | Run turn-based Colony Bar Brainstorm (`open`, `propose`, `vote`, `converge`, `status`) |
 | `/api/v1/projects/rci` | `POST` | Export anonymized, consent-gated RCI² upstream upgrade proposal bundle (Bearer-protected) |
+| `/api/v1/projects/rci/cycle` | `POST` | Run RCI vulnerability-harness cycle, diagnosis, status, or reset (Bearer-protected) |
+| `/api/v1/projects/{slug}/rci` | `GET` | Inspect persisted RCI evolution history and active `HarnessPolicy` (Bearer-protected) |
 
 ## Build & Self-Host
 

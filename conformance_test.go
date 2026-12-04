@@ -119,19 +119,33 @@ func TestOpenProtocolConformanceVectors(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
-	_, err = store.RecordLesson(hive.LessonInput{
+	saved, err := store.RecordLesson(hive.LessonInput{
 		Scope:        "tool_call",
 		Tool:         "copatel_rci_propose",
 		ErrorCode:    "PROJECT_NOT_FOUND",
 		Mistake:      "Called copatel_rci_propose on https://secret.internal.corp with Bearer sk_live_abc123456 before recording signals",
-		CorrectUsage: "Call copatel_memory_record(task_mode=\"improve\") first, then copatel_rci_propose.",
+		CorrectUsage: "Call copatel_memory_record(task_mode=\"improve\") first (never send https://fix.internal.corp or COPATEL_ADMIN_TOKEN=topsecret999 or sk_live_fix999).",
 	})
 	if err != nil {
 		t.Fatalf("RecordLesson: %v", err)
 	}
+	listed, err := store.ListLessons()
+	if err != nil || len(listed) != 1 {
+		t.Fatalf("expected 1 persisted lesson, got %+v (err=%v)", listed, err)
+	}
 	brief := store.BriefForSession("https://fresh-target.example.com", "", 6, "", "")
-	if len(brief.GlobalCheatsheet) != 1 || strings.Contains(brief.GlobalCheatsheet[0], "sk_live_") {
-		t.Fatalf("expected sanitized global cheatsheet hydrated into fresh agent brief, got %+v", brief.GlobalCheatsheet)
+	if len(brief.GlobalCheatsheet) != 1 {
+		t.Fatalf("expected 1 sanitized global cheatsheet line, got %+v", brief.GlobalCheatsheet)
+	}
+	for _, surface := range []string{saved.Mistake, saved.CorrectUsage, listed[0].Mistake, listed[0].CorrectUsage, brief.GlobalCheatsheet[0]} {
+		for _, leak := range []string{"secret.internal.corp", "sk_live_abc123456", "fix.internal.corp", "topsecret999", "sk_live_fix999"} {
+			if strings.Contains(surface, leak) {
+				t.Fatalf("expected %q redacted from %q", leak, surface)
+			}
+		}
+		if !strings.Contains(surface, "[redacted-url]") || !strings.Contains(surface, "[redacted-secret]") {
+			t.Fatalf("expected active redaction markers in %q", surface)
+		}
 	}
 
 	rciEng := rci.NewEngine(store.BaseDir())

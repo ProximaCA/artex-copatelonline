@@ -486,6 +486,13 @@ func TestAliasesStandardizedErrorsAndDegradedSessionStatus(t *testing.T) {
 	if !strings.Contains(string(rciRaw), `"cycle_id":"RCI-001"`) || !strings.Contains(string(rciRaw), `"brainstorm_id"`) {
 		t.Fatalf("expected RCI-001 with attached brainstorm_id, got %s", string(rciRaw))
 	}
+	barStatus := callTool(hiveMCP, "hive_brainstorm", fmt.Sprintf(`{"id":%q,"action":"status"}`, s1Launch.SessionID))
+	barStatusRaw, _ := json.Marshal(barStatus.StructuredContent)
+	var rciBar hive.BarSession
+	_ = json.Unmarshal(barStatusRaw, &rciBar)
+	if rciBar.Round != 1 || len(rciBar.Proposals) != 1 || rciBar.Proposals[0].AgentID != "rci-001" {
+		t.Fatalf("expected auto_brainstorm to preserve Round=1 and use AgentID=rci-001, got %+v", rciBar)
+	}
 	// Open sibling lead (/api/v2/orders/export) bypasses Balanced $1,000 EV floor via closed-loop RCI+Hive ProbeContext!
 	authLead := callTool(hiveMCP, "authorize_probe", fmt.Sprintf(`{"id":%q,"wave":1,"method":"M2_CONFIG_ENUM","endpoint":"/api/v2/orders/export","cost":0.20,"ev":800}`, s1Launch.SessionID))
 	if authLead.IsError {

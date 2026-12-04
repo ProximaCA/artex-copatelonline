@@ -1041,19 +1041,23 @@ func (e *Engine) postRCIBrainstorm(targetURL, proj string, rep rci.CycleReport) 
 			return ""
 		}
 	}
+	agentID := strings.ToLower(strings.TrimSpace(rep.CycleID))
+	if agentID == "" {
+		agentID = "rci-cycle"
+	}
 	updated, err := e.hive.Brainstorm(hive.BrainstormInput{
 		TargetURL:    targetURL,
 		Project:      proj,
 		BarID:        bar.ID,
 		Action:       "propose",
-		AdvanceRound: true,
-		AgentID:      "rci-" + strings.ToLower(rep.CycleID),
+		AdvanceRound: false,
+		AgentID:      agentID,
 		Role:         hive.RoleAlchemist,
 		Hypothesis:   rep.Hypothesis,
 		Confidence:   0.92,
 	})
 	if err != nil {
-		return bar.ID
+		return ""
 	}
 	return updated.ID
 }

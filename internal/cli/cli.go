@@ -614,19 +614,24 @@ func runRCI(args []string, stdout, stderr io.Writer) error {
 				})
 			}
 			if bErr == nil {
-				_, _ = store.Brainstorm(hive.BrainstormInput{
+				agentID := strings.ToLower(strings.TrimSpace(rep.CycleID))
+				if agentID == "" {
+					agentID = "rci-cycle"
+				}
+				if updated, pErr := store.Brainstorm(hive.BrainstormInput{
 					TargetURL:    pm.TargetURL,
 					Project:      pm.ProjectSlug,
 					BarID:        bar.ID,
 					Action:       "propose",
-					AdvanceRound: true,
-					AgentID:      "rci-" + strings.ToLower(rep.CycleID),
+					AdvanceRound: false,
+					AgentID:      agentID,
 					Role:         hive.RoleAlchemist,
 					Hypothesis:   rep.Hypothesis,
 					Confidence:   0.92,
-				})
-				eng.AttachBrainstormID(rep.ProjectSlug, bar.ID)
-				rep.BrainstormID = bar.ID
+				}); pErr == nil {
+					eng.AttachBrainstormID(rep.ProjectSlug, updated.ID)
+					rep.BrainstormID = updated.ID
+				}
 			}
 		}
 		if *asJSON {

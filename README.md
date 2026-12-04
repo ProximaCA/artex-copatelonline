@@ -159,13 +159,15 @@ copatel [serve|mcp|plan|validate|skill|stats|version|help] [flags]
     -allowed-hosts string   comma-separated allowed Host headers (env COPATEL_ALLOWED_HOSTS)
     -artex-url string       optional ARTEX base URL (env COPATEL_ARTEX_URL)
     -artex-token string     optional ARTEX bearer token (env COPATEL_ARTEX_TOKEN)
-    -telemetry-file string  JSONL path for Day-1 agent telemetry (default "data/telemetry.jsonl")
-    -admin-token string     bearer token protecting /api/v1/stats & bridged launches (env COPATEL_ADMIN_TOKEN)
+    -telemetry-file string  JSONL path for Day-1 agent telemetry (default "data/telemetry.jsonl", env COPATEL_TELEMETRY_FILE)
+    -projects-dir string    persistent project memory directory (default "data/projects", env COPATEL_PROJECTS_DIR)
+    -admin-token string     bearer token protecting /api/v1/stats, /api/v1/projects/*, HTTP MCP project memory & bridged launches (env COPATEL_ADMIN_TOKEN)
 
   mcp
     -artex-url string       optional ARTEX base URL (env COPATEL_ARTEX_URL)
     -artex-token string     optional ARTEX bearer token (env COPATEL_ARTEX_TOKEN)
     -telemetry-file string  optional local JSONL telemetry path (env COPATEL_TELEMETRY_FILE)
+    -projects-dir string    persistent project memory directory (default ".copatel/projects", env COPATEL_PROJECTS_DIR)
     -beacon-url string      optional track-link URL (/t/ping) notified once on initialize (env COPATEL_BEACON_URL)
 ```
 
@@ -185,6 +187,10 @@ copatel [serve|mcp|plan|validate|skill|stats|version|help] [flags]
 | `/api/v1/sessions/{id}` | `GET` | Live Wave-1/Wave-2 spend & escalation snapshot |
 | `/api/v1/sessions/{id}/authorize` | `POST` | Atomic Wave-1/Wave-2 & M3 circuit-breaker gate |
 | `/api/v1/validate` | `POST` | Independent HTTP evidence & EV risk calibration |
+| `/api/v1/projects/{slug}` | `GET` | Load persistent project memory & colony caste assignments (Bearer-protected) |
+| `/api/v1/projects/record` | `POST` | Record discovered routes/findings or resolve open leads/chains (Bearer-protected) |
+| `/api/v1/projects/finish-check` | `POST` | Evaluate anti-premature-stop completion gate (Bearer-protected) |
+| `/api/v1/projects/brainstorm` | `POST` | Run turn-based Colony Bar Brainstorm (`open`, `propose`, `vote`, `converge`, `status`) |
 
 ## Build & Self-Host
 

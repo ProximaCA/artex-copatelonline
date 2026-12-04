@@ -590,7 +590,7 @@ func (s *Store) Record(in RecordInput) (RecordResult, error) {
 		}
 	}
 
-	cleanSummary := truncateUTF8(in.Summary, maxTextBytes)
+	cleanSummary := sanitizeSingleLine(in.Summary, maxTextBytes)
 	cleanSev := normalizeSeverity(in.Severity)
 	if cleanSummary != "" || cleanSev != "" {
 		if cleanSev == "" {
@@ -627,7 +627,7 @@ func (s *Store) Record(in RecordInput) (RecordResult, error) {
 				Layer:      layer,
 				Endpoint:   cleanEndpoint,
 				Summary:    cleanSummary,
-				AgentID:    truncateUTF8(in.AgentID, 64),
+				AgentID:    sanitizeSingleLine(in.AgentID, 64),
 				Verified:   in.Verified,
 				Expanded:   cleanSev != "medium",
 				CreatedUTC: nowUTC,
@@ -794,7 +794,7 @@ func (s *Store) Brainstorm(in BrainstormInput) (BarSession, error) {
 		if participants > 64 {
 			participants = 64
 		}
-		topic := truncateUTF8(in.Topic, 256)
+		topic := sanitizeSingleLine(in.Topic, 256)
 		if topic == "" {
 			topic = "Synthesize accumulated low/medium clues into a unified critical verification plan"
 		}
@@ -830,7 +830,7 @@ func (s *Store) Brainstorm(in BrainstormInput) (BarSession, error) {
 			bar.Round++
 			bar.CurrentSeat = 1
 		}
-		agentID := truncateUTF8(in.AgentID, 64)
+		agentID := sanitizeSingleLine(in.AgentID, 64)
 		if agentID == "" {
 			agentID = fmt.Sprintf("agent-%d", bar.CurrentSeat)
 		}
@@ -865,7 +865,7 @@ func (s *Store) Brainstorm(in BrainstormInput) (BarSession, error) {
 			Seat:           seat,
 			AgentID:        agentID,
 			Role:           role,
-			Hypothesis:     truncateUTF8(in.Hypothesis, maxTextBytes),
+			Hypothesis:     sanitizeSingleLine(in.Hypothesis, maxTextBytes),
 			FindingIDs:     validRefs,
 			Confidence:     round3(conf),
 			EstimatedEVUSD: ev,
@@ -918,7 +918,7 @@ func (s *Store) Brainstorm(in BrainstormInput) (BarSession, error) {
 		if propIdx < 0 {
 			return BarSession{}, errors.New("proposal_id not found in brainstorm session")
 		}
-		agentID := truncateUTF8(in.AgentID, 64)
+		agentID := sanitizeSingleLine(in.AgentID, 64)
 		if agentID == "" {
 			agentID = "anonymous-bee"
 		}
@@ -932,7 +932,7 @@ func (s *Store) Brainstorm(in BrainstormInput) (BarSession, error) {
 			AgentID: agentID,
 			Role:    normalizeRole(in.Role),
 			Verdict: verdict,
-			Note:    truncateUTF8(in.Note, 256),
+			Note:    sanitizeSingleLine(in.Note, 256),
 		}
 		replaced := false
 		for i := range bar.Proposals[propIdx].Votes {
@@ -1054,8 +1054,9 @@ func (s *Store) loadExistingLocked(targetURL, explicitProject string) (*ProjectM
 	}
 	loaded.ProjectSlug = slug
 	loaded.ProjectDir = projDir
-	if loaded.TargetURL == "" && strings.TrimSpace(targetURL) != "" {
-		loaded.TargetURL = strings.TrimSpace(targetURL)
+	loaded.TargetURL = sanitizeSingleLine(loaded.TargetURL, 512)
+	if loaded.TargetURL == "" && sanitizeSingleLine(targetURL, 512) != "" {
+		loaded.TargetURL = sanitizeSingleLine(targetURL, 512)
 	}
 	recomputeStats(&loaded)
 	s.cacheProjectLocked(slug, &loaded)
@@ -1063,10 +1064,11 @@ func (s *Store) loadExistingLocked(targetURL, explicitProject string) (*ProjectM
 }
 
 func (s *Store) getOrLoadLocked(targetURL, explicitProject string) (*ProjectMemory, error) {
-	pm, err := s.loadExistingLocked(targetURL, explicitProject)
+	cleanTarget := sanitizeSingleLine(targetURL, 512)
+	pm, err := s.loadExistingLocked(cleanTarget, explicitProject)
 	if err == nil {
-		if pm.TargetURL == "" && strings.TrimSpace(targetURL) != "" {
-			pm.TargetURL = strings.TrimSpace(targetURL)
+		if pm.TargetURL == "" && cleanTarget != "" {
+			pm.TargetURL = cleanTarget
 		}
 		return pm, nil
 	}
@@ -1074,7 +1076,7 @@ func (s *Store) getOrLoadLocked(targetURL, explicitProject string) (*ProjectMemo
 		return nil, err
 	}
 
-	slug := SlugifyTarget(targetURL, explicitProject)
+	slug := SlugifyTarget(cleanTarget, explicitProject)
 	nowUTC := time.Now().UTC().Format(time.RFC3339)
 	var projDir string
 	if s.baseDir != "" {
@@ -1086,7 +1088,7 @@ func (s *Store) getOrLoadLocked(targetURL, explicitProject string) (*ProjectMemo
 
 	created := &ProjectMemory{
 		ProjectSlug: slug,
-		TargetURL:   strings.TrimSpace(targetURL),
+		TargetURL:   cleanTarget,
 		ProjectDir:  projDir,
 		CreatedUTC:  nowUTC,
 		UpdatedUTC:  nowUTC,
@@ -1172,11 +1174,11 @@ func writeFileAtomic(targetPath string, content []byte) error {
 
 func renderContextMarkdown(pm *ProjectMemory) string {
 	var b strings.Builder
-	_, _ = fmt.Fprintf(&b, "# Project Context: %s\n\n", pm.ProjectSlug)
-	if pm.TargetURL != "" {
-		_, _ = fmt.Fprintf(&b, "- **Target**: `%s`\n", pm.TargetURL)
+	_, _ = fmt.Fprintf(&b, "# Project Context: %s\n\n", sanitizeMarkdownInline(pm.ProjectSlug, 64))
+	if cleanTarget := sanitizeMarkdownInline(pm.TargetURL, 512); cleanTarget != "" {
+		_, _ = fmt.Fprintf(&b, "- **Target**: `%s`\n", cleanTarget)
 	}
-	_, _ = fmt.Fprintf(&b, "- **Updated**: `%s`\n", pm.UpdatedUTC)
+	_, _ = fmt.Fprintf(&b, "- **Updated**: `%s`\n", sanitizeMarkdownInline(pm.UpdatedUTC, 64))
 	_, _ = fmt.Fprintf(&b, "- **Signals**: `%d` low · `%d` medium (`%d` unexpanded) · `%d` high/critical · `%d` pending chains · `%d` sibling leads\n\n",
 		pm.Stats.LowCount, pm.Stats.MediumCount, pm.Stats.UnexpandedMediums, pm.Stats.HighCriticalCount, pm.Stats.PendingChains, pm.Stats.PendingLeads)
 
@@ -1184,7 +1186,13 @@ func renderContextMarkdown(pm *ProjectMemory) string {
 		b.WriteString("## Synthesized Chain Candidates (Low/Medium -> Critical)\n")
 		for _, c := range pm.Chains {
 			_, _ = fmt.Fprintf(&b, "- **[%s] %s** (`%s`, sources: `%s`, score=`%.2f`): %s\n",
-				strings.ToUpper(c.Status), c.ID, c.Title, strings.Join(c.SourceFindings, "+"), c.PriorityScore, c.Hypothesis)
+				strings.ToUpper(sanitizeMarkdownInline(c.Status, 32)),
+				sanitizeMarkdownInline(c.ID, 32),
+				sanitizeMarkdownInline(c.Title, 160),
+				sanitizeMarkdownInline(strings.Join(c.SourceFindings, "+"), 128),
+				c.PriorityScore,
+				sanitizeMarkdownInline(c.Hypothesis, maxTextBytes),
+			)
 		}
 		b.WriteString("\n")
 	}
@@ -1192,7 +1200,12 @@ func renderContextMarkdown(pm *ProjectMemory) string {
 	if len(pm.OpenLeads) > 0 {
 		b.WriteString("## Open Sibling Surface Leads\n")
 		for _, l := range pm.OpenLeads {
-			_, _ = fmt.Fprintf(&b, "- **[%s] %s** (`%s`): %s\n", strings.ToUpper(l.Status), l.ID, l.SuggestedPath, l.Rationale)
+			_, _ = fmt.Fprintf(&b, "- **[%s] %s** (`%s`): %s\n",
+				strings.ToUpper(sanitizeMarkdownInline(l.Status, 32)),
+				sanitizeMarkdownInline(l.ID, 32),
+				sanitizeMarkdownInline(l.SuggestedPath, 256),
+				sanitizeMarkdownInline(l.Rationale, maxTextBytes),
+			)
 		}
 		b.WriteString("\n")
 	}
@@ -1200,7 +1213,14 @@ func renderContextMarkdown(pm *ProjectMemory) string {
 	if len(pm.Findings) > 0 {
 		b.WriteString("## Recorded Findings Ledger\n")
 		for _, f := range pm.Findings {
-			_, _ = fmt.Fprintf(&b, "- **%s** [`%s` · `%s` · `%s`] `%s` — %s\n", f.ID, strings.ToUpper(f.Severity), f.Category, f.Layer, f.Endpoint, f.Summary)
+			_, _ = fmt.Fprintf(&b, "- **%s** [`%s` · `%s` · `%s`] `%s` — %s\n",
+				sanitizeMarkdownInline(f.ID, 32),
+				strings.ToUpper(sanitizeMarkdownInline(f.Severity, 16)),
+				sanitizeMarkdownInline(f.Category, 48),
+				sanitizeMarkdownInline(f.Layer, 32),
+				sanitizeMarkdownInline(f.Endpoint, 256),
+				sanitizeMarkdownInline(f.Summary, maxTextBytes),
+			)
 		}
 		b.WriteString("\n")
 	}
@@ -1208,9 +1228,16 @@ func renderContextMarkdown(pm *ProjectMemory) string {
 	for i := len(pm.Brainstorms) - 1; i >= 0; i-- {
 		if pm.Brainstorms[i].Consensus != nil {
 			con := pm.Brainstorms[i].Consensus
-			_, _ = fmt.Fprintf(&b, "## Latest Colony Consensus (%s)\n- **Hypothesis**: %s\n", pm.Brainstorms[i].ID, con.SharedHypothesis)
+			_, _ = fmt.Fprintf(&b, "## Latest Colony Consensus (%s)\n- **Hypothesis**: %s\n",
+				sanitizeMarkdownInline(pm.Brainstorms[i].ID, 32),
+				sanitizeMarkdownInline(con.SharedHypothesis, maxTextBytes),
+			)
 			for _, sl := range con.RoleSlices {
-				_, _ = fmt.Fprintf(&b, "  - `%s` (%s): %s\n", sl.Role, sl.ModelTier, sl.Directive)
+				_, _ = fmt.Fprintf(&b, "  - `%s` (%s): %s\n",
+					sanitizeMarkdownInline(sl.Role, 32),
+					sanitizeMarkdownInline(sl.ModelTier, 32),
+					sanitizeMarkdownInline(sl.Directive, maxTextBytes+128),
+				)
 			}
 			break
 		}
@@ -1839,9 +1866,9 @@ func addRouteIfMissing(pm *ProjectMemory, route string) bool {
 }
 
 func normalizeEndpoint(endpoint, targetURL string) string {
-	raw := strings.TrimSpace(endpoint)
+	raw := sanitizeSingleLine(endpoint, 512)
 	if raw == "" {
-		if parsed, err := url.Parse(strings.TrimSpace(targetURL)); err == nil && parsed.Path != "" && parsed.Path != "/" {
+		if parsed, err := url.Parse(sanitizeSingleLine(targetURL, 512)); err == nil && parsed.Path != "" && parsed.Path != "/" {
 			raw = parsed.Path
 		}
 	}
@@ -1856,7 +1883,7 @@ func normalizeEndpoint(endpoint, targetURL string) string {
 	if !strings.HasPrefix(raw, "/") {
 		raw = "/" + raw
 	}
-	return truncateUTF8(raw, 256)
+	return sanitizeSingleLine(raw, 256)
 }
 
 func resourcePrefix(endpoint string) string {
@@ -1914,8 +1941,8 @@ func normalizeRole(s string) string {
 }
 
 func inferCategory(explicit, summary, endpoint string) string {
-	if clean := strings.ToLower(strings.TrimSpace(explicit)); clean != "" {
-		return truncateUTF8(clean, 48)
+	if clean := strings.ToLower(sanitizeSingleLine(explicit, 48)); clean != "" {
+		return clean
 	}
 	joined := strings.ToLower(summary + " " + endpoint)
 	switch {
@@ -2005,6 +2032,23 @@ func fallbackStr(val, def string) string {
 
 func round3(v float64) float64 {
 	return math.Round(v*1000.0) / 1000.0
+}
+
+func sanitizeSingleLine(s string, maxBytes int) string {
+	clean := strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == '\t' {
+			return ' '
+		}
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, s)
+	return truncateUTF8(strings.Join(strings.Fields(clean), " "), maxBytes)
+}
+
+func sanitizeMarkdownInline(s string, maxBytes int) string {
+	return strings.ReplaceAll(sanitizeSingleLine(s, maxBytes), "`", "'")
 }
 
 func truncateUTF8(s string, maxBytes int) string {

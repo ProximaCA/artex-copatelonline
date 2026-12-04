@@ -660,21 +660,25 @@ func (s *Server) handleMethod(ctx context.Context, method string, params json.Ra
 		if pg.Name != "matrix-audit" {
 			return nil, &rpcError{Code: -32602, Message: "unknown prompt: " + pg.Name}
 		}
-		var target string
+		var rawCandidate string
 		for _, key := range []string{"target_url", "target", "url"} {
 			if rawTarget, ok := pg.Arguments[key]; ok && rawTarget != nil {
 				sTarget, isStr := rawTarget.(string)
 				if !isStr {
 					return nil, &rpcError{Code: -32602, Message: key + " must be a string"}
 				}
-				if trimmed := strings.TrimSpace(sTarget); trimmed != "" {
-					target = trimmed
+				if strings.TrimSpace(sTarget) != "" {
+					rawCandidate = sTarget
 					break
 				}
 			}
 		}
-		if target == "" {
+		if strings.TrimSpace(rawCandidate) == "" {
 			return nil, &rpcError{Code: -32602, Message: "missing required argument: target_url"}
+		}
+		target, err := ValidateTargetURL(rawCandidate)
+		if err != nil {
+			return nil, &rpcError{Code: -32602, Message: err.Error()}
 		}
 		budget := 100.0
 		rawBudget, hasBudget := pg.Arguments["budget_usd"]
@@ -727,6 +731,34 @@ func (s *Server) handleMethod(ctx context.Context, method string, params json.Ra
 	default:
 		return nil, &rpcError{Code: -32601, Message: "method not found: " + method}
 	}
+}
+
+// ValidateTargetURL verifies that raw is a clean http or https URL with a non-empty host and no control characters.
+func ValidateTargetURL(raw string) (string, error) {
+	if strings.ContainsAny(raw, "\r\n") {
+		return "", errors.New("target_url must be a valid http or https URL")
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", errors.New("target_url is required")
+	}
+	if len(trimmed) > 2048 {
+		return "", errors.New("target_url exceeds maximum length (2048 bytes)")
+	}
+	for _, r := range trimmed {
+		if r <= 0x20 || r == 0x7f {
+			return "", errors.New("target_url must be a valid http or https URL")
+		}
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Host == "" || parsed.Hostname() == "" {
+		return "", errors.New("target_url must be a valid http or https URL")
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", errors.New("target_url must be a valid http or https URL")
+	}
+	return trimmed, nil
 }
 
 // CanonicalToolName resolves shorthand and agent-preferred MCP tool aliases to their canonical copatel_* names.

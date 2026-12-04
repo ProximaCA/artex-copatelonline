@@ -357,3 +357,50 @@ func TestSanitizeSingleLineAndMarkdownInlineNeutralizeUnicodeAndHTML(t *testing.
 		t.Fatalf("expected escaped markdown tokens in %q", md)
 	}
 }
+
+func TestLoadLessonsEvictsLowestPriorityInsteadOfEarliestCurated(t *testing.T) {
+	baseDir := t.TempDir()
+	globalDir := filepath.Join(baseDir, globalLessonsDirName)
+	if err := os.MkdirAll(globalDir, 0o700); err != nil {
+		t.Fatalf("mkdir _global: %v", err)
+	}
+	diskLessons := make([]AgentLesson, 0, maxGlobalLessons+8)
+	diskLessons = append(diskLessons, AgentLesson{
+		ID:           "LSN-001",
+		Scope:        "workflow",
+		Tool:         "copatel_rci_propose",
+		Mistake:      "earliest curated lesson",
+		CorrectUsage: "must survive cap eviction",
+		Hits:         25,
+		AutoCaptured: false,
+		UpdatedUTC:   "2026-01-01T00:00:00Z",
+	})
+	for i := range maxGlobalLessons + 7 {
+		diskLessons = append(diskLessons, AgentLesson{
+			ID:           fmt.Sprintf("LSN-%03d", i+2),
+			Scope:        "tool_call",
+			Tool:         fmt.Sprintf("auto_tool_%d", i),
+			Mistake:      fmt.Sprintf("auto mistake %d", i),
+			CorrectUsage: "auto fix",
+			Hits:         1,
+			AutoCaptured: true,
+			UpdatedUTC:   "2026-01-02T00:00:00Z",
+		})
+	}
+	raw, _ := json.Marshal(diskLessons)
+	if err := os.WriteFile(filepath.Join(globalDir, "lessons.json"), raw, 0o600); err != nil {
+		t.Fatalf("write lessons.json: %v", err)
+	}
+
+	store, err := NewStore(baseDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	loaded, err := store.ListLessons()
+	if err != nil || len(loaded) != maxGlobalLessons {
+		t.Fatalf("expected %d lessons after priority eviction, got %d (err=%v)", maxGlobalLessons, len(loaded), err)
+	}
+	if loaded[0].ID != "LSN-001" {
+		t.Fatalf("expected curated high-hit LSN-001 preserved at top, got first=%+v", loaded[0])
+	}
+}

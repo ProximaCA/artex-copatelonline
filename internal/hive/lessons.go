@@ -277,8 +277,8 @@ func (s *Store) loadLessonsReadOnlyLocked() error {
 	if err := json.Unmarshal(raw, &loaded); err != nil {
 		return safeLessonStorageErr("corrupt", "_global/lessons.json", err)
 	}
-	if len(loaded) > maxGlobalLessons {
-		loaded = loaded[len(loaded)-maxGlobalLessons:]
+	for len(loaded) > maxGlobalLessons {
+		evictLowestPriorityLesson(&loaded)
 	}
 	s.lessons = loaded
 	s.lessonsLoaded = true

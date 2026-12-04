@@ -39,6 +39,49 @@ func TestEvaluateRejectsNoiseAndAcceptsConcreteProof(t *testing.T) {
 	if valid.ResolvedAssetTier != TierCritical || valid.GoodhartRatio != 1.0 {
 		t.Fatalf("unexpected calibration result: %+v", valid)
 	}
+
+	// Substrings inside ordinary words ("author", "diagram", "payload") on docs/blog must NOT inflate to A3_CRITICAL.
+	formattedAdmin := Evaluate(EvidenceBundle{
+		TargetURL:    "https://docs.example.com/blog/author-diagram?mode=payload",
+		Layer:        planner.LayerWeb,
+		Method:       MethodConfigEnum,
+		HTTPMethod:   "GET",
+		StatusCode:   200,
+		RequestRaw:   "GET /blog/author-diagram HTTP/1.1\r\nHost: docs.example.com\r\n\r\n",
+		ResponseBody: "{\n  \"id\": 7,\n  \"role\": \"admin\",\n  \"is_admin\": true\n}",
+	})
+	if !formattedAdmin.Accepted || formattedAdmin.ResolvedAssetTier != TierLow {
+		t.Fatalf("expected pretty-printed JSON accepted as TierLow on docs/blog URL, got %+v", formattedAdmin)
+	}
+
+	// HTTP 500, bare key names in error envelopes, and reflected request parameters must be rejected.
+	for _, bad := range []EvidenceBundle{
+		{
+			TargetURL:    "https://vault.example.com/v1/secret",
+			HTTPMethod:   "GET",
+			StatusCode:   500,
+			RequestRaw:   "GET /v1/secret HTTP/1.1",
+			ResponseBody: `{"vault_token": "s.prod123"}`,
+		},
+		{
+			TargetURL:    "https://vault.example.com/v1/secret",
+			HTTPMethod:   "GET",
+			StatusCode:   200,
+			RequestRaw:   "GET /v1/secret HTTP/1.1",
+			ResponseBody: `{"error": "missing vault_token header"}`,
+		},
+		{
+			TargetURL:    "https://api.example.com/search",
+			HTTPMethod:   "GET",
+			StatusCode:   200,
+			RequestRaw:   "GET /search?q=uid=0(root) HTTP/1.1",
+			ResponseBody: "No results matched query: uid=0(root) in catalog",
+		},
+	} {
+		if got := Evaluate(bad); got.Accepted {
+			t.Fatalf("expected false-positive bundle to be rejected, got %+v for %+v", got, bad)
+		}
+	}
 }
 
 func TestSessionConcurrentWaveQuotaAndCircuitBreaker(t *testing.T) {

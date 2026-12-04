@@ -2,8 +2,12 @@
 package validator
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
+	"net/url"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 
@@ -82,17 +86,23 @@ type ProbeDecision struct {
 	Escalation      *HITLTicket `json:"escalation,omitempty"`
 }
 
-var strongProofMarkers = []string{
-	"\"role\":\"admin\"",
-	"\"is_admin\":true",
-	"root:x:0:0:",
-	"aws_secret_access_key",
-	"begin rsa private key",
-	"vault_token",
-	"x-proof-verified: true",
-	"uid=0(root)",
-	"database_url=",
-	"stripe_live_",
+type proofRule struct {
+	label      string
+	re         *regexp.Regexp
+	allowInput bool
+}
+
+var strongProofRules = []proofRule{
+	{label: "\"role\":\"admin\"", re: regexp.MustCompile(`(?i)"role"\s*:\s*"admin"`), allowInput: true},
+	{label: "\"is_admin\":true", re: regexp.MustCompile(`(?i)"is_admin"\s*:\s*true\b`), allowInput: true},
+	{label: "root:x:0:0:", re: regexp.MustCompile(`(?i)root:x:0:0:`)},
+	{label: "aws_secret_access_key", re: regexp.MustCompile(`(?i)(?:"aws_secret_access_key"\s*:\s*"[^"\s]{8,}"|aws_secret_access_key\s*=\s*[^\s"']{8,})`)},
+	{label: "begin rsa private key", re: regexp.MustCompile(`(?i)begin (?:rsa |ec |openssh )?private key`)},
+	{label: "vault_token", re: regexp.MustCompile(`(?i)(?:"vault_token"\s*:\s*"[^"\s]{4,}"|vault_token\s*=\s*[^\s"']{4,})`)},
+	{label: "x-proof-verified: true", re: regexp.MustCompile(`(?i)x-proof-verified\s*:\s*true\b`)},
+	{label: "uid=0(root)", re: regexp.MustCompile(`(?i)uid=0\(root\)`)},
+	{label: "database_url=", re: regexp.MustCompile(`(?i)(?:"database_url"\s*:\s*"[a-z0-9+.-]+://[^"\s]+"|database_url\s*=\s*[a-z0-9+.-]+://[^\s"']+)`)},
+	{label: "stripe_live_", re: regexp.MustCompile(`(?i)\b(?:stripe_live_|sk_live_)[a-z0-9]{6,}`)},
 }
 
 var weakBannerOnlyMarkers = []string{
@@ -108,7 +118,9 @@ func Evaluate(ev EvidenceBundle) Verdict {
 	targetClean := strings.TrimSpace(ev.TargetURL)
 	methodClean := strings.TrimSpace(ev.HTTPMethod)
 	reqClean := strings.TrimSpace(ev.RequestRaw)
-	bodyLower := strings.ToLower(strings.TrimSpace(ev.ResponseBody))
+	reqLower := strings.ToLower(reqClean)
+	bodyRaw := strings.TrimSpace(ev.ResponseBody)
+	bodyLower := strings.ToLower(bodyRaw)
 
 	if targetClean == "" || methodClean == "" || reqClean == "" || ev.StatusCode < 200 || ev.StatusCode > 599 {
 		return Verdict{
@@ -118,7 +130,7 @@ func Evaluate(ev EvidenceBundle) Verdict {
 			CriticalityConfidence: confidence,
 		}
 	}
-	if ev.StatusCode >= 300 && ev.StatusCode != 500 {
+	if ev.StatusCode >= 300 {
 		return Verdict{
 			Accepted:              false,
 			Reason:                fmt.Sprintf("non-exploitable HTTP status %d without state-change proof", ev.StatusCode),
@@ -126,17 +138,34 @@ func Evaluate(ev EvidenceBundle) Verdict {
 			CriticalityConfidence: confidence,
 		}
 	}
-
-	var signals []string
-	for _, marker := range strongProofMarkers {
-		if strings.Contains(bodyLower, marker) {
-			signals = append(signals, marker)
+	if isErrorOnlyJSON(bodyRaw) {
+		return Verdict{
+			Accepted:              false,
+			Reason:                "error response body lacks state-change or disclosure proof",
+			ResolvedAssetTier:     tier,
+			CriticalityConfidence: confidence,
 		}
 	}
+
+	var signals []string
+	for _, rule := range strongProofRules {
+		matched := rule.re.FindString(bodyRaw)
+		if matched == "" {
+			continue
+		}
+		if strings.Contains(reqLower, strings.ToLower(matched)) {
+			if !rule.allowInput || !isValidNonErrorJSONObject(bodyRaw) {
+				continue
+			}
+		}
+		signals = append(signals, rule.label)
+	}
 	for k, v := range ev.ResponseHeader {
-		pair := strings.ToLower(k + ": " + v)
-		if strings.Contains(pair, "x-proof-verified: true") || strings.Contains(pair, "x-internal-secret") {
-			signals = append(signals, strings.ToLower(k))
+		kClean := strings.ToLower(strings.TrimSpace(k))
+		vClean := strings.TrimSpace(v)
+		if (kClean == "x-proof-verified" && strings.EqualFold(vClean, "true")) ||
+			(kClean == "x-internal-secret" && len(vClean) >= 4 && !strings.Contains(reqLower, strings.ToLower(vClean))) {
+			signals = append(signals, kClean)
 		}
 	}
 
@@ -208,17 +237,84 @@ func resolveCriticality(targetURL, explicitTier string) (tier, confidence string
 		return TierCritical, "high"
 	}
 
-	u := strings.ToLower(targetURL)
+	raw := strings.TrimSpace(targetURL)
+	if raw == "" {
+		return TierMed, "low"
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return TierMed, "low"
+	}
+
+	hostTokens := tokenizeAlphaNum(parsed.Hostname())
+	pathTokens := tokenizeAlphaNum(parsed.Path)
+
+	criticalTokens := []string{"vault", "auth", "oauth", "sso", "iam", "pay", "payments", "billing", "admin"}
+	medTokens := []string{"api", "internal", "graphql"}
+	lowTokens := []string{"static", "blog", "docs", "cdn"}
+
 	switch {
-	case strings.Contains(u, "vault") || strings.Contains(u, "auth") || strings.Contains(u, "iam") || strings.Contains(u, "pay") || strings.Contains(u, "billing") || strings.Contains(u, "admin"):
+	case hasAnyToken(hostTokens, criticalTokens):
 		return TierCritical, "medium"
-	case strings.Contains(u, "api") || strings.Contains(u, "internal") || strings.Contains(u, "graphql"):
+	case hasAnyToken(hostTokens, lowTokens):
+		return TierLow, "medium"
+	case hasAnyToken(pathTokens, criticalTokens):
+		return TierCritical, "medium"
+	case hasAnyToken(hostTokens, medTokens) || hasAnyToken(pathTokens, medTokens):
 		return TierMed, "medium"
-	case strings.Contains(u, "static") || strings.Contains(u, "blog") || strings.Contains(u, "docs") || strings.Contains(u, "cdn"):
+	case hasAnyToken(pathTokens, lowTokens):
 		return TierLow, "medium"
 	default:
 		return TierMed, "low"
 	}
+}
+
+func tokenizeAlphaNum(s string) []string {
+	return strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
+		return (r < 'a' || r > 'z') && (r < '0' || r > '9')
+	})
+}
+
+func hasAnyToken(tokens, candidates []string) bool {
+	for _, tok := range tokens {
+		if slices.Contains(candidates, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func isErrorOnlyJSON(body string) bool {
+	if !strings.HasPrefix(body, "{") {
+		return false
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(body), &obj); err != nil {
+		return false
+	}
+	if dataVal, hasData := obj["data"]; hasData && dataVal != nil {
+		return false
+	}
+	if errVal, ok := obj["error"]; ok && errVal != nil && errVal != "" && errVal != false {
+		return true
+	}
+	if errsVal, ok := obj["errors"]; ok && errsVal != nil {
+		if list, isSlice := errsVal.([]any); !isSlice || len(list) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func isValidNonErrorJSONObject(body string) bool {
+	if !strings.HasPrefix(body, "{") || isErrorOnlyJSON(body) {
+		return false
+	}
+	var obj map[string]any
+	return json.Unmarshal([]byte(body), &obj) == nil && len(obj) > 0
 }
 
 func layerBaseLoss(layer string) float64 {

@@ -221,6 +221,49 @@ func TestBuildProbeContextRouteNormalizationBoundedIDsAndWave1ChainGuard(t *test
 	}
 }
 
+func TestCloneReportUpstreamRCI2IsolationAndAtomicPersistCleanup(t *testing.T) {
+	baseDir := t.TempDir()
+	eng, err := NewEngine(baseDir)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	pm := hive.ProjectMemory{
+		ProjectSlug: "rci2-clone-test",
+		TaskMode:    hive.ModeImprove,
+		Findings: []hive.FindingSignal{
+			{ID: "F-001", Severity: "medium", Category: "perf_bottleneck", Endpoint: "/internal/rci/rci.go", Summary: "allocs", Verified: true},
+		},
+		Stats: hive.ProjectStats{MediumCount: 1},
+	}
+	rep, err := eng.Cycle(CycleInput{Memory: pm, ExportRCI2: true})
+	if err != nil || rep.UpstreamRCI2 == nil || len(rep.UpstreamRCI2.VerificationGates) == 0 {
+		t.Fatalf("expected Cycle with ExportRCI2=true to populate VerificationGates, got %+v (err=%v)", rep.UpstreamRCI2, err)
+	}
+	origGate := rep.UpstreamRCI2.VerificationGates[0]
+	rep.UpstreamRCI2.VerificationGates[0] = "MUTATED_BY_CALLER"
+
+	st, err := eng.Status("rci2-clone-test")
+	if err != nil || st.Cycles[0].UpstreamRCI2.VerificationGates[0] != origGate {
+		t.Fatalf("expected UpstreamRCI2.VerificationGates deep-cloned against caller mutation, got %+v", st.Cycles[0].UpstreamRCI2)
+	}
+
+	// Failed rename on rci.json must remove temporary .rci-tmp-* file and roll back state.
+	failSlug := "rci-rename-fail"
+	blockerDir := filepath.Join(baseDir, failSlug, "rci.json", "blocker")
+	if err := os.MkdirAll(blockerDir, 0o700); err != nil {
+		t.Fatalf("mkdir blocker: %v", err)
+	}
+	if _, err := eng.Cycle(CycleInput{Memory: hive.ProjectMemory{ProjectSlug: failSlug}}); err == nil {
+		t.Fatalf("expected Cycle to fail when rci.json is blocked by directory")
+	}
+	entries, _ := os.ReadDir(filepath.Join(baseDir, failSlug))
+	for _, ent := range entries {
+		if strings.Contains(ent.Name(), "tmp") {
+			t.Fatalf("expected temporary file cleaned up on failed rename, found %s", ent.Name())
+		}
+	}
+}
+
 func BenchmarkRCICycleParallel(b *testing.B) {
 	eng, err := NewEngine("")
 	if err != nil {

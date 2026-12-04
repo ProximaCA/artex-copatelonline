@@ -923,9 +923,12 @@ func (e *Engine) beginTxLocked(slug string) (*ProjectState, bool, func(), error)
 		return nil, false, nil, err
 	}
 
+	hadDiskDir := false
 	if e.baseDir != "" {
 		projDir := filepath.Join(e.baseDir, slug)
-		if _, statErr := os.Stat(projDir); os.IsNotExist(statErr) {
+		if info, statErr := os.Stat(projDir); statErr == nil && info.IsDir() {
+			hadDiskDir = true
+		} else if os.IsNotExist(statErr) {
 			if entries, readErr := os.ReadDir(e.baseDir); readErr == nil {
 				dirCount := 0
 				for _, ent := range entries {
@@ -952,7 +955,12 @@ func (e *Engine) beginTxLocked(slug string) (*ProjectState, bool, func(), error)
 		st.ProjectDir = filepath.Join(e.baseDir, slug)
 	}
 	e.cacheStateLocked(slug, st)
-	return st, false, func() {}, nil
+	rollback := func() {
+		if !hadDiskDir && st.ProjectDir != "" {
+			_ = os.Remove(st.ProjectDir)
+		}
+	}
+	return st, false, rollback, nil
 }
 
 func (e *Engine) loadExistingLocked(slug string) (*ProjectState, error) {
@@ -1017,11 +1025,30 @@ func (e *Engine) persistLocked(st *ProjectState) error {
 		return err
 	}
 	targetPath := filepath.Join(st.ProjectDir, "rci.json")
-	tmpPath := targetPath + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
+	tmp, err := os.CreateTemp(st.ProjectDir, ".rci-tmp-*")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmpPath, targetPath)
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(append(data, '\n')); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := os.Rename(tmpName, targetPath); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 func clonePolicy(p HarnessPolicy) HarnessPolicy {
@@ -1048,6 +1075,7 @@ func cloneReport(r CycleReport) CycleReport {
 	}
 	if r.UpstreamRCI2 != nil {
 		ub := *r.UpstreamRCI2
+		ub.VerificationGates = slices.Clone(r.UpstreamRCI2.VerificationGates)
 		out.UpstreamRCI2 = &ub
 	}
 	return out

@@ -6,12 +6,13 @@ import (
 	"os"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/cli"
+	buildversion "github.com/ProximaCA/artex-copatelonline/internal/version"
 )
 
-var version = "v2.2.2"
+var version = buildversion.Default
 
 func main() {
-	if err := cli.Run(os.Args[1:], version, os.Stdout, os.Stderr); err != nil {
+	if err := cli.Run(os.Args[1:], buildversion.Resolve(version), os.Stdout, os.Stderr); err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "copatel: %v\n", err)
 		os.Exit(1)
 	}

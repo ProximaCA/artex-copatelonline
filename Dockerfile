@@ -1,6 +1,5 @@
 FROM golang:1.26-bookworm AS build
 WORKDIR /src
-COPY go.mod ./
 COPY . .
 ARG VERSION=v2.2.2
 RUN mkdir -p /out/data && \

@@ -22,6 +22,7 @@ import (
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
 	"github.com/ProximaCA/artex-copatelonline/internal/telemetry"
 	"github.com/ProximaCA/artex-copatelonline/internal/validator"
+	"github.com/ProximaCA/artex-copatelonline/internal/version"
 )
 
 const (
@@ -60,9 +61,7 @@ func New(cfg Config) *Server {
 	if cfg.Registry == nil {
 		cfg.Registry = validator.NewRegistry()
 	}
-	if cfg.Version == "" {
-		cfg.Version = "v2.2.2"
-	}
+	cfg.Version = version.Resolve(cfg.Version)
 	allowed, allowAny := BuildAllowedHosts(cfg.BindHost, cfg.AllowedHosts)
 	return &Server{
 		cfg:          cfg,

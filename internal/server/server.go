@@ -18,6 +18,7 @@ import (
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
 	"github.com/ProximaCA/artex-copatelonline/internal/telemetry"
 	"github.com/ProximaCA/artex-copatelonline/internal/validator"
+	"github.com/ProximaCA/artex-copatelonline/internal/version"
 )
 
 const (
@@ -74,7 +75,7 @@ type Engine struct {
 func New(artex *bridge.Client) *Engine {
 	tr, _ := telemetry.New("")
 	return NewWithOptions(Options{
-		Version:   "v2.2.2",
+		Version:   version.Default,
 		Bridge:    artex,
 		Telemetry: tr,
 		Registry:  validator.NewRegistry(),
@@ -92,9 +93,7 @@ func NewWithOptions(opts Options) *Engine {
 	if opts.Registry == nil {
 		opts.Registry = validator.NewRegistry()
 	}
-	if opts.Version == "" {
-		opts.Version = "v2.2.2"
-	}
+	opts.Version = version.Resolve(opts.Version)
 
 	allowed, allowAny := mcp.BuildAllowedHosts(opts.BindHost, opts.AllowedHosts)
 	eng := &Engine{

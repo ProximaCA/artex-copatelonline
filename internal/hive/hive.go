@@ -801,8 +801,9 @@ func (s *Store) EvaluateFinishGate(targetURL, explicitProject string, budget Ses
 
 	hasBudget := true
 	if budget.Attached && budget.TotalBudgetUSD > 0 {
+		floor := math.Min(0.75, budget.TotalBudgetUSD*0.12)
 		ratio := budget.RemainingUSD / budget.TotalBudgetUSD
-		if budget.RemainingUSD <= 0.75 || ratio <= 0.12 {
+		if budget.RemainingUSD <= floor || ratio <= 0.12 {
 			hasBudget = false
 		}
 	}
@@ -1668,6 +1669,7 @@ func markMatchingLeadsVisited(pm *ProjectMemory, endpoint string) bool {
 		}
 		if pm.OpenLeads[i].SuggestedPath == endpoint {
 			pm.OpenLeads[i].Status = "verified"
+			markSourceFindingExpanded(pm, pm.OpenLeads[i].SourceFinding)
 			changed = true
 			continue
 		}
@@ -1681,6 +1683,7 @@ func markMatchingLeadsVisited(pm *ProjectMemory, endpoint string) bool {
 			}
 			if countInScope >= 2 {
 				pm.OpenLeads[i].Status = "verified"
+				markSourceFindingExpanded(pm, pm.OpenLeads[i].SourceFinding)
 				changed = true
 			}
 		}
@@ -1688,17 +1691,32 @@ func markMatchingLeadsVisited(pm *ProjectMemory, endpoint string) bool {
 	return changed
 }
 
+func markSourceFindingExpanded(pm *ProjectMemory, sourceID string) {
+	if sourceID == "" {
+		return
+	}
+	for i := range pm.Findings {
+		if strings.EqualFold(pm.Findings[i].ID, sourceID) {
+			pm.Findings[i].Expanded = true
+		}
+	}
+}
+
 func markPriorMediumsExpandedIfRelated(pm *ProjectMemory, newest FindingSignal) {
 	newScope := resourcePrefix(newest.Endpoint)
+	newSvc := serviceKey(newest.Endpoint)
 	for i := range pm.Findings {
 		if pm.Findings[i].Severity != "medium" || pm.Findings[i].Expanded {
 			continue
 		}
+		oldScope := resourcePrefix(pm.Findings[i].Endpoint)
+		oldSvc := serviceKey(pm.Findings[i].Endpoint)
 		if newest.Severity == "high" || newest.Severity == "critical" {
-			pm.Findings[i].Expanded = true
+			if (newSvc != "" && newSvc == oldSvc) || (newScope != "" && newScope == oldScope) || (newest.Endpoint == "" && pm.Findings[i].Endpoint == "") {
+				pm.Findings[i].Expanded = true
+			}
 			continue
 		}
-		oldScope := resourcePrefix(pm.Findings[i].Endpoint)
 		if newScope != "" && oldScope == newScope && newest.Endpoint != pm.Findings[i].Endpoint {
 			pm.Findings[i].Expanded = true
 		}

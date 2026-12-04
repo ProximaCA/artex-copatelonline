@@ -631,6 +631,72 @@ func TestBrainstormStateMachineAndMonotonicIDs(t *testing.T) {
 	}
 }
 
+func TestAutoVisitedSiblingExpandsMediumSubDollarGateAndScopedHighExpansion(t *testing.T) {
+	store, _ := NewStore("")
+	target := "https://finishgate.example.com"
+
+	// 1. Record a standalone medium on /api/v1/billing/invoices; sub-dollar plan ($0.50 total, $0.50 remaining) must NOT stop at 0% spend!
+	if _, err := store.Record(RecordInput{
+		TargetURL: target,
+		Endpoint:  "/api/v1/billing/invoices",
+		Severity:  "medium",
+		Category:  "idor_read",
+		Summary:   "invoice idor",
+	}); err != nil {
+		t.Fatalf("Record medium: %v", err)
+	}
+	subDollarGate, err := store.EvaluateFinishGate(target, "", SessionBudgetState{
+		Attached:       true,
+		TotalBudgetUSD: 0.50,
+		RemainingUSD:   0.50,
+	})
+	if err != nil || subDollarGate.CanStop {
+		t.Fatalf("expected sub-dollar plan at 0%% spend to block premature stop, got %+v (err=%v)", subDollarGate, err)
+	}
+
+	// 2. Recording a high finding on an unrelated service (/api/v1/auth/sso) must NOT mask the unexpanded billing medium!
+	if _, err := store.Record(RecordInput{
+		TargetURL: target,
+		Endpoint:  "/api/v1/auth/sso",
+		Severity:  "high",
+		Category:  "auth_weakness",
+		Summary:   "sso bypass",
+	}); err != nil {
+		t.Fatalf("Record unrelated high: %v", err)
+	}
+	pmMid, _ := store.LoadExisting(target, "")
+	if pmMid.Stats.UnexpandedMediums != 1 {
+		t.Fatalf("expected unrelated service high NOT to expand billing medium, got stats=%+v", pmMid.Stats)
+	}
+	for _, l := range pmMid.OpenLeads {
+		if strings.Contains(l.ResourceScope, "/auth") || strings.Contains(l.SuggestedPath, "/auth/") {
+			_, _ = store.Record(RecordInput{TargetURL: target, ResolveID: l.ID, Resolution: "ruled_out"})
+		}
+	}
+	for _, c := range pmMid.Chains {
+		_, _ = store.Record(RecordInput{TargetURL: target, ResolveID: c.ID, Resolution: "verified"})
+	}
+
+	// 3. Auto-visiting the derived sibling routes (/api/v2/billing/invoices + /api/v1/billing/settings) marks the medium Expanded=true and unlocks FinishGate!
+	_, _ = store.Record(RecordInput{TargetURL: target, Endpoint: "/api/v2/billing/invoices"})
+	_, _ = store.Record(RecordInput{TargetURL: target, Endpoint: "/api/v1/billing/settings"})
+	// Clear any newly derived leads from the visited routes.
+	pmAfter, _ := store.LoadExisting(target, "")
+	for _, l := range pmAfter.OpenLeads {
+		if l.Status == "pending" {
+			_, _ = store.Record(RecordInput{TargetURL: target, ResolveID: l.ID, Resolution: "ruled_out"})
+		}
+	}
+	finalGate, err := store.EvaluateFinishGate(target, "", SessionBudgetState{
+		Attached:       true,
+		TotalBudgetUSD: 0.50,
+		RemainingUSD:   0.30,
+	})
+	if err != nil || !finalGate.CanStop || finalGate.Stats.UnexpandedMediums != 0 {
+		t.Fatalf("expected auto-visited sibling leads to mark source medium Expanded=true and allow CanStop=true, got %+v (err=%v)", finalGate, err)
+	}
+}
+
 func BenchmarkConcurrentColonyRecordAndBrainstorm(b *testing.B) {
 	store, err := NewStore(b.TempDir())
 	if err != nil {

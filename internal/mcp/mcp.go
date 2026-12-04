@@ -872,7 +872,9 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		}
 		verdict := validator.Evaluate(bundle)
 		if verdict.Accepted && s.cfg.Hive != nil && (httpReq == nil || (s.cfg.ProjectAuth != nil && s.cfg.ProjectAuth(httpReq))) {
-			s.cfg.Hive.MarkEndpointVerified(bundle.TargetURL)
+			if err := s.cfg.Hive.MarkEndpointVerified(bundle.TargetURL); err != nil {
+				s.recordEvent(httpReq, "hive_persist_error", "", "validate")
+			}
 		}
 		return okTool(verdict)
 

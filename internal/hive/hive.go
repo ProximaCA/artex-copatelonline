@@ -367,10 +367,21 @@ func (b *BrainstormInput) UnmarshalJSON(data []byte) error {
 
 // Store manages thread-safe in-memory and optional on-disk (<baseDir>/<project_slug>/) project memories.
 type Store struct {
-	mu       sync.Mutex
-	baseDir  string
-	projects map[string]*ProjectMemory
-	order    []string
+	mu             sync.Mutex
+	baseDir        string
+	projects       map[string]*ProjectMemory
+	order          []string
+	lastPersistErr error
+}
+
+// LastPersistError returns the most recent disk persistence error encountered by Store, if any.
+func (s *Store) LastPersistError() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastPersistErr
 }
 
 // NewStore creates a project memory Store backed by baseDir (or pure in-memory when baseDir is empty).
@@ -797,14 +808,14 @@ func (s *Store) Record(in RecordInput) (RecordResult, error) {
 }
 
 // MarkEndpointVerified upgrades matching findings on an active project's endpoint to Verified=true after copatel_validate accepts HTTP proof.
-func (s *Store) MarkEndpointVerified(targetURL string) {
+func (s *Store) MarkEndpointVerified(targetURL string) error {
 	if s == nil || strings.TrimSpace(targetURL) == "" {
-		return
+		return nil
 	}
 	defaultSlug := SlugifyTarget(targetURL, "")
 	ep := normalizeEndpoint("", targetURL)
 	if ep == "" {
-		return
+		return nil
 	}
 	targetHost, _, hasHost := normalizeTargetOrigin(targetURL)
 
@@ -845,24 +856,37 @@ func (s *Store) MarkEndpointVerified(targetURL string) {
 	}
 
 	nowUTC := time.Now().UTC().Format(time.RFC3339)
+	var persistErrs []error
 	for slug, pm := range s.projects {
 		if slug != defaultSlug && (!hasHost || !matchesTargetHost(pm.TargetURL, targetHost)) {
 			continue
 		}
-		changed := false
+		hasMatch := false
+		for i := range pm.Findings {
+			if pm.Findings[i].Endpoint == ep && !pm.Findings[i].Verified {
+				hasMatch = true
+				break
+			}
+		}
+		if !hasMatch {
+			continue
+		}
+		backup := cloneProjectMemory(pm)
 		for i := range pm.Findings {
 			if pm.Findings[i].Endpoint == ep && !pm.Findings[i].Verified {
 				pm.Findings[i].Verified = true
-				changed = true
 			}
 		}
-		if changed {
-			pm.UpdatedUTC = nowUTC
-			synthesizeChains(pm, nowUTC)
-			recomputeStats(pm)
-			_ = s.persistLocked(pm)
+		pm.UpdatedUTC = nowUTC
+		synthesizeChains(pm, nowUTC)
+		recomputeStats(pm)
+		if err := s.persistLocked(pm); err != nil {
+			*pm = backup
+			s.lastPersistErr = err
+			persistErrs = append(persistErrs, err)
 		}
 	}
+	return errors.Join(persistErrs...)
 }
 
 // EvaluateFinishGate checks whether an agent/swarm may stop or must keep investigating unchained mediums and sibling leads.

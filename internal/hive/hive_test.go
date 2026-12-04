@@ -236,7 +236,9 @@ func TestAffinityChainSynthesisDedupAndVerifiedPheromone(t *testing.T) {
 
 	// Real verified service clues interleaved with unverified /docs and /static noise + duplicate scout report.
 	_, _ = store.Record(RecordInput{TargetURL: target, Endpoint: "/api/v1/billing/debug", Severity: "low", Category: "config_exposure", Summary: "Billing tenant header", Verified: false})
-	store.MarkEndpointVerified(target + "/api/v1/billing/debug")
+	if err := store.MarkEndpointVerified(target + "/api/v1/billing/debug"); err != nil {
+		t.Fatalf("MarkEndpointVerified failed: %v", err)
+	}
 
 	_, _ = store.Record(RecordInput{TargetURL: target, Endpoint: "/api/v1/orders/webhook", Severity: "low", Category: "webhook_callback", Summary: "Orders callback URL", Verified: true})
 	_, _ = store.Record(RecordInput{TargetURL: target, Endpoint: "/docs/v1/changelog", Severity: "low", Category: "config_exposure", Summary: "Public docs build tag", Verified: false})
@@ -543,10 +545,34 @@ func TestSlugifyNormalizeEndpointAndColdMarkEndpointVerified(t *testing.T) {
 	}
 
 	storeCold, _ := NewStore(baseDir)
-	storeCold.MarkEndpointVerified("HTTPS://api.acme.example/api/v1/users?org=99")
+	if err := storeCold.MarkEndpointVerified("HTTPS://api.acme.example/api/v1/users?org=99"); err != nil {
+		t.Fatalf("cold MarkEndpointVerified failed: %v", err)
+	}
 	pm, err := storeCold.LoadExisting("", "explicit-acme")
 	if err != nil || len(pm.Findings) != 1 || !pm.Findings[0].Verified {
 		t.Fatalf("expected cold MarkEndpointVerified to upgrade explicit-project finding to Verified=true, got %+v (err=%v)", pm.Findings, err)
+	}
+
+	// 4. MarkEndpointVerified surfaces persistence errors and rolls back in-memory Verified state when disk write fails.
+	errDir := t.TempDir()
+	errStore, _ := NewStore(errDir)
+	_, _ = errStore.Record(RecordInput{
+		TargetURL: "https://failwrite.example.com",
+		Endpoint:  "/api/v1/secret",
+		Severity:  "medium",
+		Category:  "token_leak",
+		Summary:   "unverified token",
+	})
+	pmBefore, _ := errStore.LoadExisting("https://failwrite.example.com", "")
+	// Replace CONTEXT.md with a non-empty directory so atomic os.Rename fails!
+	_ = os.Remove(filepath.Join(pmBefore.ProjectDir, "CONTEXT.md"))
+	_ = os.MkdirAll(filepath.Join(pmBefore.ProjectDir, "CONTEXT.md", "blocker"), 0o700)
+	if err := errStore.MarkEndpointVerified("https://failwrite.example.com/api/v1/secret"); err == nil || errStore.LastPersistError() == nil {
+		t.Fatalf("expected MarkEndpointVerified to return error and record LastPersistError when disk write fails")
+	}
+	pmRolledBack, _ := errStore.LoadExisting("https://failwrite.example.com", "")
+	if pmRolledBack.Findings[0].Verified {
+		t.Fatalf("expected in-memory Verified rolled back when persistence fails, got %+v", pmRolledBack.Findings[0])
 	}
 }
 

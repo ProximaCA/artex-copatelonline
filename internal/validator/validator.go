@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net"
 	"net/url"
 	"regexp"
 	"slices"
@@ -410,9 +411,13 @@ func isErrorOnlyJSON(body string) bool {
 	if err := json.Unmarshal([]byte(body), &obj); err != nil {
 		return false
 	}
-	if dataVal, hasData := obj["data"]; hasData && dataVal != nil {
+	if dataVal, hasData := obj["data"]; hasData && hasNonEmptyJSONValue(dataVal) {
 		return false
 	}
+	return hasJSONErrorField(obj)
+}
+
+func hasJSONErrorField(obj map[string]any) bool {
 	if errVal, ok := obj["error"]; ok && errVal != nil && errVal != "" && errVal != false {
 		return true
 	}
@@ -422,6 +427,39 @@ func isErrorOnlyJSON(body string) bool {
 		}
 	}
 	return false
+}
+
+func hasNonEmptyJSONValue(v any) bool {
+	if v == nil {
+		return false
+	}
+	switch typed := v.(type) {
+	case string:
+		return strings.TrimSpace(typed) != ""
+	case float64:
+		return typed != 0
+	case bool:
+		return typed
+	case []any:
+		for _, elem := range typed {
+			if hasNonEmptyJSONValue(elem) {
+				return true
+			}
+		}
+		return false
+	case map[string]any:
+		for mk, mv := range typed {
+			if mk == "__typename" {
+				continue
+			}
+			if hasNonEmptyJSONValue(mv) {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
 }
 
 func isValidNonErrorJSONObject(body string) bool {
@@ -463,7 +501,7 @@ func verifyStructuredProofs(ev EvidenceBundle, targetClean, methodClean, reqClea
 	}
 
 	// 4. Credentialed untrusted CORS origin reflection.
-	if isCredentialedCORSReflection(ev.ResponseHeader, reqClean, targetClean) {
+	if isCredentialedCORSReflection(methodClean, ev.ResponseHeader, reqClean, targetClean, bodyRaw) {
 		out = append(out, "cors_credentialed_reflection")
 	}
 
@@ -585,7 +623,15 @@ func isK8sSecretPayload(bodyRaw, reqLower string) bool {
 	return false
 }
 
-func isCredentialedCORSReflection(headers map[string]string, reqClean, targetClean string) bool {
+func isCredentialedCORSReflection(methodClean string, headers map[string]string, reqClean, targetClean, bodyRaw string) bool {
+	upperMethod := strings.ToUpper(strings.TrimSpace(methodClean))
+	if upperMethod == "OPTIONS" || upperMethod == "HEAD" || strings.TrimSpace(bodyRaw) == "" {
+		return false
+	}
+	upperReq := strings.ToUpper(strings.TrimSpace(reqClean))
+	if strings.HasPrefix(upperReq, "OPTIONS ") || strings.HasPrefix(upperReq, "HEAD ") {
+		return false
+	}
 	if !strings.EqualFold(headerValueCI(headers, "access-control-allow-credentials"), "true") {
 		return false
 	}
@@ -601,7 +647,7 @@ func isCredentialedCORSReflection(headers map[string]string, reqClean, targetCle
 		return true
 	}
 	origURL, err := url.Parse(acao)
-	if err != nil || origURL.Hostname() == "" {
+	if err != nil || origURL.Hostname() == "" || (origURL.Scheme != "http" && origURL.Scheme != "https") {
 		return false
 	}
 	targetRaw := targetClean
@@ -612,7 +658,49 @@ func isCredentialedCORSReflection(headers map[string]string, reqClean, targetCle
 	if err != nil || targetParsed.Hostname() == "" {
 		return false
 	}
-	return !strings.EqualFold(origURL.Hostname(), targetParsed.Hostname())
+	return !sameRegistrableDomain(origURL.Hostname(), targetParsed.Hostname())
+}
+
+func sameRegistrableDomain(hostA, hostB string) bool {
+	a := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(hostA)), ".")
+	b := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(hostB)), ".")
+	if a == "" || b == "" {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	if net.ParseIP(a) != nil || net.ParseIP(b) != nil {
+		return false
+	}
+	regA := registrableDomain(a)
+	regB := registrableDomain(b)
+	return regA != "" && regA == regB
+}
+
+func registrableDomain(host string) string {
+	parts := strings.Split(host, ".")
+	if len(parts) < 2 {
+		return ""
+	}
+	multiPartSuffixes := map[string]bool{
+		"co.uk": true, "org.uk": true, "gov.uk": true, "ac.uk": true,
+		"com.au": true, "net.au": true, "org.au": true,
+		"co.jp": true, "ne.jp": true, "or.jp": true,
+		"com.br": true, "com.cn": true, "co.in": true, "co.nz": true, "co.za": true,
+		"com.mx": true, "com.sg": true, "com.hk": true, "com.tw": true, "co.kr": true,
+		"github.io": true, "vercel.app": true, "netlify.app": true, "pages.dev": true,
+		"workers.dev": true, "herokuapp.com": true, "onrender.com": true, "fly.dev": true,
+		"appspot.com": true, "cloudfront.net": true, "azurewebsites.net": true, "run.app": true,
+	}
+	tail2 := parts[len(parts)-2] + "." + parts[len(parts)-1]
+	if multiPartSuffixes[tail2] {
+		if len(parts) < 3 {
+			return ""
+		}
+		return parts[len(parts)-3] + "." + tail2
+	}
+	return tail2
 }
 
 func extractRequestHeader(reqRaw, headerName string) string {
@@ -776,18 +864,20 @@ func isSubstantiveResourceJSON(bodyRaw string) bool {
 		return false
 	}
 	var obj map[string]any
-	if json.Unmarshal([]byte(bodyRaw), &obj) != nil || len(obj) == 0 {
+	if json.Unmarshal([]byte(bodyRaw), &obj) != nil || len(obj) == 0 || hasJSONErrorField(obj) {
 		return false
 	}
 	benignOnly := map[string]bool{
 		"status": true, "ok": true, "healthy": true, "health": true,
 		"version": true, "ping": true, "pong": true, "message": true, "timestamp": true,
+		"total": true, "count": true, "page": true, "per_page": true,
+		"limit": true, "offset": true, "has_more": true, "next_cursor": true, "next_page_token": true,
 	}
 	for k, v := range obj {
 		if benignOnly[strings.ToLower(strings.TrimSpace(k))] {
 			continue
 		}
-		if v != nil && v != "" && v != false {
+		if hasNonEmptyJSONValue(v) {
 			return true
 		}
 	}
@@ -804,11 +894,6 @@ func hasCrossTenantDifferentialLeak(bodyRaw, baseRaw, reqLower string) bool {
 	}
 	probeFlat := flattenJSONScalars(probeObj)
 	baseFlat := flattenJSONScalars(baseObj)
-	sensitiveKeys := []string{
-		"email", "ssn", "iban", "balance", "secret", "api_key", "apikey",
-		"private_key", "account_id", "account_number", "tenant_id", "owner_id",
-		"card", "salary", "tax_id", "phone", "token",
-	}
 	diffSensitive := 0
 	for k, pv := range probeFlat {
 		if pv == "" || strings.Contains(reqLower, strings.ToLower(pv)) {
@@ -817,11 +902,83 @@ func hasCrossTenantDifferentialLeak(bodyRaw, baseRaw, reqLower string) bool {
 		if bv, ok := baseFlat[k]; ok && bv == pv {
 			continue
 		}
-		if hasAnyToken(tokenizeAlphaNum(k), sensitiveKeys) {
+		if isSensitiveJSONKey(k) {
 			diffSensitive++
 		}
 	}
 	return diffSensitive > 0
+}
+
+func isSensitiveJSONKey(flatPath string) bool {
+	leaf := flatPath
+	if idx := strings.LastIndexByte(leaf, '.'); idx >= 0 {
+		leaf = leaf[idx+1:]
+	}
+	if idx := strings.IndexByte(leaf, '['); idx >= 0 {
+		leaf = leaf[:idx]
+	}
+	norm := normalizeSnakeKey(leaf)
+	if norm == "" {
+		return false
+	}
+	benignTokenKeys := map[string]bool{
+		"page_token": true, "next_page_token": true, "prev_page_token": true,
+		"cursor_token": true, "continuation_token": true, "sync_token": true,
+		"csrf_token": true, "xsrf_token": true,
+	}
+	if benignTokenKeys[norm] || strings.HasSuffix(norm, "_page_token") {
+		return false
+	}
+	exactSensitive := map[string]bool{
+		"email": true, "ssn": true, "iban": true, "balance": true,
+		"secret": true, "api_key": true, "apikey": true, "private_key": true,
+		"account_id": true, "account_number": true, "tenant_id": true, "owner_id": true,
+		"card": true, "salary": true, "tax_id": true, "phone": true, "token": true,
+	}
+	if exactSensitive[norm] {
+		return true
+	}
+	for _, suffix := range []string{
+		"_email", "_ssn", "_iban", "_balance", "_secret", "_api_key",
+		"_private_key", "_account_id", "_account_number", "_tenant_id", "_owner_id",
+		"_tax_id", "_phone", "_salary", "_token",
+	} {
+		if strings.HasSuffix(norm, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeSnakeKey(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	prevUnderscore := false
+	for i, r := range trimmed {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			if i > 0 && !prevUnderscore {
+				prev := trimmed[i-1]
+				if (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9') {
+					b.WriteByte('_')
+				}
+			}
+			b.WriteRune(r + ('a' - 'A'))
+			prevUnderscore = false
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+			b.WriteRune(r)
+			prevUnderscore = false
+		case r == '_' || r == '-':
+			if !prevUnderscore && b.Len() > 0 {
+				b.WriteByte('_')
+				prevUnderscore = true
+			}
+		}
+	}
+	return strings.Trim(b.String(), "_")
 }
 
 func flattenJSONScalars(obj map[string]any) map[string]string {

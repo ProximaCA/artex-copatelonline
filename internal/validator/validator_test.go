@@ -489,3 +489,97 @@ func TestEvaluateRejectsReflectedK8sRoleAndNegatedJWTDecoys(t *testing.T) {
 		t.Fatalf("expected non_admin / not-admin / view_root_dir JWT claims to be rejected")
 	}
 }
+
+func TestEvaluateBOLAUnderscoreKeysGraphQLErrorsAndFirstPartyCORS(t *testing.T) {
+	// 1. Underscore sensitiveKeys (owner_id, tenant_id, account_number) match BOLA without email/balance, while next_page_token / csrf_token do not.
+	if !Evaluate(EvidenceBundle{
+		TargetURL:    "https://api.example.com/api/v1/accounts/2002",
+		Layer:        planner.LayerBackend,
+		Method:       MethodLogicChain,
+		HTTPMethod:   "GET",
+		StatusCode:   200,
+		RequestRaw:   "GET /api/v1/accounts/2002 HTTP/1.1",
+		ResponseBody: `{"id":2002,"owner_id":"org-victim","tenant_id":"t-99","account_number":"ACCT-8888"}`,
+		Baseline: &ControlSample{
+			StatusCode:   200,
+			PrincipalID:  "org-self",
+			ResponseBody: `{"id":2001,"owner_id":"org-self","tenant_id":"t-01","account_number":"ACCT-1111"}`,
+		},
+	}).Accepted {
+		t.Fatalf("expected cross-tenant BOLA on owner_id/tenant_id/account_number to be accepted")
+	}
+	if Evaluate(EvidenceBundle{
+		TargetURL:    "https://api.example.com/api/v1/events",
+		HTTPMethod:   "GET",
+		StatusCode:   200,
+		RequestRaw:   "GET /api/v1/events?page=2 HTTP/1.1",
+		ResponseBody: `{"events":[{"id":1}],"next_page_token":"cursor-2","csrf_token":"csrf-b"}`,
+		Baseline: &ControlSample{
+			StatusCode:   200,
+			PrincipalID:  "org-self",
+			ResponseBody: `{"events":[{"id":1}],"next_page_token":"cursor-1","csrf_token":"csrf-a"}`,
+		},
+	}).Accepted {
+		t.Fatalf("expected next_page_token and csrf_token cursor diffs to be rejected")
+	}
+
+	// 2. GraphQL null-data error envelopes and empty list responses must not trigger 403->200 differential_authz_bypass.
+	for _, nonSubBody := range []string{
+		`{"data":{"viewer":null},"errors":[{"message":"Unauthorized"}]}`,
+		`{"items":[],"total":0}`,
+	} {
+		if Evaluate(EvidenceBundle{
+			TargetURL:    "https://api.example.com/graphql",
+			HTTPMethod:   "POST",
+			StatusCode:   200,
+			RequestRaw:   "POST /graphql HTTP/1.1\r\n\r\n{}",
+			ResponseBody: nonSubBody,
+			Baseline:     &ControlSample{StatusCode: 403, ResponseBody: `{"error":"forbidden"}`},
+		}).Accepted {
+			t.Fatalf("expected non-substantive/error body %s rejected with 403 baseline", nonSubBody)
+		}
+	}
+
+	// 3. First-party subdomain CORS and OPTIONS preflights are rejected; cross-tenant PaaS origins (github.io) are accepted.
+	for _, origin := range []string{"https://app.example.com", "https://example.com"} {
+		if Evaluate(EvidenceBundle{
+			TargetURL:    "https://api.example.com/v1/me",
+			HTTPMethod:   "GET",
+			StatusCode:   200,
+			RequestRaw:   "GET /v1/me HTTP/1.1\r\nOrigin: " + origin,
+			ResponseBody: `{"id":1}`,
+			ResponseHeader: map[string]string{
+				"Access-Control-Allow-Origin":      origin,
+				"Access-Control-Allow-Credentials": "true",
+			},
+		}).Accepted {
+			t.Fatalf("expected first-party subdomain CORS %s rejected", origin)
+		}
+	}
+	if Evaluate(EvidenceBundle{
+		TargetURL:    "https://api.example.com/v1/me",
+		HTTPMethod:   "OPTIONS",
+		StatusCode:   200,
+		RequestRaw:   "OPTIONS /v1/me HTTP/1.1\r\nOrigin: https://evil.attacker.test",
+		ResponseBody: `{"allow":"GET"}`,
+		ResponseHeader: map[string]string{
+			"Access-Control-Allow-Origin":      "https://evil.attacker.test",
+			"Access-Control-Allow-Credentials": "true",
+		},
+	}).Accepted {
+		t.Fatalf("expected OPTIONS CORS preflight rejected")
+	}
+	if !Evaluate(EvidenceBundle{
+		TargetURL:    "https://victim.github.io/api/secret",
+		HTTPMethod:   "GET",
+		StatusCode:   200,
+		RequestRaw:   "GET /api/secret HTTP/1.1\r\nOrigin: https://evil.github.io",
+		ResponseBody: `{"key":"k1"}`,
+		ResponseHeader: map[string]string{
+			"Access-Control-Allow-Origin":      "https://evil.github.io",
+			"Access-Control-Allow-Credentials": "true",
+		},
+	}).Accepted {
+		t.Fatalf("expected cross-tenant github.io CORS reflection accepted")
+	}
+}

@@ -386,8 +386,9 @@ func runHive(args []string, stdout, stderr io.Writer) error {
 	})
 
 	var (
-		pm  hive.ProjectMemory
-		err error
+		resolvedStore *hive.Store
+		pm            hive.ProjectMemory
+		err           error
 	)
 	if flagExplicit || envExplicit {
 		if strings.TrimSpace(*projectsDir) == "" {
@@ -396,12 +397,11 @@ func runHive(args []string, stdout, stderr io.Writer) error {
 		if info, statErr := os.Stat(*projectsDir); statErr != nil || !info.IsDir() {
 			return fmt.Errorf("project memory not found in %s", *projectsDir)
 		}
-		var store *hive.Store
-		store, err = hive.NewStore(*projectsDir)
+		resolvedStore, err = hive.NewStore(*projectsDir)
 		if err != nil {
 			return err
 		}
-		pm, err = store.LoadExisting(*target, *project)
+		pm, err = resolvedStore.LoadExisting(*target, *project)
 		if err != nil {
 			return err
 		}
@@ -418,6 +418,7 @@ func runHive(args []string, stdout, stderr io.Writer) error {
 			}
 			loaded, lErr := store.LoadExisting(*target, *project)
 			if lErr == nil {
+				resolvedStore = store
 				pm = loaded
 				found = true
 				break
@@ -432,7 +433,10 @@ func runHive(args []string, stdout, stderr io.Writer) error {
 	}
 
 	if *exportRCI {
-		bundle := hive.FormatRCIBundle(pm)
+		bundle, rciErr := resolvedStore.ExportRCIBundle(*target, *project)
+		if rciErr != nil {
+			return rciErr
+		}
 		if *asJSON {
 			enc := json.NewEncoder(stdout)
 			enc.SetIndent("", "  ")

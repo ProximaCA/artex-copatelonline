@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/cli"
+	"github.com/ProximaCA/artex-copatelonline/internal/hive"
 )
 
 func TestCLISubcommandsStatsAndValidationBounds(t *testing.T) {
@@ -219,5 +220,51 @@ func TestCLIValidateAcceptsJSONFlag(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), `"accepted": true`) {
 		t.Fatalf("expected accepted verdict JSON from copatel validate --json, got %s", out.String())
+	}
+}
+
+func TestCLIHiveRCIIncludesGlobalCheatsheetLessons(t *testing.T) {
+	projDir := t.TempDir()
+	store, err := hive.NewStore(projDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	for range 2 {
+		if _, err := store.RecordLesson(hive.LessonInput{
+			Scope:        "workflow",
+			Tool:         "copatel_rci_propose",
+			ErrorCode:    "PROJECT_NOT_FOUND",
+			Mistake:      "called before recording improvement signals",
+			CorrectUsage: "Record improvement signals before proposing RCI bundle.",
+		}); err != nil {
+			t.Fatalf("RecordLesson: %v", err)
+		}
+	}
+	_, _ = store.Record(hive.RecordInput{
+		Project:  "rci-cli-parity",
+		TaskMode: hive.ModeImprove,
+		Endpoint: "/internal/cli/cli.go",
+		Severity: "medium",
+		Category: "perf_bottleneck",
+		Summary:  "verified bottleneck 1",
+		Verified: true,
+	})
+	_, _ = store.Record(hive.RecordInput{
+		Project:  "rci-cli-parity",
+		TaskMode: hive.ModeImprove,
+		Endpoint: "/internal/hive/rci_bundle.go",
+		Severity: "medium",
+		Category: "domain_coupling",
+		Summary:  "verified coupling 2",
+		Verified: true,
+	})
+
+	var out, errBuf bytes.Buffer
+	if err := cli.Run([]string{"hive", "--project", "rci-cli-parity", "--projects-dir", projDir, "--rci"}, "v2.7.0", &out, &errBuf); err != nil {
+		t.Fatalf("copatel hive --rci failed: %v (stderr=%s)", err, errBuf.String())
+	}
+	got := out.String()
+	if !strings.Contains(got, "Recurring Agent Friction (Global Cheat-Sheet)") || !strings.Contains(got, "LSN-001") {
+		t.Fatalf("expected copatel hive --rci to include recurring global cheat-sheet lessons, got:\n%s", got)
 	}
 }

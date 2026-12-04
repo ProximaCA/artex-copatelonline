@@ -400,3 +400,92 @@ func TestAuthorizeWithContextClampsOverflowEVAndCost(t *testing.T) {
 		t.Fatalf("expected astronomical costUSD > maxBudgetUSD to reject as total_budget_exhausted, got %+v", decHugeCost)
 	}
 }
+
+func TestEvaluateRejectsReflectedK8sRoleAndNegatedJWTDecoys(t *testing.T) {
+	// 1. Reflected K8s Secret payload (admission dry-run or echo) must be rejected.
+	k8sSecret := `{"apiVersion":"v1","kind":"Secret","data":{"db_pass":"c2VjcmV0"}}`
+	if Evaluate(EvidenceBundle{
+		TargetURL:    "https://k8s.example.com/api/v1/namespaces/prod/secrets?dryRun=All",
+		HTTPMethod:   "POST",
+		StatusCode:   200,
+		RequestRaw:   "POST /api/v1/namespaces/prod/secrets?dryRun=All HTTP/1.1\r\n\r\n" + k8sSecret,
+		ResponseBody: k8sSecret,
+	}).Accepted {
+		t.Fatalf("expected reflected K8s Secret JSON to be rejected")
+	}
+	if Evaluate(EvidenceBundle{
+		TargetURL:    "https://api.example.com/wrap",
+		HTTPMethod:   "POST",
+		StatusCode:   200,
+		RequestRaw:   "POST /wrap HTTP/1.1\r\n\r\n{\"val\":\"c2VjcmV0\"}",
+		ResponseBody: k8sSecret,
+	}).Accepted {
+		t.Fatalf("expected K8s Secret wrapping client-supplied data value to be rejected")
+	}
+
+	// 2. Echoed "role":"admin" without Baseline or inside search filter must be rejected, while differential mass-assignment with Baseline passes.
+	if Evaluate(EvidenceBundle{
+		TargetURL:    "https://api.example.com/echo",
+		HTTPMethod:   "POST",
+		StatusCode:   200,
+		RequestRaw:   "POST /echo HTTP/1.1\r\n\r\n{\"role\": \"admin\"}",
+		ResponseBody: `{"role":"admin","echoed":true}`,
+	}).Accepted {
+		t.Fatalf("expected echoed role:admin without Baseline to be rejected")
+	}
+	if Evaluate(EvidenceBundle{
+		TargetURL:    "https://api.example.com/users/search",
+		HTTPMethod:   "POST",
+		StatusCode:   200,
+		RequestRaw:   "POST /users/search HTTP/1.1\r\n\r\n{\"filter\":{\"role\":\"admin\"}}",
+		ResponseBody: `{"filter":{"role":"admin"},"total":1}`,
+		Baseline:     &ControlSample{StatusCode: 200, ResponseBody: `{"filter":{"role":"user"},"total":5}`},
+	}).Accepted {
+		t.Fatalf("expected search filter echoing role:admin to be rejected")
+	}
+	if !Evaluate(EvidenceBundle{
+		TargetURL:    "https://api.example.com/api/v1/profile",
+		HTTPMethod:   "PATCH",
+		StatusCode:   200,
+		RequestRaw:   "PATCH /api/v1/profile HTTP/1.1\r\n\r\n{\"role\": \"admin\"}",
+		ResponseBody: `{"id":7,"email":"alice@corp.com","role":"admin"}`,
+		Baseline:     &ControlSample{StatusCode: 200, ResponseBody: `{"id":7,"email":"alice@corp.com","role":"user"}`},
+	}).Accepted {
+		t.Fatalf("expected differential mass-assignment with non-admin Baseline to be accepted")
+	}
+
+	// 3. JWT reflection via URL-encoded %2E, missing alg header, and negated claims ("non_admin", "not-admin", "view_root_dir") must be rejected.
+	validHdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	noAlgHdr := base64.RawURLEncoding.EncodeToString([]byte(`{"typ":"JWT"}`))
+	adminClaims := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"u-1","roles":["admin"]}`))
+	negatedClaims := base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"u-1","roles":["non_admin","not-admin"],"permissions":"view_root_dir"}`))
+
+	reflectedJWT := validHdr + "." + adminClaims + ".sig99999999"
+	if Evaluate(EvidenceBundle{
+		TargetURL:    "https://sso.example.com/callback",
+		HTTPMethod:   "GET",
+		StatusCode:   200,
+		RequestRaw:   "GET /callback?token=" + validHdr + "%2E" + adminClaims + "%2Esig99999999 HTTP/1.1",
+		ResponseBody: `{"token":"` + reflectedJWT + `"}`,
+	}).Accepted {
+		t.Fatalf("expected URL-encoded reflected JWT to be rejected")
+	}
+	if Evaluate(EvidenceBundle{
+		TargetURL:    "https://sso.example.com/token",
+		HTTPMethod:   "POST",
+		StatusCode:   200,
+		RequestRaw:   "POST /token HTTP/1.1",
+		ResponseBody: `{"token":"` + noAlgHdr + "." + adminClaims + `.sig99999999"}`,
+	}).Accepted {
+		t.Fatalf("expected token missing JWT alg header to be rejected")
+	}
+	if Evaluate(EvidenceBundle{
+		TargetURL:    "https://sso.example.com/token",
+		HTTPMethod:   "POST",
+		StatusCode:   200,
+		RequestRaw:   "POST /token HTTP/1.1",
+		ResponseBody: `{"token":"` + validHdr + "." + negatedClaims + `.sig99999999"}`,
+	}).Accepted {
+		t.Fatalf("expected non_admin / not-admin / view_root_dir JWT claims to be rejected")
+	}
+}

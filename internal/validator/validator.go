@@ -187,9 +187,10 @@ var weakBannerOnlyMarkers = []string{
 }
 
 var (
-	awsSTSKeyRe = regexp.MustCompile(`(?i)"AccessKeyId"\s*:\s*"((?:ASIA|AKIA)[A-Z0-9]{12,})"`)
-	awsSTSSecRe = regexp.MustCompile(`(?i)"SecretAccessKey"\s*:\s*"[^"\s]{16,}"`)
-	jwtTokenRe  = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)
+	awsSTSKeyRe     = regexp.MustCompile(`(?i)"AccessKeyId"\s*:\s*"((?:ASIA|AKIA)[A-Z0-9]{12,})"`)
+	awsSTSSecRe     = regexp.MustCompile(`(?i)"SecretAccessKey"\s*:\s*"[^"\s]{16,}"`)
+	jwtTokenRe      = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}`)
+	k8sSecretKindRe = regexp.MustCompile(`(?i)"kind"\s*:\s*"secret(?:list)?"`)
 )
 
 // Evaluate verifies raw HTTP evidence and computes asset-calibrated Expected Value (EV).
@@ -198,7 +199,6 @@ func Evaluate(ev EvidenceBundle) Verdict {
 	targetClean := strings.TrimSpace(ev.TargetURL)
 	methodClean := strings.TrimSpace(ev.HTTPMethod)
 	reqClean := strings.TrimSpace(ev.RequestRaw)
-	reqLower := strings.ToLower(reqClean)
 	bodyRaw := strings.TrimSpace(ev.ResponseBody)
 	bodyLower := strings.ToLower(bodyRaw)
 
@@ -227,14 +227,23 @@ func Evaluate(ev EvidenceBundle) Verdict {
 		}
 	}
 
+	reqUnescaped := reqClean
+	if unesc, err := url.QueryUnescape(reqClean); err == nil {
+		reqUnescaped = unesc
+	}
+	reqSearchLower := strings.ToLower(reqClean + "\n" + reqUnescaped)
+
 	var signals []string
 	for _, rule := range strongProofRules {
 		matched := rule.re.FindString(bodyRaw)
 		if matched == "" {
 			continue
 		}
-		if strings.Contains(reqLower, strings.ToLower(matched)) {
-			if !rule.allowInput || !isValidNonErrorJSONObject(bodyRaw) {
+		reflected := strings.Contains(reqSearchLower, strings.ToLower(matched)) ||
+			rule.re.MatchString(reqClean) ||
+			rule.re.MatchString(reqUnescaped)
+		if reflected {
+			if !rule.allowInput || !hasDifferentialMassAssignmentProof(ev, bodyRaw, rule.re) {
 				continue
 			}
 		}
@@ -244,11 +253,11 @@ func Evaluate(ev EvidenceBundle) Verdict {
 		kClean := strings.ToLower(strings.TrimSpace(k))
 		vClean := strings.TrimSpace(v)
 		if (kClean == "x-proof-verified" && strings.EqualFold(vClean, "true")) ||
-			(kClean == "x-internal-secret" && len(vClean) >= 4 && !strings.Contains(reqLower, strings.ToLower(vClean))) {
+			(kClean == "x-internal-secret" && len(vClean) >= 4 && !strings.Contains(reqSearchLower, strings.ToLower(vClean))) {
 			signals = append(signals, kClean)
 		}
 	}
-	for _, sig := range verifyStructuredProofs(ev, targetClean, methodClean, reqClean, reqLower, bodyRaw) {
+	for _, sig := range verifyStructuredProofs(ev, targetClean, methodClean, reqClean, reqSearchLower, bodyRaw) {
 		if !slices.Contains(signals, sig) {
 			signals = append(signals, sig)
 		}
@@ -492,8 +501,48 @@ func headerValueCI(headers map[string]string, targetKey string) string {
 	return ""
 }
 
+func hasDifferentialMassAssignmentProof(ev EvidenceBundle, bodyRaw string, re *regexp.Regexp) bool {
+	if ev.Baseline == nil || !isSubstantiveResourceJSON(bodyRaw) || !hasAdminClaimInResourceJSON(bodyRaw) {
+		return false
+	}
+	baseStatus := ev.Baseline.StatusCode
+	baseBody := strings.TrimSpace(ev.Baseline.ResponseBody)
+	if baseStatus == 401 || baseStatus == 403 {
+		return !re.MatchString(baseBody)
+	}
+	if baseStatus >= 200 && baseStatus < 300 && isValidNonErrorJSONObject(baseBody) {
+		return !re.MatchString(baseBody)
+	}
+	return false
+}
+
+func hasAdminClaimInResourceJSON(bodyRaw string) bool {
+	var obj map[string]any
+	if json.Unmarshal([]byte(bodyRaw), &obj) != nil {
+		return false
+	}
+	checkMap := func(m map[string]any) bool {
+		if role, ok := m["role"].(string); ok && strings.EqualFold(strings.TrimSpace(role), "admin") {
+			return true
+		}
+		if isAdmin, ok := m["is_admin"].(bool); ok && isAdmin {
+			return true
+		}
+		return false
+	}
+	if checkMap(obj) {
+		return true
+	}
+	for _, container := range []string{"data", "user", "account", "profile", "member", "result"} {
+		if sub, ok := obj[container].(map[string]any); ok && checkMap(sub) {
+			return true
+		}
+	}
+	return false
+}
+
 func isK8sSecretPayload(bodyRaw, reqLower string) bool {
-	if !strings.HasPrefix(bodyRaw, "{") || strings.Contains(reqLower, `"secretlist"`) {
+	if !strings.HasPrefix(bodyRaw, "{") || strings.Contains(reqLower, `"secretlist"`) || k8sSecretKindRe.MatchString(reqLower) {
 		return false
 	}
 	var obj map[string]any
@@ -505,10 +554,21 @@ func isK8sSecretPayload(bodyRaw, reqLower string) bool {
 	if apiVer == "" {
 		return false
 	}
+	hasUnreflectedSecret := func(dm map[string]any) bool {
+		for _, rawV := range dm {
+			if s, ok := rawV.(string); ok {
+				trimmed := strings.TrimSpace(s)
+				if len(trimmed) >= 4 && !strings.Contains(reqLower, strings.ToLower(trimmed)) {
+					return true
+				}
+			}
+		}
+		return false
+	}
 	switch kind {
 	case "Secret":
 		dataMap, ok := obj["data"].(map[string]any)
-		return ok && len(dataMap) > 0
+		return ok && hasUnreflectedSecret(dataMap)
 	case "SecretList":
 		items, ok := obj["items"].([]any)
 		if !ok || len(items) == 0 {
@@ -516,7 +576,7 @@ func isK8sSecretPayload(bodyRaw, reqLower string) bool {
 		}
 		for _, it := range items {
 			if m, isMap := it.(map[string]any); isMap {
-				if d, hasD := m["data"].(map[string]any); hasD && len(d) > 0 {
+				if d, hasD := m["data"].(map[string]any); hasD && hasUnreflectedSecret(d) {
 					return true
 				}
 			}
@@ -567,6 +627,10 @@ func extractRequestHeader(reqRaw, headerName string) string {
 }
 
 func hasServerMintedAdminJWT(headers map[string]string, reqClean, bodyRaw string) bool {
+	reqUnescaped := reqClean
+	if unesc, err := url.QueryUnescape(reqClean); err == nil {
+		reqUnescaped = unesc
+	}
 	candidates := jwtTokenRe.FindAllString(bodyRaw, 8)
 	for _, k := range []string{"set-cookie", "x-auth-token", "authorization"} {
 		if hv := headerValueCI(headers, k); hv != "" {
@@ -574,11 +638,21 @@ func hasServerMintedAdminJWT(headers map[string]string, reqClean, bodyRaw string
 		}
 	}
 	for _, tok := range candidates {
-		if strings.Contains(reqClean, tok) {
-			continue
-		}
 		parts := strings.Split(tok, ".")
 		if len(parts) != 3 {
+			continue
+		}
+		if strings.Contains(reqClean, tok) || strings.Contains(reqClean, parts[1]) ||
+			strings.Contains(reqUnescaped, tok) || strings.Contains(reqUnescaped, parts[1]) {
+			continue
+		}
+		hdrBytes, hErr := base64.RawURLEncoding.DecodeString(parts[0])
+		var hdrMap map[string]any
+		if hErr != nil || json.Unmarshal(hdrBytes, &hdrMap) != nil {
+			continue
+		}
+		algStr, _ := hdrMap["alg"].(string)
+		if strings.TrimSpace(algStr) == "" {
 			continue
 		}
 		payloadBytes, err := base64.RawURLEncoding.DecodeString(parts[1])
@@ -603,11 +677,8 @@ func hasElevatedJWTClaims(claims map[string]any) bool {
 	if b, ok := claims["admin"].(bool); ok && b {
 		return true
 	}
-	if role, ok := claims["role"].(string); ok {
-		switch strings.ToLower(strings.TrimSpace(role)) {
-		case "admin", "superuser", "owner", "root":
-			return true
-		}
+	if role, ok := claims["role"].(string); ok && isElevatedClaimItem(role) {
+		return true
 	}
 	for _, key := range []string{"scope", "scopes", "permissions", "groups", "roles"} {
 		val, exists := claims[key]
@@ -616,16 +687,62 @@ func hasElevatedJWTClaims(claims map[string]any) bool {
 		}
 		switch typed := val.(type) {
 		case string:
-			toks := tokenizeAlphaNum(typed)
-			if hasAnyToken(toks, []string{"admin", "superuser", "root"}) {
-				return true
-			}
-		case []any:
-			for _, elem := range typed {
-				if s, ok := elem.(string); ok && hasAnyToken(tokenizeAlphaNum(s), []string{"admin", "superuser", "root"}) {
+			for _, item := range splitClaimItems(typed) {
+				if isElevatedClaimItem(item) {
 					return true
 				}
 			}
+		case []any:
+			for _, elem := range typed {
+				if s, ok := elem.(string); ok {
+					for _, item := range splitClaimItems(s) {
+						if isElevatedClaimItem(item) {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func splitClaimItems(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool {
+		return r == ' ' || r == '\t' || r == '\n' || r == '\r' || r == ',' || r == ';'
+	})
+}
+
+func isElevatedClaimItem(raw string) bool {
+	item := strings.ToLower(strings.TrimSpace(raw))
+	if item == "" {
+		return false
+	}
+	switch item {
+	case "admin", "superuser", "super_admin", "super-admin", "cluster_admin", "cluster-admin", "sysadmin", "system:masters", "owner", "root":
+		return true
+	}
+	segments := strings.FieldsFunc(item, func(r rune) bool {
+		return r == ':' || r == '/'
+	})
+	if len(segments) <= 1 {
+		return false
+	}
+	for _, seg := range segments {
+		switch seg {
+		case "no", "not", "non", "false", "none", "0", "deny":
+			return false
+		}
+		if strings.HasPrefix(seg, "non_") || strings.HasPrefix(seg, "non-") ||
+			strings.HasPrefix(seg, "not_") || strings.HasPrefix(seg, "not-") ||
+			strings.HasPrefix(seg, "no_") || strings.HasPrefix(seg, "no-") {
+			return false
+		}
+	}
+	for _, seg := range segments {
+		switch seg {
+		case "admin", "superuser", "super_admin", "super-admin", "cluster_admin", "cluster-admin", "sysadmin", "root":
+			return true
 		}
 	}
 	return false

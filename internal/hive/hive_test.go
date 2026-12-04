@@ -218,3 +218,93 @@ func TestPersistentProjectMemoryChainSynthesisFinishGateAndBarBrainstorm(t *test
 		t.Fatalf("expected CanStop=true after resolving all chains and leads, got %+v (err=%v)", gateClean, err)
 	}
 }
+
+func TestAffinityChainSynthesisDedupAndVerifiedPheromone(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	target := "https://enterprise.corp.example.com"
+
+	// Real verified service clues interleaved with unverified /docs and /static noise + duplicate scout report.
+	_, _ = store.Record(RecordInput{TargetURL: target, Endpoint: "/api/v1/billing/debug", Severity: "low", Category: "config_exposure", Summary: "Billing tenant header", Verified: false})
+	store.MarkEndpointVerified(target + "/api/v1/billing/debug")
+
+	_, _ = store.Record(RecordInput{TargetURL: target, Endpoint: "/api/v1/orders/webhook", Severity: "low", Category: "webhook_callback", Summary: "Orders callback URL", Verified: true})
+	_, _ = store.Record(RecordInput{TargetURL: target, Endpoint: "/docs/v1/changelog", Severity: "low", Category: "config_exposure", Summary: "Public docs build tag", Verified: false})
+	_, _ = store.Record(RecordInput{TargetURL: target, Endpoint: "/static/js/flags", Severity: "low", Category: "route_disclosure", Summary: "Frontend static flags", Verified: false})
+
+	firstMed, _ := store.Record(RecordInput{TargetURL: target, Endpoint: "/api/v1/billing/invoices", Severity: "medium", Category: "idor_read", Summary: "Cross-org invoice read", Verified: true})
+	dupMed, _ := store.Record(RecordInput{TargetURL: target, Endpoint: "/api/v1/billing/invoices", Severity: "medium", Category: "idor_read", Summary: "Duplicate scout report", Verified: true})
+	if firstMed.RecordedFinding.ID != dupMed.RecordedFinding.ID {
+		t.Fatalf("expected duplicate (endpoint, category) report to deduplicate to %s, got %s", firstMed.RecordedFinding.ID, dupMed.RecordedFinding.ID)
+	}
+	_, _ = store.Record(RecordInput{TargetURL: target, Endpoint: "/api/v1/orders/export", Severity: "medium", Category: "auth_weakness", Summary: "Orders export weak ACL", Verified: true})
+
+	pm, _ := store.LoadOrInit(target, "")
+	for _, ch := range pm.Chains {
+		for _, fid := range ch.SourceFindings {
+			for _, f := range pm.Findings {
+				if f.ID == fid && (strings.HasPrefix(f.Endpoint, "/docs/") || strings.HasPrefix(f.Endpoint, "/static/")) {
+					t.Fatalf("expected unverified /docs and /static noise to be excluded from critical chains, got %+v", ch)
+				}
+			}
+		}
+	}
+
+	hasV2Invoices := false
+	for _, ld := range pm.OpenLeads {
+		if ld.SuggestedPath == "/api/v2/billing/invoices" {
+			hasV2Invoices = true
+			break
+		}
+	}
+	if !hasV2Invoices {
+		t.Fatalf("expected /api/v2/billing/invoices version sibling lead even after earlier /v1 routes, got %+v", pm.OpenLeads)
+	}
+
+	brief := store.BriefForLaunch(target, "", 10)
+	if len(brief.KnownRoutes) < 6 {
+		t.Fatalf("expected KnownRoutes populated in ProjectBrief to prevent blind Pass-2 rescans, got %+v", brief.KnownRoutes)
+	}
+
+	// Overconfident scout citing unverified /docs + /static rumors must lose to Alchemist citing verified /billing proofs.
+	bar, _ := store.Brainstorm(BrainstormInput{TargetURL: target, Action: "open", Participants: 10, SharedTask: true})
+	_, _ = store.Brainstorm(BrainstormInput{
+		TargetURL: target, Action: "propose", BarID: bar.ID, AgentID: "noisy-scout", Role: RoleScout,
+		Hypothesis: "Inspect static docs", FindingIDs: []string{"F-003", "F-004"}, Confidence: 0.92, EstimatedEVUSD: 300000,
+	})
+	_, _ = store.Brainstorm(BrainstormInput{
+		TargetURL: target, Action: "propose", BarID: bar.ID, AgentID: "alchemist-7", Role: RoleAlchemist,
+		Hypothesis: "Billing config + invoice IDOR chain", FindingIDs: []string{"F-001", "F-005"}, Confidence: 0.80, EstimatedEVUSD: 300000,
+	})
+	conv, _ := store.Brainstorm(BrainstormInput{TargetURL: target, Action: "converge", BarID: bar.ID})
+	if conv.Consensus == nil || conv.Consensus.WinningAgentID != "alchemist-7" {
+		t.Fatalf("expected verified Alchemist chain to beat overconfident unverified rumor, got %+v", conv.Consensus)
+	}
+}
+
+func BenchmarkConcurrentColonyRecordAndBrainstorm(b *testing.B) {
+	store, err := NewStore(b.TempDir())
+	if err != nil {
+		b.Fatalf("NewStore: %v", err)
+	}
+	target := "https://bench.corp.example.com"
+	_, _ = store.Brainstorm(BrainstormInput{TargetURL: target, Action: "open", Participants: 16, SharedTask: true})
+
+	b.ResetTimer()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			i++
+			_, _ = store.Record(RecordInput{
+				TargetURL: target,
+				Endpoint:  "/api/v1/svc/item",
+				Severity:  "low",
+				Category:  "config_exposure",
+				Summary:   "benchmark signal",
+				Verified:  true,
+			})
+		}
+	})
+}

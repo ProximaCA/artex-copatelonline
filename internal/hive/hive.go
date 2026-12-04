@@ -192,6 +192,7 @@ type ProjectBrief struct {
 	ProjectSlug        string        `json:"project_slug"`
 	ProjectDir         string        `json:"project_dir,omitempty"`
 	Stats              ProjectStats  `json:"stats"`
+	KnownRoutes        []string      `json:"known_routes,omitempty"`
 	TopPendingChains   []string      `json:"top_pending_chains,omitempty"`
 	TopPendingLeads    []string      `json:"top_pending_leads,omitempty"`
 	LatestConsensus    string        `json:"latest_consensus,omitempty"`
@@ -477,12 +478,18 @@ func (s *Store) LoadOrInit(targetURL, explicitProject string) (ProjectMemory, er
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	slug := SlugifyTarget(targetURL, explicitProject)
+	_, existedInMem := s.projects[slug]
 	pm, err := s.getOrLoadLocked(targetURL, explicitProject)
 	if err != nil {
 		return ProjectMemory{}, err
 	}
-	if err := s.persistLocked(pm); err != nil {
-		return ProjectMemory{}, err
+	if !existedInMem && s.baseDir != "" && pm.ProjectDir != "" {
+		if _, statErr := os.Stat(filepath.Join(pm.ProjectDir, "memory.json")); os.IsNotExist(statErr) {
+			if err := s.persistLocked(pm); err != nil {
+				return ProjectMemory{}, err
+			}
+		}
 	}
 	return cloneProjectMemory(pm), nil
 }
@@ -495,10 +502,15 @@ func (s *Store) BriefForLaunch(targetURL, explicitProject string, workerCount in
 		return ProjectBrief{ProjectSlug: slug}
 	}
 	roster := AssignColonyRoles(workerCount)
+	routes := pm.KnownRoutes
+	if len(routes) > 64 {
+		routes = routes[len(routes)-64:]
+	}
 	brief := ProjectBrief{
 		ProjectSlug:  pm.ProjectSlug,
 		ProjectDir:   pm.ProjectDir,
 		Stats:        pm.Stats,
+		KnownRoutes:  slices.Clone(routes),
 		ColonyRoster: SummarizeRoles(roster),
 	}
 	for _, c := range pm.Chains {
@@ -531,22 +543,27 @@ func (s *Store) Record(in RecordInput) (RecordResult, error) {
 		return RecordResult{}, err
 	}
 	nowUTC := time.Now().UTC().Format(time.RFC3339)
-	pm.UpdatedUTC = nowUTC
 
 	var res RecordResult
 	res.ProjectSlug = pm.ProjectSlug
 	res.ProjectDir = pm.ProjectDir
+	dirty := false
 
 	cleanEndpoint := normalizeEndpoint(in.Endpoint, in.TargetURL)
 	if cleanEndpoint != "" {
-		addRouteIfMissing(pm, cleanEndpoint)
-		markMatchingLeadsVisited(pm, cleanEndpoint)
+		if addRouteIfMissing(pm, cleanEndpoint) {
+			dirty = true
+		}
+		if markMatchingLeadsVisited(pm, cleanEndpoint) {
+			dirty = true
+		}
 	}
 
 	if resID := strings.TrimSpace(in.ResolveID); resID != "" {
 		status := normalizeResolution(in.Resolution)
 		if resolveItem(pm, resID, status) {
 			res.ResolvedItemID = resID
+			dirty = true
 		}
 	}
 
@@ -558,39 +575,99 @@ func (s *Store) Record(in RecordInput) (RecordResult, error) {
 		}
 		cat := inferCategory(in.Category, cleanSummary, cleanEndpoint)
 		layer := normalizeLayer(in.Layer, cleanEndpoint, cat)
-		sig := FindingSignal{
-			ID:         fmt.Sprintf("F-%03d", len(pm.Findings)+1),
-			Severity:   cleanSev,
-			Category:   cat,
-			Layer:      layer,
-			Endpoint:   cleanEndpoint,
-			Summary:    cleanSummary,
-			AgentID:    truncateUTF8(in.AgentID, 64),
-			Verified:   in.Verified,
-			Expanded:   cleanSev != "medium",
-			CreatedUTC: nowUTC,
-		}
-		markPriorMediumsExpandedIfRelated(pm, sig)
-		if len(pm.Findings) < maxProjectFindings {
-			pm.Findings = append(pm.Findings, sig)
-		}
-		res.RecordedFinding = &sig
 
-		if cleanEndpoint != "" {
-			res.NewLeads = append(res.NewLeads, deriveSiblingLeads(pm, cleanEndpoint, sig.ID, nowUTC)...)
+		if dupIdx := findDuplicateFindingIndex(pm, cleanEndpoint, cat, cleanSummary); dupIdx >= 0 {
+			existing := &pm.Findings[dupIdx]
+			upgraded := false
+			if in.Verified && !existing.Verified {
+				existing.Verified = true
+				upgraded = true
+			}
+			if severityRank(cleanSev) > severityRank(existing.Severity) {
+				existing.Severity = cleanSev
+				if cleanSev == "medium" {
+					existing.Expanded = false
+				}
+				upgraded = true
+			}
+			cp := *existing
+			res.RecordedFinding = &cp
+			if upgraded {
+				dirty = true
+				res.NewChains = append(res.NewChains, synthesizeChains(pm, nowUTC)...)
+			}
+		} else {
+			sig := FindingSignal{
+				ID:         fmt.Sprintf("F-%03d", len(pm.Findings)+1),
+				Severity:   cleanSev,
+				Category:   cat,
+				Layer:      layer,
+				Endpoint:   cleanEndpoint,
+				Summary:    cleanSummary,
+				AgentID:    truncateUTF8(in.AgentID, 64),
+				Verified:   in.Verified,
+				Expanded:   cleanSev != "medium",
+				CreatedUTC: nowUTC,
+			}
+			markPriorMediumsExpandedIfRelated(pm, sig)
+			if len(pm.Findings) < maxProjectFindings {
+				pm.Findings = append(pm.Findings, sig)
+			}
+			res.RecordedFinding = &sig
+			dirty = true
+
+			if cleanEndpoint != "" {
+				res.NewLeads = append(res.NewLeads, deriveSiblingLeads(pm, cleanEndpoint, sig.ID, nowUTC)...)
+			}
+			res.NewChains = append(res.NewChains, synthesizeChains(pm, nowUTC)...)
 		}
-		res.NewChains = append(res.NewChains, synthesizeChains(pm, nowUTC)...)
-	} else if cleanEndpoint != "" {
+	} else if cleanEndpoint != "" && dirty {
 		res.NewLeads = append(res.NewLeads, deriveSiblingLeads(pm, cleanEndpoint, "", nowUTC)...)
 	}
 
-	recomputeStats(pm)
-	if err := s.persistLocked(pm); err != nil {
-		return RecordResult{}, err
+	if dirty {
+		pm.UpdatedUTC = nowUTC
+		recomputeStats(pm)
+		if err := s.persistLocked(pm); err != nil {
+			return RecordResult{}, err
+		}
 	}
 	res.Stats = pm.Stats
 	res.NextDirectives = computeDirectives(pm)
 	return res, nil
+}
+
+// MarkEndpointVerified upgrades matching findings on an active project's endpoint to Verified=true after copatel_validate accepts HTTP proof.
+func (s *Store) MarkEndpointVerified(targetURL string) {
+	if s == nil || strings.TrimSpace(targetURL) == "" {
+		return
+	}
+	slug := SlugifyTarget(targetURL, "")
+	ep := normalizeEndpoint("", targetURL)
+	if ep == "" {
+		return
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pm, ok := s.projects[slug]
+	if !ok {
+		return
+	}
+	changed := false
+	for i := range pm.Findings {
+		if pm.Findings[i].Endpoint == ep && !pm.Findings[i].Verified {
+			pm.Findings[i].Verified = true
+			changed = true
+		}
+	}
+	if changed {
+		nowUTC := time.Now().UTC().Format(time.RFC3339)
+		pm.UpdatedUTC = nowUTC
+		synthesizeChains(pm, nowUTC)
+		recomputeStats(pm)
+		_ = s.persistLocked(pm)
+	}
 }
 
 // EvaluateFinishGate checks whether an agent/swarm may stop or must keep investigating unchained mediums and sibling leads.
@@ -1025,6 +1102,9 @@ func synthesizeChains(pm *ProjectMemory, nowUTC string) []ChainCandidate {
 	layerSet := make(map[string]string)
 
 	for _, f := range pm.Findings {
+		if isLowStaticNoise(f) {
+			continue
+		}
 		sev := f.Severity
 		if sev == "medium" {
 			mediums = append(mediums, f)
@@ -1059,7 +1139,7 @@ func synthesizeChains(pm *ProjectMemory, nowUTC string) []ChainCandidate {
 			return
 		}
 		for _, existing := range pm.Chains {
-			if existing.Rule == rule && slices.Equal(existing.SourceFindings, sorted) {
+			if slices.Equal(existing.SourceFindings, sorted) {
 				return
 			}
 		}
@@ -1071,7 +1151,7 @@ func synthesizeChains(pm *ProjectMemory, nowUTC string) []ChainCandidate {
 			RecommendedW2:  "M3_LOGIC_CHAIN",
 			SourceFindings: sorted,
 			Hypothesis:     hypothesis,
-			PriorityScore:  score,
+			PriorityScore:  round3(score),
 			Status:         "pending",
 			CreatedUTC:     nowUTC,
 		}
@@ -1079,57 +1159,75 @@ func synthesizeChains(pm *ProjectMemory, nowUTC string) []ChainCandidate {
 		added = append(added, cand)
 	}
 
-	if len(disclosures) > 0 && len(accessWeaknesses) > 0 {
-		d := disclosures[len(disclosures)-1]
-		a := accessWeaknesses[len(accessWeaknesses)-1]
-		tryAdd(
-			"disclosure_plus_access_pivot",
-			"Disclosure-to-Access Escalation Chain",
-			fmt.Sprintf("Correlate metadata/config signal (%s on %s) with access-control weakness (%s on %s) to verify cross-tenant or administrative boundary bypass.", d.ID, fallbackStr(d.Endpoint, "surface"), a.ID, fallbackStr(a.Endpoint, "endpoint")),
-			[]string{d.ID, a.ID},
-			0.94,
-		)
-	}
-
-	if len(callbacks) > 0 && (len(disclosures) > 0 || len(accessWeaknesses) > 0) {
-		cb := callbacks[len(callbacks)-1]
-		peer := disclosures
-		if len(peer) == 0 {
-			peer = accessWeaknesses
+	// 1. Disclosure + Access Weakness: pair every access weakness with its highest-affinity disclosure (preferring same microservice).
+	for _, a := range accessWeaknesses {
+		if bestD, score, ok := bestPartnerFor(a, disclosures, false); ok {
+			tryAdd(
+				"disclosure_plus_access_pivot",
+				"Disclosure-to-Access Escalation Chain",
+				fmt.Sprintf("Correlate metadata/config signal (%s on %s) with access-control weakness (%s on %s) to verify cross-tenant or administrative boundary bypass.", bestD.ID, fallbackStr(bestD.Endpoint, "surface"), a.ID, fallbackStr(a.Endpoint, "endpoint")),
+				[]string{bestD.ID, a.ID},
+				score,
+			)
 		}
-		p := peer[len(peer)-1]
-		tryAdd(
-			"callback_to_internal_surface",
-			"Outbound Callback-to-Internal Control Plane Chain",
-			fmt.Sprintf("Combine outbound callback/redirect behavior (%s) with internal route/config knowledge (%s) to verify cross-layer trust boundary reachability.", cb.ID, p.ID),
-			[]string{cb.ID, p.ID},
-			0.95,
-		)
 	}
 
-	if len(disclosures) > 0 && len(mutations) > 0 {
-		d := disclosures[len(disclosures)-1]
-		m := mutations[len(mutations)-1]
-		tryAdd(
-			"disclosure_plus_state_mutation",
-			"State-Mutation Integrity Escalation Chain",
-			fmt.Sprintf("Verify whether leaked identifiers/Origin behavior (%s) enable unauthorized state transition on %s (%s).", d.ID, fallbackStr(m.Endpoint, "mutating route"), m.ID),
-			[]string{d.ID, m.ID},
-			0.92,
-		)
+	// 2. Callback/SSRF + Internal Disclosure or Access Weakness: prefer same-service partner first, falling back to cross-layer internal targets.
+	peerPool := append(slices.Clone(accessWeaknesses), disclosures...)
+	for _, cb := range callbacks {
+		if bestP, score, ok := bestPartnerFor(cb, peerPool, true); ok {
+			tryAdd(
+				"callback_to_internal_surface",
+				"Outbound Callback-to-Internal Control Plane Chain",
+				fmt.Sprintf("Combine outbound callback/redirect behavior (%s on %s) with route/access signal (%s on %s) to verify cross-layer boundary reachability.", cb.ID, fallbackStr(cb.Endpoint, "callback"), bestP.ID, fallbackStr(bestP.Endpoint, "surface")),
+				[]string{cb.ID, bestP.ID},
+				score,
+			)
+		}
 	}
 
-	if len(mediums) >= 2 {
-		m1 := mediums[len(mediums)-2]
-		m2 := mediums[len(mediums)-1]
-		tryAdd(
-			"multi_medium_compound",
-			"Compound Multi-Medium Business Logic Chain",
-			fmt.Sprintf("Compose medium signals %s (%s) and %s (%s) across shared workflow state to test whether combined impact reaches critical severity.", m1.ID, fallbackStr(m1.Endpoint, m1.Category), m2.ID, fallbackStr(m2.Endpoint, m2.Category)),
-			[]string{m1.ID, m2.ID},
-			0.89,
-		)
-	} else if len(mediums) >= 1 && len(pm.Findings) >= 3 && len(layerSet) >= 2 {
+	// 3. Disclosure + State Mutation: prefer same-service partner (or global token/CORS leak).
+	for _, m := range mutations {
+		allowGlobal := false
+		for _, d := range disclosures {
+			if d.Category == "token_leak" || d.Category == "cors_misconfig" {
+				allowGlobal = true
+				break
+			}
+		}
+		if bestD, score, ok := bestPartnerFor(m, disclosures, allowGlobal); ok {
+			tryAdd(
+				"disclosure_plus_state_mutation",
+				"State-Mutation Integrity Escalation Chain",
+				fmt.Sprintf("Verify whether leaked identifiers/Origin behavior (%s) enable unauthorized state transition on %s (%s).", bestD.ID, fallbackStr(m.Endpoint, "mutating route"), m.ID),
+				[]string{bestD.ID, m.ID},
+				score,
+			)
+		}
+	}
+
+	// 4. Same-service Multi-Medium Compound: pair distinct medium findings within the same service boundary.
+	for i := 0; i < len(mediums); i++ {
+		for j := i + 1; j < len(mediums); j++ {
+			m1, m2 := mediums[i], mediums[j]
+			if m1.Endpoint != "" && m1.Endpoint == m2.Endpoint {
+				continue
+			}
+			s1, s2 := serviceKey(m1.Endpoint), serviceKey(m2.Endpoint)
+			if s1 != "" && s2 != "" && s1 != s2 {
+				continue
+			}
+			tryAdd(
+				"multi_medium_compound",
+				"Compound Multi-Medium Business Logic Chain",
+				fmt.Sprintf("Compose medium signals %s (%s) and %s (%s) across shared workflow state to test whether combined impact reaches critical severity.", m1.ID, fallbackStr(m1.Endpoint, m1.Category), m2.ID, fallbackStr(m2.Endpoint, m2.Category)),
+				[]string{m1.ID, m2.ID},
+				0.91,
+			)
+		}
+	}
+
+	if len(pm.Chains) == 0 && len(mediums) >= 1 && len(layerSet) >= 2 {
 		var ids []string
 		for _, id := range layerSet {
 			ids = append(ids, id)
@@ -1145,6 +1243,103 @@ func synthesizeChains(pm *ProjectMemory, nowUTC string) []ChainCandidate {
 	}
 
 	return added
+}
+
+func bestPartnerFor(anchor FindingSignal, candidates []FindingSignal, allowCrossServiceFallback bool) (FindingSignal, float64, bool) {
+	anchorSvc := serviceKey(anchor.Endpoint)
+	var best FindingSignal
+	bestScore := -1.0
+
+	for _, c := range candidates {
+		if c.ID == anchor.ID || isLowStaticNoise(c) {
+			continue
+		}
+		if anchor.Endpoint != "" && anchor.Endpoint == c.Endpoint && anchor.Category == c.Category {
+			continue
+		}
+		candSvc := serviceKey(c.Endpoint)
+		sameSvc := anchorSvc != "" && candSvc != "" && anchorSvc == candSvc
+		globalPrim := c.Category == "token_leak" || c.Category == "cors_misconfig" || anchorSvc == "" || candSvc == ""
+
+		if !sameSvc && !globalPrim && !allowCrossServiceFallback {
+			continue
+		}
+
+		score := 0.84
+		if sameSvc {
+			score = 0.95
+		} else if globalPrim {
+			score = 0.90
+		}
+		if anchor.Verified && c.Verified {
+			score += 0.03
+		}
+		if c.Severity == "medium" || c.Severity == "high" {
+			score += 0.01
+		}
+		if score > bestScore {
+			bestScore = score
+			best = c
+		}
+	}
+	if bestScore < 0 {
+		return FindingSignal{}, 0, false
+	}
+	return best, math.Min(0.99, bestScore), true
+}
+
+func findDuplicateFindingIndex(pm *ProjectMemory, endpoint, category, summary string) int {
+	for i := range pm.Findings {
+		f := &pm.Findings[i]
+		if endpoint != "" && f.Endpoint == endpoint && f.Category == category {
+			return i
+		}
+		if endpoint == "" && f.Endpoint == "" && f.Category == category && strings.EqualFold(f.Summary, summary) {
+			return i
+		}
+	}
+	return -1
+}
+
+func severityRank(sev string) int {
+	switch sev {
+	case "critical":
+		return 4
+	case "high":
+		return 3
+	case "medium":
+		return 2
+	case "low":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func serviceKey(endpoint string) string {
+	segs := strings.Split(strings.Trim(strings.ToLower(strings.TrimSpace(endpoint)), "/"), "/")
+	skip := map[string]bool{
+		"api": true, "internal": true, "v1": true, "v2": true, "v3": true, "v4": true, "rest": true, "graphql": true,
+	}
+	for _, s := range segs {
+		if s == "" || skip[s] {
+			continue
+		}
+		return s
+	}
+	return ""
+}
+
+func isLowStaticNoise(f FindingSignal) bool {
+	if f.Verified || (f.Severity != "low" && f.Severity != "info") {
+		return false
+	}
+	switch serviceKey(f.Endpoint) {
+	case "docs", "static", "cdn", "blog", "assets", "public":
+		return true
+	default:
+		return false
+	}
 }
 
 func deriveSiblingLeads(pm *ProjectMemory, endpoint, sourceFindingID, nowUTC string) []OpenLead {
@@ -1194,12 +1389,12 @@ func deriveSiblingLeads(pm *ProjectMemory, endpoint, sourceFindingID, nowUTC str
 			alt := slices.Clone(segments)
 			alt[i] = "v2"
 			cand := "/" + strings.Join(alt, "/")
-			addLead("version_sibling", "/"+strings.Join(segments[:i+1], "/"), cand, fmt.Sprintf("Active v1 route %s responded; verify whether parallel v2 handler %s shares or relaxes authorization.", trimmed, cand))
+			addLead("version_sibling", cand, cand, fmt.Sprintf("Active v1 route %s responded; verify whether parallel v2 handler %s shares or relaxes authorization.", trimmed, cand))
 		case "v2":
 			alt := slices.Clone(segments)
 			alt[i] = "v1"
 			cand := "/" + strings.Join(alt, "/")
-			addLead("version_sibling", "/"+strings.Join(segments[:i+1], "/"), cand, fmt.Sprintf("Active v2 route %s responded; check legacy v1 handler %s for drift.", trimmed, cand))
+			addLead("version_sibling", cand, cand, fmt.Sprintf("Active v2 route %s responded; check legacy v1 handler %s for drift.", trimmed, cand))
 		}
 	}
 
@@ -1220,13 +1415,15 @@ func deriveSiblingLeads(pm *ProjectMemory, endpoint, sourceFindingID, nowUTC str
 	return added
 }
 
-func markMatchingLeadsVisited(pm *ProjectMemory, endpoint string) {
+func markMatchingLeadsVisited(pm *ProjectMemory, endpoint string) bool {
+	changed := false
 	for i := range pm.OpenLeads {
 		if pm.OpenLeads[i].Status != "pending" {
 			continue
 		}
 		if pm.OpenLeads[i].SuggestedPath == endpoint {
 			pm.OpenLeads[i].Status = "verified"
+			changed = true
 			continue
 		}
 		if pm.OpenLeads[i].Kind == "sibling_surface" && strings.HasPrefix(endpoint, pm.OpenLeads[i].ResourceScope+"/") {
@@ -1239,9 +1436,11 @@ func markMatchingLeadsVisited(pm *ProjectMemory, endpoint string) {
 			}
 			if countInScope >= 2 {
 				pm.OpenLeads[i].Status = "verified"
+				changed = true
 			}
 		}
 	}
+	return changed
 }
 
 func markPriorMediumsExpandedIfRelated(pm *ProjectMemory, newest FindingSignal) {
@@ -1381,23 +1580,34 @@ func computePheromone(prop BarProposal, pm *ProjectMemory) float64 {
 			supports++
 		}
 	}
-	linkedMediumBoost := 0.0
+	evidenceBoost := 0.0
 	for _, fid := range prop.FindingIDs {
 		for _, f := range pm.Findings {
 			if strings.EqualFold(f.ID, fid) {
-				if f.Severity == "medium" || f.Severity == "high" {
-					linkedMediumBoost += 0.30
-				} else {
-					linkedMediumBoost += 0.15
+				switch {
+				case isLowStaticNoise(f):
+					evidenceBoost -= 0.20
+				case f.Verified && (f.Severity == "medium" || f.Severity == "high" || f.Severity == "critical"):
+					evidenceBoost += 0.45
+				case f.Verified:
+					evidenceBoost += 0.25
+				case f.Severity == "medium" || f.Severity == "high":
+					evidenceBoost += 0.20
+				default:
+					evidenceBoost += 0.08
 				}
 			}
 		}
+	}
+	roleBonus := 0.0
+	if prop.Role == RoleAlchemist && len(prop.FindingIDs) >= 2 {
+		roleBonus = 0.20
 	}
 	evBoost := 0.0
 	if prop.EstimatedEVUSD > 0 {
 		evBoost = math.Min(0.45, math.Log10(1.0+prop.EstimatedEVUSD/1000.0)*0.12)
 	}
-	mult := 1.0 + 0.35*float64(supports) + linkedMediumBoost + evBoost - 0.30*float64(challenges)
+	mult := 1.0 + 0.35*float64(supports) + evidenceBoost + roleBonus + evBoost - 0.30*float64(challenges)
 	if mult < 0.10 {
 		mult = 0.10
 	}
@@ -1439,6 +1649,33 @@ func buildConsensus(bar *BarSession, pm *ProjectMemory, nowUTC string) *Consensu
 		winScore = 0.50
 	}
 
+	if len(src) >= 2 && len(pm.Chains) < maxProjectChains {
+		sorted := slices.Clone(src)
+		sort.Strings(sorted)
+		sorted = slices.Compact(sorted)
+		alreadyTracked := false
+		for _, existing := range pm.Chains {
+			if slices.Equal(existing.SourceFindings, sorted) {
+				alreadyTracked = true
+				break
+			}
+		}
+		if !alreadyTracked && len(sorted) >= 2 {
+			pm.Chains = append(pm.Chains, ChainCandidate{
+				ID:             fmt.Sprintf("CHAIN-%03d", len(pm.Chains)+1),
+				Title:          "Colony Bar Consensus Chain (" + winID + ")",
+				Rule:           "colony_consensus",
+				TargetSeverity: "critical",
+				RecommendedW2:  "M3_LOGIC_CHAIN",
+				SourceFindings: sorted,
+				Hypothesis:     winHyp,
+				PriorityScore:  math.Min(0.99, round3(winScore)),
+				Status:         "pending",
+				CreatedUTC:     nowUTC,
+			})
+		}
+	}
+
 	return &ConsensusDecision{
 		WinningProposalID: winID,
 		WinningAgentID:    winAgent,
@@ -1472,11 +1709,12 @@ func filterExistingFindingIDs(pm *ProjectMemory, ids []string) []string {
 	return out
 }
 
-func addRouteIfMissing(pm *ProjectMemory, route string) {
+func addRouteIfMissing(pm *ProjectMemory, route string) bool {
 	if route == "" || len(pm.KnownRoutes) >= maxProjectRoutes || slices.Contains(pm.KnownRoutes, route) {
-		return
+		return false
 	}
 	pm.KnownRoutes = append(pm.KnownRoutes, route)
+	return true
 }
 
 func normalizeEndpoint(endpoint, targetURL string) string {

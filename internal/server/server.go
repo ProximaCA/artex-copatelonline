@@ -343,7 +343,11 @@ func (e *Engine) handleValidate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	e.telemetry.TrackHTTP(r, "api_validate", "", bundle.Layer)
-	writeJSON(w, http.StatusOK, validator.Evaluate(bundle))
+	verdict := validator.Evaluate(bundle)
+	if verdict.Accepted && e.hive != nil && e.authorizedAdmin(r) {
+		e.hive.MarkEndpointVerified(bundle.TargetURL)
+	}
+	writeJSON(w, http.StatusOK, verdict)
 }
 
 func (e *Engine) handleLaunch(w http.ResponseWriter, r *http.Request) {

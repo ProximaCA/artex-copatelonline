@@ -839,6 +839,9 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass a valid JSON object matching copatel_validate inputSchema.", false))
 		}
 		verdict := validator.Evaluate(bundle)
+		if verdict.Accepted && s.cfg.Hive != nil && (httpReq == nil || s.cfg.ProjectAuth == nil || s.cfg.ProjectAuth(httpReq)) {
+			s.cfg.Hive.MarkEndpointVerified(bundle.TargetURL)
+		}
 		return okTool(verdict)
 
 	case "copatel_session_start":

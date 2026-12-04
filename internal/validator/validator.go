@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
 )
@@ -35,6 +36,8 @@ const MethodLogicChain = "M3_LOGIC_CHAIN"
 const (
 	maxTrackedBranches = 256
 	maxBranchNotes     = 16
+	maxBranchKeyBytes  = 128
+	maxHypothesisBytes = 512
 	microEpsilon       = 1e-9
 )
 
@@ -507,7 +510,7 @@ func (s *Session) Authorize(wave int, method, assetTier, branchKey string, costU
 	}
 
 	if strings.EqualFold(cleanMethod, MethodLogicChain) {
-		cleanBranch := strings.TrimSpace(branchKey)
+		cleanBranch := truncateUTF8(branchKey, maxBranchKeyBytes)
 		if cleanBranch == "" {
 			cleanBranch = "default"
 		}
@@ -538,8 +541,9 @@ func (s *Session) Authorize(wave int, method, assetTier, branchKey string, costU
 			}
 		}
 
-		if hypothesis != "" && len(st.hypotheses) < maxBranchNotes {
-			st.hypotheses = append(st.hypotheses, hypothesis)
+		cleanHyp := truncateUTF8(hypothesis, maxHypothesisBytes)
+		if cleanHyp != "" && len(st.hypotheses) < maxBranchNotes {
+			st.hypotheses = append(st.hypotheses, cleanHyp)
 		}
 		nextTurns := st.turns + 1
 		var nextTokens int64
@@ -604,4 +608,15 @@ func isFiniteNonNegative(v float64) bool {
 
 func roundMicro(v float64) float64 {
 	return math.Round(v*1_000_000.0) / 1_000_000.0
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) <= maxBytes {
+		return strings.Clone(trimmed)
+	}
+	for maxBytes > 0 && !utf8.RuneStart(trimmed[maxBytes]) {
+		maxBytes--
+	}
+	return strings.Clone(strings.TrimSpace(trimmed[:maxBytes]))
 }

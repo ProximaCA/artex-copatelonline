@@ -2,8 +2,10 @@ package validator
 
 import (
 	"math"
+	"strings"
 	"sync"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
 )
@@ -183,5 +185,16 @@ func TestSessionConcurrentWaveQuotaAndCircuitBreaker(t *testing.T) {
 	ov := s2.Authorize(2, MethodLogicChain, TierCritical, "overflow-branch", 0.10, 100000, math.MaxInt64, true, "t2")
 	if ov.Allowed || ov.Reason != "m3_circuit_breaker_tripped" {
 		t.Fatalf("expected saturating token sum to trip M3 breaker, got %+v", ov)
+	}
+
+	// Oversized branch_key and hypothesis strings must be truncated safely on UTF-8 boundaries.
+	hugeBranch := strings.Repeat("Б", 300)
+	hugeHyp := strings.Repeat("Я", 1000)
+	boundDec := s2.Authorize(2, MethodLogicChain, TierCritical, hugeBranch, 0.10, 100000, 20000, true, hugeHyp)
+	if boundDec.Escalation == nil || len(boundDec.Escalation.BranchKey) > maxBranchKeyBytes || !utf8.ValidString(boundDec.Escalation.BranchKey) {
+		t.Fatalf("expected bounded valid UTF-8 branch_key, got %+v", boundDec.Escalation)
+	}
+	if len(boundDec.Escalation.Hypotheses) != 1 || len(boundDec.Escalation.Hypotheses[0]) > maxHypothesisBytes || !utf8.ValidString(boundDec.Escalation.Hypotheses[0]) {
+		t.Fatalf("expected bounded valid UTF-8 hypothesis, got %+v", boundDec.Escalation.Hypotheses)
 	}
 }

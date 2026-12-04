@@ -597,42 +597,8 @@ func runRCI(args []string, stdout, stderr io.Writer) error {
 		if cErr != nil {
 			return cErr
 		}
-		if *autoBrainstorm && len(rep.Bottlenecks) > 0 && store != nil {
-			bar, bErr := store.Brainstorm(hive.BrainstormInput{
-				TargetURL: pm.TargetURL,
-				Project:   pm.ProjectSlug,
-				Action:    "status",
-			})
-			if bErr != nil || bar.Status != "open" {
-				bar, bErr = store.Brainstorm(hive.BrainstormInput{
-					TargetURL:    pm.TargetURL,
-					Project:      pm.ProjectSlug,
-					Action:       "open",
-					Topic:        "RCI Vulnerability-Harness Policy Evolution (" + rep.CycleID + ")",
-					Participants: 10,
-					SharedTask:   true,
-				})
-			}
-			if bErr == nil {
-				agentID := strings.ToLower(strings.TrimSpace(rep.CycleID))
-				if agentID == "" {
-					agentID = "rci-cycle"
-				}
-				if updated, pErr := store.Brainstorm(hive.BrainstormInput{
-					TargetURL:    pm.TargetURL,
-					Project:      pm.ProjectSlug,
-					BarID:        bar.ID,
-					Action:       "propose",
-					AdvanceRound: false,
-					AgentID:      agentID,
-					Role:         hive.RoleAlchemist,
-					Hypothesis:   rep.Hypothesis,
-					Confidence:   0.92,
-				}); pErr == nil {
-					eng.AttachBrainstormID(rep.ProjectSlug, updated.ID)
-					rep.BrainstormID = updated.ID
-				}
-			}
+		if *autoBrainstorm {
+			rci.PostCycleBrainstorm(store, eng, pm.TargetURL, pm.ProjectSlug, &rep)
 		}
 		if *asJSON {
 			enc := json.NewEncoder(stdout)

@@ -470,6 +470,53 @@ func (e *Engine) AttachBrainstormID(slug, barID string) {
 	}
 }
 
+// PostCycleBrainstorm posts the synthesized RCI cycle hypothesis to the project's colony brainstorm board and attaches the resulting brainstorm ID.
+func PostCycleBrainstorm(store *hive.Store, eng *Engine, targetURL, proj string, rep *CycleReport) {
+	if store == nil || rep == nil || len(rep.Bottlenecks) == 0 {
+		return
+	}
+	bar, err := store.Brainstorm(hive.BrainstormInput{
+		TargetURL: targetURL,
+		Project:   proj,
+		Action:    "status",
+	})
+	if err != nil || bar.Status != "open" {
+		bar, err = store.Brainstorm(hive.BrainstormInput{
+			TargetURL:    targetURL,
+			Project:      proj,
+			Action:       "open",
+			Topic:        "RCI Vulnerability-Harness Policy Evolution (" + rep.CycleID + ")",
+			Participants: 10,
+			SharedTask:   true,
+		})
+		if err != nil {
+			return
+		}
+	}
+	agentID := strings.ToLower(strings.TrimSpace(rep.CycleID))
+	if agentID == "" {
+		agentID = "rci-cycle"
+	}
+	updated, err := store.Brainstorm(hive.BrainstormInput{
+		TargetURL:    targetURL,
+		Project:      proj,
+		BarID:        bar.ID,
+		Action:       "propose",
+		AdvanceRound: false,
+		AgentID:      agentID,
+		Role:         hive.RoleAlchemist,
+		Hypothesis:   rep.Hypothesis,
+		Confidence:   0.92,
+	})
+	if err != nil || updated.ID == "" {
+		return
+	}
+	if eng != nil {
+		eng.AttachBrainstormID(rep.ProjectSlug, updated.ID)
+	}
+	rep.BrainstormID = updated.ID
+}
+
 // Status returns a deep copy of the persisted RCI ProjectState without creating directories or mutating disk.
 func (e *Engine) Status(slug string) (ProjectState, error) {
 	cleanSlug := sanitizeSlug(slug)

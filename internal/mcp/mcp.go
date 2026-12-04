@@ -1359,11 +1359,8 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 					rep.RebalancedPlan = &updatedPlan
 				}
 			}
-			if req.AutoBrainstorm && len(rep.Bottlenecks) > 0 {
-				if barID := s.postRCIBrainstorm(targetURL, proj, rep); barID != "" {
-					s.cfg.RCI.AttachBrainstormID(rep.ProjectSlug, barID)
-					rep.BrainstormID = barID
-				}
+			if req.AutoBrainstorm {
+				rci.PostCycleBrainstorm(s.cfg.Hive, s.cfg.RCI, targetURL, proj, &rep)
 			}
 			return okTool(rep)
 		default:
@@ -1397,49 +1394,6 @@ func (s *Server) buildAuthorizeContext(sess *validator.Session, wave int, method
 		}
 	}
 	return targetURL, projSlug, rci.BuildProbeContext(pmPtr, polPtr, wave, method, branchKey, endpoint)
-}
-
-func (s *Server) postRCIBrainstorm(targetURL, proj string, rep rci.CycleReport) string {
-	if s.cfg.Hive == nil {
-		return ""
-	}
-	bar, err := s.cfg.Hive.Brainstorm(hive.BrainstormInput{
-		TargetURL: targetURL,
-		Project:   proj,
-		Action:    "status",
-	})
-	if err != nil || bar.Status != "open" {
-		bar, err = s.cfg.Hive.Brainstorm(hive.BrainstormInput{
-			TargetURL:    targetURL,
-			Project:      proj,
-			Action:       "open",
-			Topic:        "RCI Vulnerability-Harness Policy Evolution (" + rep.CycleID + ")",
-			Participants: 10,
-			SharedTask:   true,
-		})
-		if err != nil {
-			return ""
-		}
-	}
-	agentID := strings.ToLower(strings.TrimSpace(rep.CycleID))
-	if agentID == "" {
-		agentID = "rci-cycle"
-	}
-	updated, err := s.cfg.Hive.Brainstorm(hive.BrainstormInput{
-		TargetURL:    targetURL,
-		Project:      proj,
-		BarID:        bar.ID,
-		Action:       "propose",
-		AdvanceRound: false,
-		AgentID:      agentID,
-		Role:         hive.RoleAlchemist,
-		Hypothesis:   rep.Hypothesis,
-		Confidence:   0.92,
-	})
-	if err != nil {
-		return ""
-	}
-	return updated.ID
 }
 
 func (s *Server) attachProjectBrief(sess *validator.Session, req planner.PlanRequest, plan planner.SwarmPlan, httpReq *http.Request) *hive.ProjectBrief {

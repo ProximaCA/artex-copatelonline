@@ -1035,59 +1035,13 @@ func (e *Engine) handleProjectRCICycle(w http.ResponseWriter, r *http.Request) {
 				rep.RebalancedPlan = &updatedPlan
 			}
 		}
-		if req.AutoBrainstorm && len(rep.Bottlenecks) > 0 {
-			if barID := e.postRCIBrainstorm(targetURL, proj, rep); barID != "" {
-				e.rci.AttachBrainstormID(rep.ProjectSlug, barID)
-				rep.BrainstormID = barID
-			}
+		if req.AutoBrainstorm {
+			rci.PostCycleBrainstorm(e.hive, e.rci, targetURL, proj, &rep)
 		}
 		writeJSON(w, http.StatusOK, rep)
 	default:
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, "invalid action: "+req.Action, "Expected cycle, diagnose, status, or reset.", false))
 	}
-}
-
-func (e *Engine) postRCIBrainstorm(targetURL, proj string, rep rci.CycleReport) string {
-	if e.hive == nil {
-		return ""
-	}
-	bar, err := e.hive.Brainstorm(hive.BrainstormInput{
-		TargetURL: targetURL,
-		Project:   proj,
-		Action:    "status",
-	})
-	if err != nil || bar.Status != "open" {
-		bar, err = e.hive.Brainstorm(hive.BrainstormInput{
-			TargetURL:    targetURL,
-			Project:      proj,
-			Action:       "open",
-			Topic:        "RCI Vulnerability-Harness Policy Evolution (" + rep.CycleID + ")",
-			Participants: 10,
-			SharedTask:   true,
-		})
-		if err != nil {
-			return ""
-		}
-	}
-	agentID := strings.ToLower(strings.TrimSpace(rep.CycleID))
-	if agentID == "" {
-		agentID = "rci-cycle"
-	}
-	updated, err := e.hive.Brainstorm(hive.BrainstormInput{
-		TargetURL:    targetURL,
-		Project:      proj,
-		BarID:        bar.ID,
-		Action:       "propose",
-		AdvanceRound: false,
-		AgentID:      agentID,
-		Role:         hive.RoleAlchemist,
-		Hypothesis:   rep.Hypothesis,
-		Confidence:   0.92,
-	})
-	if err != nil {
-		return ""
-	}
-	return updated.ID
 }
 
 func (e *Engine) checkJSONPostGuard(r *http.Request) (int, string) {

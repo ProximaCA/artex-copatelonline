@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
@@ -170,20 +171,21 @@ func FormatRCIBundle(pm ProjectMemory) RCIBundle {
 }
 
 var (
-	reAnyURI      = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^\s)"'>\]]+`)
-	rePEMBlock    = regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	rePEMHeader   = regexp.MustCompile(`(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----(?:\s+[A-Za-z0-9+/=]{4,})*`)
-	reAuthHeader  = regexp.MustCompile(`(?i)\bauthorization\s*[:=]\s*(?:(?:bearer|basic|token|digest|apikey|negotiate)\s+)?[^\s,;"'\])}]+`)
-	reAuthScheme  = regexp.MustCompile(`(?i)\b(?:bearer\s+[^\s,;"'\])}]+|basic\s+[A-Za-z0-9+/=_-]{6,})`)
-	reSecretKV    = regexp.MustCompile(`(?i)['"]?\b(?:x-api-key|api[_-]?key|auth[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|client[_-]?secret|vault[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?id|set-cookie|cookie|token|secret|password|passwd|pwd|apikey|credentials?)\b['"]?\s*[:=]\s*['"]?[^\s,;'")\]]+['"]?`)
-	reTokenPrefix = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{6,}|(?i:sk_live_|sk_test_|rk_live_|rk_test_)[^\s,;'")\]]+|gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|(?i:akia|asia)[0-9A-Za-z]{12,}|(?i:aiza)[0-9A-Za-z_-]{10,}|xox[baprs]-[A-Za-z0-9-]+|hvs\.[A-Za-z0-9_-]{4,}|eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}(?:\.[A-Za-z0-9_-]+)?)`)
-	reEmail       = regexp.MustCompile(`(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}\b`)
-	reWindowsPath = regexp.MustCompile(`(?i)\b[a-z]:[\\/][^\s,;'")\]]+`)
-	reUNCPath     = regexp.MustCompile(`\\\\[^\s,;'")\]]+`)
-	reIPv4        = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?(?:/\d{1,2})?\b`)
-	reIPv6        = regexp.MustCompile(`(?i)(?:\[[0-9a-f:]{2,}\](?::\d{1,5})?|::1\b|\b[0-9a-f]{1,4}(?::[0-9a-f]{0,4}){2,7}\b)`)
-	reHostCand    = regexp.MustCompile(`\b[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+(?::\d{1,5})?\b`)
-	reSafeSeg     = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+	reAnyURI       = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^\s)"'>\]]+`)
+	rePEMBlock     = regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`)
+	rePEMHeader    = regexp.MustCompile(`(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:\s+(?:(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):\s*[^\s]+|[A-Za-z0-9+/=]{2,}))*`)
+	reAuthHeader   = regexp.MustCompile(`(?i)['"]?\bauthorization\b['"]?\s*[:=]\s*['"]?(?:(?:bearer|basic|token|digest|apikey|negotiate)\s+)?['"]?[^\s,;"'\])}]+['"]?`)
+	reAuthScheme   = regexp.MustCompile(`(?i)\b(?:bearer\s+['"]?[^\s,;"'\])}]+['"]?|basic\s+['"]?[A-Za-z0-9+/=_-]{6,}['"]?)`)
+	reSecretKV     = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_])['"]?(?:[A-Za-z0-9_.-]*[_.-])?(?:x-api-key|api[_-]?key|auth[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|client[_-]?secret|vault[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?id|set-cookie|cookie|token|secret|password|passwd|pwd|apikey|credentials?)(?:[_.-][A-Za-z0-9_.-]*)?['"]?\s*[:=]\s*['"]?[^\s,;'")\]}]+['"]?`)
+	reTokenPrefix  = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{6,}|(?i:sk_live_|sk_test_|rk_live_|rk_test_)[^\s,;'")\]]+|gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|(?i:akia|asia)[0-9A-Za-z]{12,}|(?i:aiza)[0-9A-Za-z_-]{10,}|xox[baprs]-[A-Za-z0-9-]+|hvs\.[A-Za-z0-9_-]{4,}|eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}(?:\.[A-Za-z0-9_-]+)?)`)
+	reEmail        = regexp.MustCompile(`(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}\b`)
+	reWindowsPath  = regexp.MustCompile(`(?i)\b[a-z]:[\\/][^\s,;'")\]}]+`)
+	reUNCPath      = regexp.MustCompile(`\\\\[^\s,;'")\]}]+`)
+	reEmbeddedUnix = regexp.MustCompile(`(?i)(^|[\s=:(,'"])(?:~/(?:[^\s,;'")\]}]+)|/(?:users|home|var|etc|tmp|private|opt|root|mnt|volumes)/[^\s,;'")\]}]+)`)
+	reIPv4         = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?(?:/\d{1,2})?\b`)
+	reIPv6         = regexp.MustCompile(`(?i)\[[0-9a-f:.]+(?:%[A-Za-z0-9_.-]+)?\](?::\d{1,5})?|(^|[^A-Za-z0-9_:])(?:::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,5}(?::(?:\d{1,3}\.){3}\d{1,3})?|(?:\d{1,3}\.){3}\d{1,3})\b|[0-9a-f]{1,4}(?::[0-9a-f]{0,4}){2,7}(?::(?:\d{1,3}\.){3}\d{1,3})?(?:\b|$)|[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6}::)(?:%[A-Za-z0-9_.-]+)?(?:/\d{1,3})?`)
+	reHostCand     = regexp.MustCompile(`\b[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+(?::\d{1,5})?\b`)
+	reSafeSeg      = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 )
 
 func isEngineeringChainRule(rule, mode string) bool {
@@ -292,7 +294,7 @@ func sanitizeRCIEndpoint(raw string) (string, bool) {
 }
 
 func redactSensitiveText(s string, maxBytes int) string {
-	clean := sanitizeMarkdownInline(s, max(4096, maxBytes*8))
+	clean := sanitizeSingleLine(s, max(4096, maxBytes*8))
 
 	clean = reAnyURI.ReplaceAllStringFunc(clean, func(m string) string {
 		trimmed := strings.TrimRight(m, ".,;:")
@@ -306,11 +308,12 @@ func redactSensitiveText(s string, maxBytes int) string {
 	clean = rePEMHeader.ReplaceAllString(clean, "[redacted-secret]")
 	clean = reAuthHeader.ReplaceAllString(clean, "[redacted-secret]")
 	clean = reAuthScheme.ReplaceAllString(clean, "[redacted-secret]")
-	clean = reSecretKV.ReplaceAllString(clean, "[redacted-secret]")
+	clean = reSecretKV.ReplaceAllString(clean, "${1}[redacted-secret]")
 	clean = reTokenPrefix.ReplaceAllString(clean, "[redacted-secret]")
 	clean = reEmail.ReplaceAllString(clean, "[redacted-email]")
 	clean = reUNCPath.ReplaceAllString(clean, "[redacted-endpoint]")
 	clean = reWindowsPath.ReplaceAllString(clean, "[redacted-endpoint]")
+	clean = reEmbeddedUnix.ReplaceAllString(clean, "${1}[redacted-endpoint]")
 
 	words := strings.Fields(clean)
 	for i, w := range words {
@@ -330,6 +333,18 @@ func redactSensitiveText(s string, maxBytes int) string {
 	}
 	clean = strings.Join(words, " ")
 
+	clean = reIPv6.ReplaceAllStringFunc(clean, func(m string) string {
+		prefix := ""
+		cand := m
+		if len(cand) > 0 && !isIPv6StartChar(cand[0]) {
+			prefix = cand[:1]
+			cand = cand[1:]
+		}
+		if isIPv6Literal(cand) {
+			return prefix + "[redacted-ip]"
+		}
+		return m
+	})
 	clean = reIPv4.ReplaceAllStringFunc(clean, func(m string) string {
 		hostPart := m
 		if idx := strings.IndexAny(hostPart, ":/"); idx >= 0 {
@@ -347,7 +362,6 @@ func redactSensitiveText(s string, maxBytes int) string {
 		}
 		return "[redacted-ip]"
 	})
-	clean = reIPv6.ReplaceAllString(clean, "[redacted-ip]")
 	clean = reHostCand.ReplaceAllStringFunc(clean, func(m string) string {
 		if isSensitiveHostname(m) {
 			return "[redacted-host]"
@@ -356,6 +370,32 @@ func redactSensitiveText(s string, maxBytes int) string {
 	})
 
 	return truncateRedactedSafe(clean, maxBytes)
+}
+
+func isIPv6StartChar(b byte) bool {
+	return b == '[' || b == ':' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func isIPv6Literal(s string) bool {
+	if strings.HasPrefix(s, "[") {
+		if ap, err := netip.ParseAddrPort(s); err == nil && ap.Addr().Is6() {
+			return true
+		}
+		if strings.HasSuffix(s, "]") {
+			if addr, err := netip.ParseAddr(s[1 : len(s)-1]); err == nil && addr.Is6() {
+				return true
+			}
+		}
+		return false
+	}
+	if strings.Contains(s, "/") {
+		if pfx, err := netip.ParsePrefix(s); err == nil && pfx.Addr().Is6() {
+			return true
+		}
+		return false
+	}
+	addr, err := netip.ParseAddr(s)
+	return err == nil && addr.Is6()
 }
 
 func isSensitiveHostname(cand string) bool {

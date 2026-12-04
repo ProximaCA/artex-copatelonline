@@ -194,3 +194,35 @@ func TestLessonIdentifiersAndDiskBoundaryScrubbing(t *testing.T) {
 		}
 	}
 }
+
+func TestRedactSensitiveTextEnvVarsQuotedAuthPathsPEMAndIPv6(t *testing.T) {
+	input := strings.Join([]string{
+		`env COPATEL_ADMIN_TOKEN=prod_secret_999 COPATEL_ARTEX_TOKEN=my_jwt DB_PASSWORD=hunter2 AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI777`,
+		`Authorization: Bearer "my_secret_bearer_token" {"Authorization": "ApiKey my_secret_123"} Bearer 'quoted_tok_456'`,
+		`--projects-dir=/Users/alice/client-acme/data file=/home/bob/.ssh/id_rsa open(/etc/shadow) ~/.aws/credentials`,
+		`-----BEGIN PGP PRIVATE KEY BLOCK----- Version: GnuPG v2 lQOYBGpgpSecret999 -----END PGP PRIVATE KEY BLOCK-----`,
+		`-----BEGIN RSA PRIVATE KEY----- Proc-Type: 4,ENCRYPTED DEK-Info: AES-128-CBC,0123456789ABCDEF MIIEpAIBAAKCAQEAencSecret888`,
+		`ipv6 ::abcd:1234 ::10 ::ffff:10.20.30.40 fe80::1%eth0 [fd00::99]:8443 at 14:32:05 with max_tokens=4096`,
+	}, " | ")
+
+	got := redactSensitiveText(input, 4096)
+
+	leaks := []string{
+		"prod_secret_999", "my_jwt", "hunter2", "wJalrXUtnFEMI777",
+		"my_secret_bearer_token", "my_secret_123", "quoted_tok_456",
+		"/Users/alice", "client-acme", "/home/bob", "id_rsa", "/etc/shadow", ".aws/credentials",
+		"PGP PRIVATE KEY", "lQOYBGpgpSecret999",
+		"Proc-Type", "DEK-Info", "MIIEpAIBAAKCAQEAencSecret888",
+		"::abcd:1234", "::10", "10.20.30.40", "fe80::1", "fd00::99",
+	}
+	for _, leak := range leaks {
+		if strings.Contains(got, leak) {
+			t.Fatalf("expected %q redacted, got:\n%s", leak, got)
+		}
+	}
+	for _, keep := range []string{"14:32:05", "max_tokens=4096"} {
+		if !strings.Contains(got, keep) {
+			t.Fatalf("expected non-secret %q preserved, got:\n%s", keep, got)
+		}
+	}
+}

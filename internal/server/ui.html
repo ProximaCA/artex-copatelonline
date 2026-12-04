@@ -181,22 +181,37 @@
     }
 
     let planTimer = null;
+    let planAbort = null;
+    let planSeq = 0;
     async function refreshPlan() {
-      const res = await fetch("/api/v1/plan?source=ui", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload())
-      });
-      if (!res.ok) return;
-      const data = await res.json();
-      const p = data.plan;
-      document.getElementById("regimeBadge").textContent = p.regime;
-      if (mode === "usd") tokEl.value = p.token_budget;
-      else usdEl.value = p.total_budget_usd;
-      document.getElementById("kWorkers").textContent = p.recommended_workers + " из " + p.max_workers_cap;
-      document.getElementById("kW1").textContent = "$" + p.wave1_cap_usd.toFixed(2) + " (" + Math.round(p.wave1_share * 100) + "%)";
-      document.getElementById("kW2").textContent = "$" + p.wave2_reserve_usd.toFixed(2) + " · " + p.parallel_wave2_workers + "x";
-      document.getElementById("kRate").textContent = "$" + p.blended_swarm_per_m.toFixed(2) + "/1M";
+      const reqMode = mode;
+      const seq = ++planSeq;
+      if (planAbort) planAbort.abort();
+      planAbort = new AbortController();
+      try {
+        const body = payload();
+        body.budget_mode = reqMode;
+        const res = await fetch("/api/v1/plan?source=ui", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+          signal: planAbort.signal
+        });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (seq !== planSeq || !data || !data.plan) return;
+        const p = data.plan;
+        const dec = (v) => (v > 0 && v < 0.01 ? 4 : 2);
+        document.getElementById("regimeBadge").textContent = p.regime;
+        if (reqMode === "usd") tokEl.value = p.token_budget;
+        else usdEl.value = p.total_budget_usd;
+        document.getElementById("kWorkers").textContent = p.recommended_workers + " из " + p.max_workers_cap;
+        document.getElementById("kW1").textContent = "$" + p.wave1_cap_usd.toFixed(dec(p.wave1_cap_usd)) + " (" + Math.round(p.wave1_share * 100) + "%)";
+        document.getElementById("kW2").textContent = "$" + p.wave2_reserve_usd.toFixed(dec(p.wave2_reserve_usd)) + " · " + p.parallel_wave2_workers + "x";
+        document.getElementById("kRate").textContent = "$" + p.blended_swarm_per_m.toFixed(2) + "/1M";
+      } catch (err) {
+        if (err && err.name === "AbortError") return;
+      }
     }
 
     function schedulePlan() {

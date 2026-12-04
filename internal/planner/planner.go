@@ -219,12 +219,28 @@ func Compute(req PlanRequest, pool []ModelProfile) SwarmPlan {
 
 	mode := strings.ToLower(strings.TrimSpace(req.BudgetMode))
 	switch {
-	case mode == "tokens" && tokens > 0:
-		usd = math.Min(maxBudgetUSD, round4((float64(tokens)/1_000_000.0)*swarmPerM))
+	case mode == "tokens":
+		if tokens > 0 {
+			rawUSD := (float64(tokens) / 1_000_000.0) * swarmPerM
+			if rawUSD >= maxBudgetUSD {
+				usd = maxBudgetUSD
+				tokens = safeTokensFromUSD(usd, swarmPerM)
+			} else {
+				usd = math.Max(0.000001, roundMicro(rawUSD))
+			}
+		} else {
+			usd = 0
+		}
 	case usd > 0:
 		tokens = safeTokensFromUSD(usd, swarmPerM)
 	case tokens > 0:
-		usd = math.Min(maxBudgetUSD, round4((float64(tokens)/1_000_000.0)*swarmPerM))
+		rawUSD := (float64(tokens) / 1_000_000.0) * swarmPerM
+		if rawUSD >= maxBudgetUSD {
+			usd = maxBudgetUSD
+			tokens = safeTokensFromUSD(usd, swarmPerM)
+		} else {
+			usd = math.Max(0.000001, roundMicro(rawUSD))
+		}
 	default:
 		usd = 12.0
 		tokens = safeTokensFromUSD(usd, swarmPerM)
@@ -277,9 +293,13 @@ func Compute(req PlanRequest, pool []ModelProfile) SwarmPlan {
 		w2Parallel = 1
 	}
 
-	totalUSD := round2(usd)
-	w1Cap := round2(totalUSD * w1Share)
-	w2Reserve := round2(math.Max(0, totalUSD-w1Cap))
+	roundFn := round2
+	if usd > 0 && usd < 1.0 {
+		roundFn = roundMicro
+	}
+	totalUSD := roundFn(usd)
+	w1Cap := roundFn(totalUSD * w1Share)
+	w2Reserve := roundFn(math.Max(0, totalUSD-w1Cap))
 
 	return SwarmPlan{
 		Regime:               regime,
@@ -358,4 +378,8 @@ func round2(v float64) float64 {
 
 func round4(v float64) float64 {
 	return math.Round(v*10000.0) / 10000.0
+}
+
+func roundMicro(v float64) float64 {
+	return math.Round(v*1_000_000.0) / 1_000_000.0
 }

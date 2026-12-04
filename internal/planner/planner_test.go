@@ -80,4 +80,32 @@ func TestComputeThreeRegimesAndBidirectionalTokens(t *testing.T) {
 	if decoded.Name != "Custom-Audit" || !decoded.EnableChains || !decoded.EarlyStopEV {
 		t.Fatalf("expected Name preserved and booleans defaulted to true, got %+v", decoded)
 	}
+
+	// Sub-cent token budget must preserve micro-dollar precision (> $0), and 0 tokens in tokens mode must not fall back to stale BudgetUSD.
+	subCent := Compute(PlanRequest{
+		BudgetMode:  "tokens",
+		BudgetUSD:   1000.0,
+		TokenBudget: 2000,
+	}, nil)
+	if subCent.TotalBudgetUSD <= 0 || subCent.Wave1CapUSD <= 0 || subCent.Wave2ReserveUSD <= 0 {
+		t.Fatalf("expected positive micro-dollar caps for 2000-token plan, got %+v", subCent)
+	}
+
+	zeroTok := Compute(PlanRequest{
+		BudgetMode:  "tokens",
+		BudgetUSD:   1000.0,
+		TokenBudget: 0,
+	}, nil)
+	if zeroTok.TotalBudgetUSD != 0 || zeroTok.TokenBudget != 0 {
+		t.Fatalf("expected budget_mode=tokens with 0 tokens to yield 0 USD rather than stale BudgetUSD, got %+v", zeroTok)
+	}
+
+	// Token budget exceeding maxBudgetUSD ($1M) clamps both USD and TokenBudget consistently.
+	clampedTok := Compute(PlanRequest{
+		BudgetMode:  "tokens",
+		TokenBudget: maxTokenBudget,
+	}, []ModelProfile{{ID: "exp", Model: "opus", InputPerMillion: 100, OutPerMillion: 400}})
+	if clampedTok.TotalBudgetUSD != maxBudgetUSD || clampedTok.TokenBudget >= maxTokenBudget {
+		t.Fatalf("expected TokenBudget resynchronized to maxBudgetUSD ceiling, got %+v", clampedTok)
+	}
 }

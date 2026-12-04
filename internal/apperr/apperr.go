@@ -51,6 +51,9 @@ const CodeARTEXDispatchFailed = "ARTEX_DISPATCH_FAILED"
 // CodeBrainstormNotFound indicates that the requested hive brainstorm session ID does not exist.
 const CodeBrainstormNotFound = "BRAINSTORM_NOT_FOUND"
 
+// CodeProjectNotFound indicates that no persistent project memory exists yet for the requested project slug.
+const CodeProjectNotFound = "PROJECT_NOT_FOUND"
+
 // CodeAlreadySpokeInRound indicates that an agent attempted to speak twice in the same brainstorm round.
 const CodeAlreadySpokeInRound = "ALREADY_SPOKE_IN_ROUND"
 

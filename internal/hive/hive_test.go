@@ -2,6 +2,7 @@ package hive
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -281,6 +282,111 @@ func TestAffinityChainSynthesisDedupAndVerifiedPheromone(t *testing.T) {
 	conv, _ := store.Brainstorm(BrainstormInput{TargetURL: target, Action: "converge", BarID: bar.ID})
 	if conv.Consensus == nil || conv.Consensus.WinningAgentID != "alchemist-7" {
 		t.Fatalf("expected verified Alchemist chain to beat overconfident unverified rumor, got %+v", conv.Consensus)
+	}
+}
+
+func TestStoreResourceBoundsAndReadOnlyNoSideEffects(t *testing.T) {
+	baseDir := t.TempDir()
+	store, err := NewStore(baseDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	// 1. Read-only lookups (LoadExisting, EvaluateFinishGate, Brainstorm status) do NOT allocate RAM or disk files.
+	if _, err := store.LoadExisting("https://ghost.example.com", ""); !errors.Is(err, ErrProjectNotFound) {
+		t.Fatalf("expected ErrProjectNotFound on untouched project, got %v", err)
+	}
+	verdict, err := store.EvaluateFinishGate("https://ghost.example.com", "", SessionBudgetState{})
+	if err != nil || !verdict.CanStop {
+		t.Fatalf("expected CanStop=true on untouched project, got %+v (err=%v)", verdict, err)
+	}
+	if _, err := store.Brainstorm(BrainstormInput{TargetURL: "https://ghost.example.com", Action: "status"}); !errors.Is(err, ErrBrainstormNotFound) {
+		t.Fatalf("expected ErrBrainstormNotFound on untouched project status, got %v", err)
+	}
+	entries, _ := os.ReadDir(baseDir)
+	if len(entries) != 0 || len(store.projects) != 0 {
+		t.Fatalf("expected zero disk folders and zero cached projects after read-only checks, got disk=%d mem=%d", len(entries), len(store.projects))
+	}
+
+	// 2. In-memory FIFO cache cap (maxCachedProjects = 512).
+	memStore, _ := NewStore("")
+	for i := range maxCachedProjects + 20 {
+		_, err := memStore.Record(RecordInput{
+			TargetURL: fmt.Sprintf("https://host-%d.example.com", i),
+			Endpoint:  "/v1/ping",
+			Severity:  "low",
+			Summary:   "ok",
+		})
+		if err != nil {
+			t.Fatalf("memStore.Record %d: %v", i, err)
+		}
+	}
+	if len(memStore.projects) != maxCachedProjects || len(memStore.order) != maxCachedProjects {
+		t.Fatalf("expected in-memory cache capped at %d, got projects=%d order=%d", maxCachedProjects, len(memStore.projects), len(memStore.order))
+	}
+	if _, err := memStore.LoadExisting("https://host-0.example.com", ""); !errors.Is(err, ErrProjectNotFound) {
+		t.Fatalf("expected oldest entry host-0 evicted from FIFO cache, got %v", err)
+	}
+
+	// 3. Vote cap (maxVotesPerProposal = 128) and brainstorm.jsonl size cap (maxBrainstormLogBytes).
+	target := "https://cap.example.com"
+	bar, err := store.Brainstorm(BrainstormInput{TargetURL: target, Action: "open", Participants: 4})
+	if err != nil {
+		t.Fatalf("Brainstorm open: %v", err)
+	}
+	propBar, err := store.Brainstorm(BrainstormInput{TargetURL: target, Action: "propose", BarID: bar.ID, AgentID: "agent-1", Hypothesis: "test hypothesis"})
+	if err != nil {
+		t.Fatalf("Brainstorm propose: %v", err)
+	}
+	propID := propBar.Proposals[0].ID
+	for i := range maxVotesPerProposal {
+		if _, vErr := store.Brainstorm(BrainstormInput{
+			TargetURL:  target,
+			Action:     "vote",
+			BarID:      bar.ID,
+			ProposalID: propID,
+			AgentID:    fmt.Sprintf("voter-%d", i),
+			Verdict:    "support",
+		}); vErr != nil {
+			t.Fatalf("vote %d failed: %v", i, vErr)
+		}
+	}
+	if _, overErr := store.Brainstorm(BrainstormInput{
+		TargetURL:  target,
+		Action:     "vote",
+		BarID:      bar.ID,
+		ProposalID: propID,
+		AgentID:    "voter-overflow",
+		Verdict:    "support",
+	}); overErr == nil {
+		t.Fatalf("expected error when exceeding maxVotesPerProposal (%d)", maxVotesPerProposal)
+	}
+
+	pmLoaded, _ := store.LoadExisting(target, "")
+	logPath := filepath.Join(pmLoaded.ProjectDir, "brainstorm.jsonl")
+	if err := os.Truncate(logPath, maxBrainstormLogBytes); err != nil {
+		t.Fatalf("truncate brainstorm.jsonl: %v", err)
+	}
+	if _, convErr := store.Brainstorm(BrainstormInput{TargetURL: target, Action: "converge", BarID: bar.ID}); convErr != nil {
+		t.Fatalf("converge at log cap failed: %v", convErr)
+	}
+	if st, statErr := os.Stat(logPath); statErr != nil || st.Size() > maxBrainstormLogBytes {
+		t.Fatalf("expected brainstorm.jsonl capped at %d bytes, got stat=%v err=%v", maxBrainstormLogBytes, st, statErr)
+	}
+
+	// 4. On-disk project directory cap (maxDiskProjects = 512).
+	diskCapDir := t.TempDir()
+	for i := range maxDiskProjects {
+		if err := os.Mkdir(filepath.Join(diskCapDir, fmt.Sprintf("proj-%03d-abcdef", i)), 0o700); err != nil {
+			t.Fatalf("mkdir %d: %v", i, err)
+		}
+	}
+	diskStore, err := NewStore(diskCapDir)
+	if err != nil {
+		t.Fatalf("NewStore diskCapDir: %v", err)
+	}
+	if _, err := diskStore.Record(RecordInput{TargetURL: "https://overflow.example.com", Endpoint: "/v1", Severity: "low", Summary: "x"}); err == nil {
+		t.Fatalf("expected error when exceeding maxDiskProjects (%d)", maxDiskProjects)
 	}
 }
 

@@ -37,14 +37,21 @@ const RoleCritic = "critic"
 const RoleGuard = "guard"
 
 const (
-	maxProjectFindings = 512
-	maxProjectRoutes   = 1024
-	maxProjectLeads    = 256
-	maxProjectChains   = 128
-	maxBrainstorms     = 64
-	maxProposalsPerBar = 64
-	maxTextBytes       = 1024
+	maxCachedProjects     = 512
+	maxDiskProjects       = 512
+	maxProjectFindings    = 512
+	maxProjectRoutes      = 1024
+	maxProjectLeads       = 256
+	maxProjectChains      = 128
+	maxBrainstorms        = 64
+	maxProposalsPerBar    = 64
+	maxVotesPerProposal   = 128
+	maxBrainstormLogBytes = 4 << 20 // 4 MiB
+	maxTextBytes          = 1024
 )
+
+// ErrProjectNotFound is returned by read-only lookups when no project memory exists in RAM or on disk.
+var ErrProjectNotFound = errors.New("project memory not found")
 
 // ErrBrainstormNotFound is returned when a bar_id cannot be found in project memory.
 var ErrBrainstormNotFound = errors.New("brainstorm session not found")
@@ -278,6 +285,7 @@ type Store struct {
 	mu       sync.Mutex
 	baseDir  string
 	projects map[string]*ProjectMemory
+	order    []string
 }
 
 // NewStore creates a project memory Store backed by baseDir (or pure in-memory when baseDir is empty).
@@ -473,6 +481,18 @@ func SummarizeRoles(roster []RoleAssignment) []RoleSummary {
 	return out
 }
 
+// LoadExisting loads an existing project memory from RAM or disk without creating new directories or caching empty entries.
+func (s *Store) LoadExisting(targetURL, explicitProject string) (ProjectMemory, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	pm, err := s.loadExistingLocked(targetURL, explicitProject)
+	if err != nil {
+		return ProjectMemory{}, err
+	}
+	return cloneProjectMemory(pm), nil
+}
+
 // LoadOrInit loads an existing project memory from memory/disk or initializes a fresh one for targetURL/project.
 func (s *Store) LoadOrInit(targetURL, explicitProject string) (ProjectMemory, error) {
 	s.mu.Lock()
@@ -494,14 +514,17 @@ func (s *Store) LoadOrInit(targetURL, explicitProject string) (ProjectMemory, er
 	return cloneProjectMemory(pm), nil
 }
 
-// BriefForLaunch initializes/loads project memory and returns a compact onboarding brief for newly spawned agents.
+// BriefForLaunch loads existing project memory (if any) and returns a compact onboarding brief for newly spawned agents.
 func (s *Store) BriefForLaunch(targetURL, explicitProject string, workerCount int) ProjectBrief {
-	pm, err := s.LoadOrInit(targetURL, explicitProject)
+	roster := AssignColonyRoles(workerCount)
+	pm, err := s.LoadExisting(targetURL, explicitProject)
 	if err != nil {
 		slug := SlugifyTarget(targetURL, explicitProject)
-		return ProjectBrief{ProjectSlug: slug}
+		return ProjectBrief{
+			ProjectSlug:  slug,
+			ColonyRoster: SummarizeRoles(roster),
+		}
 	}
-	roster := AssignColonyRoles(workerCount)
 	routes := pm.KnownRoutes
 	if len(routes) > 64 {
 		routes = routes[len(routes)-64:]
@@ -675,8 +698,11 @@ func (s *Store) EvaluateFinishGate(targetURL, explicitProject string, budget Ses
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	pm, err := s.getOrLoadLocked(targetURL, explicitProject)
-	if err != nil {
+	pm, err := s.loadExistingLocked(targetURL, explicitProject)
+	if errors.Is(err, ErrProjectNotFound) {
+		empty := ProjectMemory{ProjectSlug: SlugifyTarget(targetURL, explicitProject)}
+		pm = &empty
+	} else if err != nil {
 		return FinishVerdict{}, err
 	}
 	recomputeStats(pm)
@@ -734,14 +760,29 @@ func (s *Store) Brainstorm(in BrainstormInput) (BarSession, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	pm, err := s.getOrLoadLocked(in.TargetURL, in.Project)
-	if err != nil {
-		return BarSession{}, err
-	}
 	nowUTC := time.Now().UTC().Format(time.RFC3339)
 	action := strings.ToLower(strings.TrimSpace(in.Action))
 	if action == "" {
 		action = "status"
+	}
+
+	var (
+		pm  *ProjectMemory
+		err error
+	)
+	if action == "open" {
+		pm, err = s.getOrLoadLocked(in.TargetURL, in.Project)
+		if err != nil {
+			return BarSession{}, err
+		}
+	} else {
+		pm, err = s.loadExistingLocked(in.TargetURL, in.Project)
+		if errors.Is(err, ErrProjectNotFound) {
+			return BarSession{}, ErrBrainstormNotFound
+		}
+		if err != nil {
+			return BarSession{}, err
+		}
 	}
 
 	switch action {
@@ -902,6 +943,9 @@ func (s *Store) Brainstorm(in BrainstormInput) (BarSession, error) {
 			}
 		}
 		if !replaced {
+			if len(bar.Proposals[propIdx].Votes) >= maxVotesPerProposal {
+				return BarSession{}, fmt.Errorf("proposal %s reached vote limit (%d)", bar.Proposals[propIdx].ID, maxVotesPerProposal)
+			}
 			bar.Proposals[propIdx].Votes = append(bar.Proposals[propIdx].Votes, vote)
 		}
 		bar.Proposals[propIdx].PheromoneScore = computePheromone(bar.Proposals[propIdx], pm)
@@ -939,6 +983,85 @@ func (s *Store) Brainstorm(in BrainstormInput) (BarSession, error) {
 	}
 }
 
+func (s *Store) cacheProjectLocked(slug string, pm *ProjectMemory) {
+	if _, exists := s.projects[slug]; !exists {
+		for len(s.order) >= maxCachedProjects {
+			oldest := s.order[0]
+			s.order = s.order[1:]
+			delete(s.projects, oldest)
+		}
+		s.order = append(s.order, slug)
+	}
+	s.projects[slug] = pm
+}
+
+func (s *Store) checkNewDiskProjectCapacityLocked(projDir string) error {
+	if s.baseDir == "" || projDir == "" {
+		return nil
+	}
+	if info, err := os.Stat(projDir); err == nil && info.IsDir() {
+		return nil
+	}
+	entries, err := os.ReadDir(s.baseDir)
+	if err != nil {
+		return fmt.Errorf("read projects directory: %w", err)
+	}
+	dirCount := 0
+	for _, entry := range entries {
+		if entry.IsDir() {
+			dirCount++
+		}
+	}
+	if dirCount >= maxDiskProjects {
+		return fmt.Errorf("project directory limit (%d) reached", maxDiskProjects)
+	}
+	return nil
+}
+
+func (s *Store) ensureProjectDirLocked(projDir string) error {
+	if s.baseDir == "" || projDir == "" {
+		return nil
+	}
+	if err := s.checkNewDiskProjectCapacityLocked(projDir); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		return fmt.Errorf("mkdir project folder: %w", err)
+	}
+	return nil
+}
+
+func (s *Store) loadExistingLocked(targetURL, explicitProject string) (*ProjectMemory, error) {
+	slug := SlugifyTarget(targetURL, explicitProject)
+	if pm, ok := s.projects[slug]; ok {
+		return pm, nil
+	}
+	if s.baseDir == "" {
+		return nil, ErrProjectNotFound
+	}
+	projDir := filepath.Join(s.baseDir, slug)
+	memPath := filepath.Join(projDir, "memory.json")
+	raw, err := os.ReadFile(memPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, ErrProjectNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read project memory %s: %w", memPath, err)
+	}
+	var loaded ProjectMemory
+	if jsonErr := json.Unmarshal(raw, &loaded); jsonErr != nil {
+		return nil, fmt.Errorf("corrupt project memory %s: %w", memPath, jsonErr)
+	}
+	loaded.ProjectSlug = slug
+	loaded.ProjectDir = projDir
+	if loaded.TargetURL == "" && strings.TrimSpace(targetURL) != "" {
+		loaded.TargetURL = strings.TrimSpace(targetURL)
+	}
+	recomputeStats(&loaded)
+	s.cacheProjectLocked(slug, &loaded)
+	return &loaded, nil
+}
+
 func (s *Store) getOrLoadLocked(targetURL, explicitProject string) (*ProjectMemory, error) {
 	slug := SlugifyTarget(targetURL, explicitProject)
 	if pm, ok := s.projects[slug]; ok {
@@ -961,9 +1084,12 @@ func (s *Store) getOrLoadLocked(targetURL, explicitProject string) (*ProjectMemo
 					loaded.TargetURL = strings.TrimSpace(targetURL)
 				}
 				recomputeStats(&loaded)
-				s.projects[slug] = &loaded
+				s.cacheProjectLocked(slug, &loaded)
 				return &loaded, nil
 			}
+		}
+		if err := s.checkNewDiskProjectCapacityLocked(projDir); err != nil {
+			return nil, err
 		}
 	}
 
@@ -975,7 +1101,7 @@ func (s *Store) getOrLoadLocked(targetURL, explicitProject string) (*ProjectMemo
 		UpdatedUTC:  nowUTC,
 	}
 	recomputeStats(pm)
-	s.projects[slug] = pm
+	s.cacheProjectLocked(slug, pm)
 	return pm, nil
 }
 
@@ -983,8 +1109,8 @@ func (s *Store) persistLocked(pm *ProjectMemory) error {
 	if s.baseDir == "" || pm.ProjectDir == "" {
 		return nil
 	}
-	if err := os.MkdirAll(pm.ProjectDir, 0o700); err != nil {
-		return fmt.Errorf("mkdir project folder: %w", err)
+	if err := s.ensureProjectDirLocked(pm.ProjectDir); err != nil {
+		return err
 	}
 	memBytes, err := json.MarshalIndent(pm, "", "  ")
 	if err != nil {
@@ -1000,7 +1126,7 @@ func (s *Store) appendBrainstormEventLocked(pm *ProjectMemory, action string, ba
 	if s.baseDir == "" || pm.ProjectDir == "" {
 		return nil
 	}
-	if err := os.MkdirAll(pm.ProjectDir, 0o700); err != nil {
+	if err := s.ensureProjectDirLocked(pm.ProjectDir); err != nil {
 		return err
 	}
 	entry := map[string]any{
@@ -1016,7 +1142,11 @@ func (s *Store) appendBrainstormEventLocked(pm *ProjectMemory, action string, ba
 	if err != nil {
 		return err
 	}
-	f, err := os.OpenFile(filepath.Join(pm.ProjectDir, "brainstorm.jsonl"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	logPath := filepath.Join(pm.ProjectDir, "brainstorm.jsonl")
+	if info, statErr := os.Stat(logPath); statErr == nil && info.Size()+int64(len(line)+1) > maxBrainstormLogBytes {
+		return nil
+	}
+	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}

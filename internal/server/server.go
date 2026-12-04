@@ -550,8 +550,12 @@ func (e *Engine) handleProjectGet(w http.ResponseWriter, r *http.Request) {
 	}
 	slug := strings.TrimSpace(r.PathValue("slug"))
 	target := strings.TrimSpace(r.URL.Query().Get("target"))
-	pm, err := e.hive.LoadOrInit(target, slug)
+	pm, err := e.hive.LoadExisting(target, slug)
 	if err != nil {
+		if errors.Is(err, hive.ErrProjectNotFound) {
+			writeDetailError(w, http.StatusNotFound, apperr.New(apperr.CodeProjectNotFound, err.Error(), "Record a finding or initialize project memory first.", false))
+			return
+		}
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
 		return
 	}

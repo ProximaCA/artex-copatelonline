@@ -464,4 +464,17 @@ func TestProjectMemoryAuthFailClosedAndNoPathDisclosure(t *testing.T) {
 	if strings.Contains(string(recBody), "project_dir") || strings.Contains(string(recBody), projDir) {
 		t.Fatalf("expected project_dir path omitted from JSON response, got %s", string(recBody))
 	}
+
+	// 4. GET /api/v1/projects/{slug} on nonexistent project returns 404 without creating directories on disk.
+	missingReq, _ := http.NewRequest(http.MethodGet, authTS.URL+"/api/v1/projects/nonexistent-project-slug", nil)
+	missingReq.Header.Set("Authorization", "Bearer proj-secret")
+	missingResp, err := http.DefaultClient.Do(missingReq)
+	if err != nil || missingResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on nonexistent project GET, got %v (err=%v)", missingResp, err)
+	}
+	_ = missingResp.Body.Close()
+	dirEntries, _ := os.ReadDir(projDir)
+	if len(dirEntries) != 1 {
+		t.Fatalf("expected only 1 recorded project directory on disk (no GET side effects), got %d", len(dirEntries))
+	}
 }

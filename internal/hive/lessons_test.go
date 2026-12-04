@@ -330,3 +330,10 @@ func TestWriteFileAtomicCleansTempFileOnRenameFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestCanonicalLessonFixHandlesARTEXDispatchFailed(t *testing.T) {
+	fix := canonicalLessonFix("copatel_session_start", "ARTEX_DISPATCH_FAILED")
+	if !strings.Contains(fix, "fallback_local=true") {
+		t.Fatalf("expected canonical ARTEX fallback fix for ARTEX_DISPATCH_FAILED, got %q", fix)
+	}
+}

@@ -394,7 +394,7 @@ func canonicalLessonFix(tool, errCode string) string {
 		return "Each agent proposes once per brainstorm round; wait for peers or pass advance_round=true to open the next round."
 	case "BRAINSTORM_NOT_FOUND":
 		return "Call copatel_hive_brainstorm(action=\"open\") before propose, vote, or converge."
-	case "ARTEX_UNREACHABLE", "ARTEX_TIMEOUT", "ARTEX_BAD_GATEWAY":
+	case "ARTEX_UNREACHABLE", "ARTEX_TIMEOUT", "ARTEX_DISPATCH_FAILED", "ARTEX_BAD_GATEWAY":
 		return "ARTEX bridge is degraded or unreachable; pass fallback_local=true on copatel_session_start to keep running locally without stalling."
 	case "UNKNOWN_TOOL":
 		return "Check tools/list for the 13 canonical copatel_* tools (shorthand aliases like plan, session_start, rci_cycle, cheatsheet are accepted)."

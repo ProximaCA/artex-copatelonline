@@ -390,6 +390,57 @@ func TestStoreResourceBoundsAndReadOnlyNoSideEffects(t *testing.T) {
 	}
 }
 
+func TestCorruptOrUnreadableMemoryJSONNeverOverwritten(t *testing.T) {
+	baseDir := t.TempDir()
+	target := "https://durable.example.com"
+	slug := SlugifyTarget(target, "")
+	projDir := filepath.Join(baseDir, slug)
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+
+	// 1. Malformed memory.json must return an error and preserve original file bytes.
+	corruptBytes := []byte(`{"project_slug":"broken", INVALID JSON`)
+	memPath := filepath.Join(projDir, "memory.json")
+	if err := os.WriteFile(memPath, corruptBytes, 0o600); err != nil {
+		t.Fatalf("write corrupt memory.json: %v", err)
+	}
+	store, err := NewStore(baseDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	if _, err := store.Record(RecordInput{TargetURL: target, Endpoint: "/v1/me", Severity: "medium", Summary: "idor"}); err == nil {
+		t.Fatalf("expected Record to fail on corrupt memory.json instead of overwriting")
+	}
+	afterBytes, _ := os.ReadFile(memPath)
+	if string(afterBytes) != string(corruptBytes) {
+		t.Fatalf("corrupt memory.json was overwritten: got %q", string(afterBytes))
+	}
+
+	// 2. Valid JSON with empty project_slug canonicalizes ProjectSlug to slug on load.
+	validNoSlug := []byte(`{"target_url":"https://durable.example.com","findings":[{"id":"F-001","severity":"medium","category":"idor_read","endpoint":"/v1/me","summary":"preserved"}]}`)
+	if err := os.WriteFile(memPath, validNoSlug, 0o600); err != nil {
+		t.Fatalf("write validNoSlug: %v", err)
+	}
+	pm, err := store.LoadOrInit(target, "")
+	if err != nil {
+		t.Fatalf("expected LoadOrInit to succeed on valid JSON with empty project_slug, got %v", err)
+	}
+	if pm.ProjectSlug != slug || len(pm.Findings) != 1 {
+		t.Fatalf("expected canonical ProjectSlug=%q and 1 preserved finding, got %+v", slug, pm)
+	}
+
+	// 3. Non-ENOENT read error (directory at memory.json path) returns an error instead of empty state.
+	unreadableTarget := "https://ioerr.example.com"
+	unreadableSlug := SlugifyTarget(unreadableTarget, "")
+	if err := os.MkdirAll(filepath.Join(baseDir, unreadableSlug, "memory.json"), 0o700); err != nil {
+		t.Fatalf("mkdir memory.json dir: %v", err)
+	}
+	if _, err := store.LoadOrInit(unreadableTarget, ""); err == nil {
+		t.Fatalf("expected non-ENOENT I/O read failure to return an error")
+	}
+}
+
 func BenchmarkConcurrentColonyRecordAndBrainstorm(b *testing.B) {
 	store, err := NewStore(b.TempDir())
 	if err != nil {

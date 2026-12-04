@@ -1063,46 +1063,37 @@ func (s *Store) loadExistingLocked(targetURL, explicitProject string) (*ProjectM
 }
 
 func (s *Store) getOrLoadLocked(targetURL, explicitProject string) (*ProjectMemory, error) {
-	slug := SlugifyTarget(targetURL, explicitProject)
-	if pm, ok := s.projects[slug]; ok {
+	pm, err := s.loadExistingLocked(targetURL, explicitProject)
+	if err == nil {
 		if pm.TargetURL == "" && strings.TrimSpace(targetURL) != "" {
 			pm.TargetURL = strings.TrimSpace(targetURL)
 		}
 		return pm, nil
 	}
+	if !errors.Is(err, ErrProjectNotFound) {
+		return nil, err
+	}
 
+	slug := SlugifyTarget(targetURL, explicitProject)
 	nowUTC := time.Now().UTC().Format(time.RFC3339)
 	var projDir string
 	if s.baseDir != "" {
 		projDir = filepath.Join(s.baseDir, slug)
-		memPath := filepath.Join(projDir, "memory.json")
-		if raw, err := os.ReadFile(memPath); err == nil {
-			var loaded ProjectMemory
-			if jsonErr := json.Unmarshal(raw, &loaded); jsonErr == nil && loaded.ProjectSlug != "" {
-				loaded.ProjectDir = projDir
-				if loaded.TargetURL == "" && strings.TrimSpace(targetURL) != "" {
-					loaded.TargetURL = strings.TrimSpace(targetURL)
-				}
-				recomputeStats(&loaded)
-				s.cacheProjectLocked(slug, &loaded)
-				return &loaded, nil
-			}
-		}
 		if err := s.checkNewDiskProjectCapacityLocked(projDir); err != nil {
 			return nil, err
 		}
 	}
 
-	pm := &ProjectMemory{
+	created := &ProjectMemory{
 		ProjectSlug: slug,
 		TargetURL:   strings.TrimSpace(targetURL),
 		ProjectDir:  projDir,
 		CreatedUTC:  nowUTC,
 		UpdatedUTC:  nowUTC,
 	}
-	recomputeStats(pm)
-	s.cacheProjectLocked(slug, pm)
-	return pm, nil
+	recomputeStats(created)
+	s.cacheProjectLocked(slug, created)
+	return created, nil
 }
 
 func (s *Store) persistLocked(pm *ProjectMemory) error {

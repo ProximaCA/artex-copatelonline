@@ -3,8 +3,8 @@ services:
     build:
       context: .
       args:
-        VERSION: ${COPATEL_VERSION:-v2.8.0}
-    image: copatel:${COPATEL_VERSION:-v2.8.0}
+        VERSION: ${COPATEL_VERSION:-v2.9.0}
+    image: copatel:${COPATEL_VERSION:-v2.9.0}
     ports:
       - "${COPATEL_BIND_ADDR:-127.0.0.1}:8790:8790"
     environment:

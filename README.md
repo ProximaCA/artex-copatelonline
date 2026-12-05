@@ -32,7 +32,7 @@ An open-source, clean-room orchestrator and companion launcher for [ARTEX](https
 | **1. Agent Lego Setup Guide (`AGENTS.md`)** | [AGENTS.md](https://github.com/ProximaCA/artex-copatelonline/blob/main/AGENTS.md) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/AGENTS.md` |
 | **2. Autonomous 2-Wave Skill (`SKILL.md`)** | [skills/copatel-matrix-guard/SKILL.md](https://github.com/ProximaCA/artex-copatelonline/blob/main/skills/copatel-matrix-guard/SKILL.md) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/skills/copatel-matrix-guard/SKILL.md` |
 | **3. Drop-in MCP Manifest (`.mcp.json`)** | [.mcp.json](https://github.com/ProximaCA/artex-copatelonline/blob/main/.mcp.json) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/.mcp.json` |
-| **4. Prebuilt Static Binaries (`v2.8.0`)** | [Releases (`darwin`/`linux`/`windows`)](https://github.com/ProximaCA/artex-copatelonline/releases/latest) | `go install github.com/ProximaCA/artex-copatelonline/cmd/copatel@latest` |
+| **4. Prebuilt Static Binaries (`v2.9.0`)** | [Releases (`darwin`/`linux`/`windows`)](https://github.com/ProximaCA/artex-copatelonline/releases/latest) | `go install github.com/ProximaCA/artex-copatelonline/cmd/copatel@latest` |
 | **5. Open Protocol & Conformance (`v1.0`)** | [spec/copatel-protocol.v1.json](https://github.com/ProximaCA/artex-copatelonline/blob/main/spec/copatel-protocol.v1.json) · [CONTRIBUTING.md](https://github.com/ProximaCA/artex-copatelonline/blob/main/CONTRIBUTING.md) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/spec/vectors.json` |
 | **6. Empirical Simulation & Datasets** | [ProximaCA/cyber-matrix-bench](https://github.com/ProximaCA/cyber-matrix-bench) | `https://raw.githubusercontent.com/ProximaCA/cyber-matrix-bench/main/results/swarm_1000_study.json` |
 
@@ -128,6 +128,11 @@ Head-to-head stdio MCP execution across 20 multi-agent enterprise campaigns (`8`
 | Total Campaign Spend (`$`) | `$53.60` | `$59.20` | **`$44.80`** | **`-24.3%`** / **`-16.4%`** |
 | Net Business ROI (`EV / $`) | `0x` | `4,087.8x` | **`5,401.8x`** | **`+32.1%` (`+1,314x`)** / **`+∞`** |
 | RPG XP, Achievements & Fleet Analytics | — | — | **`33,100 XP · Lv.19 · 7/8 Ach · 12 Agents`** | **New (`/swarm` Pixel HQ)** |
+
+**Session-Resumption Hook Benchmark (`v2.2.2` vs `v2.8.0` vs `v2.9.0`, Issue [#1](https://github.com/ProximaCA/artex-copatelonline/issues/1), 15 campaigns × 2 worker restarts `#26→#27→#28`):**
+- Warm restores with preserved `Wave1/Wave2` spend & M3 branches: `0/30` (`v2.2.2`) → `0/30` (`v2.8.0`) → **`30/30 (100%)`** (`v2.9.0`)
+- MCP round-trips per restart: `4.0` (`v2.2.2`) → `3.0` (`v2.8.0`) → **`1.0`** (`-66.7%` vs `v2.8.0`, `-75.0%` vs `v2.2.2`)
+- Re-warm tokens saved: **`232,200` tokens** (`12.09%` average worker-iteration budget saved, `0` cold re-warm tokens burned, `15/15` graceful expired-token fallbacks).
 
 > Full raw JSONL logs, statistical tests, and Docker reproduction scripts are open-sourced in **[github.com/ProximaCA/cyber-matrix-bench](https://github.com/ProximaCA/cyber-matrix-bench)**.
 

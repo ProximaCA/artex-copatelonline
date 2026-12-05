@@ -32,7 +32,6 @@
     "internal/hive/rpg",
     "internal/hive/lessons",
     "internal/bridge",
-    "internal/bridge/control",
     "internal/rci",
     "internal/mcp",
     "internal/server",

@@ -188,7 +188,7 @@ func (e *Engine) finishHTTPLaunch(w http.ResponseWriter, r *http.Request, req pl
 				writeDetailError(w, http.StatusBadGateway, d)
 				return
 			}
-			plan := planner.Compute(req, planner.DefaultCatalog())
+			plan := planner.Compute(req, bridge.DefaultProfiles())
 			sess := e.registry.Create(plan)
 			res.ProjectBrief = e.attachProjectBrief(sess, req, plan, r)
 			bs := e.artex.ProbeSessionBridge(r.Context(), false, "")
@@ -241,7 +241,7 @@ func (e *Engine) finishHTTPLaunch(w http.ResponseWriter, r *http.Request, req pl
 		return
 	}
 
-	plan := planner.Compute(req, planner.DefaultCatalog())
+	plan := planner.Compute(req, bridge.DefaultProfiles())
 	sess := e.registry.Create(plan)
 	res.ProjectBrief = e.attachProjectBrief(sess, req, plan, r)
 	res.SessionID = sess.ID

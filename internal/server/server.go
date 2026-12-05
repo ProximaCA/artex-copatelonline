@@ -364,7 +364,7 @@ func (e *Engine) handleProfiles(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		d := apperr.ClassifyBridgeError(err, false)
-		profiles = planner.DefaultCatalog()
+		profiles = bridge.DefaultProfiles()
 		resp["bridge_error"] = err.Error()
 		resp["bridge_error_code"] = d.Code
 	}

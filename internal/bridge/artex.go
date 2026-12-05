@@ -145,7 +145,7 @@ func (c *Client) fetchProfiles(callerCtx context.Context, maxWait time.Duration)
 		return nil, err
 	}
 	if len(env.Profiles) == 0 {
-		def := planner.DefaultCatalog()
+		def := DefaultProfiles()
 		c.recordSuccess(def)
 		return def, nil
 	}

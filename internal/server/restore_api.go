@@ -237,7 +237,7 @@ func (e *Engine) restoreWarmSessionHTTP(
 		if e.artex != nil && e.artex.Enabled() && e.authorizedBridgeDispatch(r) {
 			return e.artex.FetchProfilesCached(ctx)
 		}
-		return planner.DefaultCatalog()
+		return bridge.DefaultProfiles()
 	})
 	if err != nil {
 		return bridge.LaunchResult{}, err

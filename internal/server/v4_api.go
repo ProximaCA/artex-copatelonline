@@ -133,7 +133,8 @@ func (e *Engine) applyStoredRoleModels(req *planner.PlanRequest) {
 		}
 		merged[role] = model
 	}
-	if defaultModel != "" {
+	maps.Copy(merged, req.RoleModels)
+	if defaultModel != "" && strings.TrimSpace(merged["default"]) == "" {
 		if !explicitRoutine && !explicitFlagship {
 			merged["default"] = defaultModel
 		} else {
@@ -145,7 +146,6 @@ func (e *Engine) applyStoredRoleModels(req *planner.PlanRequest) {
 			}
 		}
 	}
-	maps.Copy(merged, req.RoleModels)
 	if len(merged) > 0 {
 		req.RoleModels = merged
 	}

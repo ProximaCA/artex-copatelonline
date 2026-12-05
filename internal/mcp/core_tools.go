@@ -201,7 +201,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 				if !req.FallbackLocal {
 					return errToolDetail(d)
 				}
-				plan := planner.Compute(req, planner.DefaultCatalog())
+				plan := planner.Compute(req, bridge.DefaultProfiles())
 				sess := s.cfg.Registry.Create(plan)
 				bs := s.cfg.Bridge.ProbeSessionBridge(ctx, false, "")
 				res.ARTEXBridge = &bs
@@ -238,7 +238,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			s.finalizeLaunchedSession(ctx, sess, req, plan, &res, fallbackReason, httpReq)
 			return okTool(res)
 		}
-		plan := planner.Compute(req, planner.DefaultCatalog())
+		plan := planner.Compute(req, bridge.DefaultProfiles())
 		sess := s.cfg.Registry.Create(plan)
 		s.finalizeLaunchedSession(ctx, sess, req, plan, &res, fallbackReason, httpReq)
 		return okTool(res)
@@ -361,10 +361,10 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			pool, err = s.cfg.Bridge.FetchProfiles(pctx)
 			cancel()
 			if err != nil || len(pool) == 0 {
-				pool = planner.DefaultCatalog()
+				pool = bridge.DefaultProfiles()
 			}
 		} else {
-			pool = planner.DefaultCatalog()
+			pool = bridge.DefaultProfiles()
 		}
 		out := map[string]any{
 			"artex_configured": configured,
@@ -640,12 +640,12 @@ func (s *Server) fetchPool(ctx context.Context) []planner.ModelProfile {
 	if s.cfg.Bridge != nil && s.cfg.Bridge.Enabled() {
 		return s.cfg.Bridge.FetchProfilesCached(ctx)
 	}
-	return planner.DefaultCatalog()
+	return bridge.DefaultProfiles()
 }
 
 func (s *Server) fetchPoolForRequest(ctx context.Context, httpReq *http.Request) []planner.ModelProfile {
 	if s.cfg.Bridge != nil && s.cfg.Bridge.Enabled() && s.canUseBridge(httpReq) {
 		return s.cfg.Bridge.FetchProfilesCached(ctx)
 	}
-	return planner.DefaultCatalog()
+	return bridge.DefaultProfiles()
 }

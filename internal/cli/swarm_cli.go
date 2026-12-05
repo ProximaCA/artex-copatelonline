@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/hive"
@@ -21,11 +22,15 @@ func runBoard(args []string, stdout, stderr io.Writer) error {
 	action := fs.String("action", "status", "Action: status, sync, add, claim, complete, release, block, post, or handoff")
 	taskID := fs.String("task", "", "Task ID (TASK-xxx)")
 	title := fs.String("title", "", "Task title (for add)")
+	description := fs.String("description", "", "Optional task details (for add)")
 	priority := fs.String("priority", "P2", "Task priority: P0, P1, P2, or P3")
 	role := fs.String("role", "", "Colony role: scout, forager, alchemist, critic, or guard")
 	agent := fs.String("agent", "", "Calling agent ID")
 	toAgent := fs.String("to", "", "Recipient agent ID (for post or handoff)")
+	linked := fs.String("linked", "", "Optional linked item ID (CHAIN-xxx or LEAD-xxx)")
 	message := fs.String("message", "", "Relay message, blocker reason, or completion note")
+	kind := fs.String("kind", "", "Relay message kind: note, handoff, blocker, alert, or celebrate")
+	leaseMinutes := fs.Int("lease-minutes", 0, "Optional task lease duration in minutes (1-180)")
 	resolution := fs.String("resolution", "", "Resolution for complete: verified, ruled_out, or completed")
 	tokens := fs.Int("tokens", 0, "Tokens spent on task")
 	cost := fs.Float64("cost", 0, "USD cost spent on task")
@@ -38,46 +43,154 @@ func runBoard(args []string, stdout, stderr io.Writer) error {
 	if strings.TrimSpace(*target) == "" && strings.TrimSpace(*project) == "" {
 		return errors.New("board requires --target or --project")
 	}
-	dir := strings.TrimSpace(*projectsDir)
-	if dir == "" {
-		return errors.New("board requires a non-empty --projects-dir")
-	}
+
 	act := strings.ToLower(strings.TrimSpace(*action))
-	if act == "status" {
-		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
-			store, _ := hive.NewStore("")
-			board, bErr := store.SwarmBoardStatus(*target, *project)
-			if bErr != nil {
-				return bErr
-			}
-			return renderBoardOutput(stdout, hive.BoardResult{Action: "status", ProjectSlug: board.ProjectSlug, Board: board}, *asJSON)
+	if act == "" {
+		act = "status"
+	}
+	if err := validateBoardCLIArgs(act, *title, *agent, *taskID, *message, *leaseMinutes); err != nil {
+		return err
+	}
+
+	_, envExplicit := os.LookupEnv("COPATEL_PROJECTS_DIR")
+	flagExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "projects-dir" {
+			flagExplicit = true
 		}
+	})
+
+	slug := hive.SlugifyTarget(*target, *project)
+	dir, err := resolveSwarmProjectsDir("board", *projectsDir, flagExplicit || envExplicit, act == "status", []string{
+		filepath.Join(slug, "board.json"),
+		filepath.Join(slug, "memory.json"),
+	})
+	if err != nil {
+		return err
+	}
+	if act == "status" && dir == "" {
+		store, sErr := hive.NewStore("")
+		if sErr != nil {
+			return sErr
+		}
+		board, bErr := store.SwarmBoardStatus(*target, *project)
+		if bErr != nil {
+			return bErr
+		}
+		return renderBoardOutput(stdout, hive.BoardResult{Action: "status", ProjectSlug: board.ProjectSlug, Board: board}, *asJSON)
 	}
 	store, err := hive.NewStore(dir)
 	if err != nil {
 		return err
 	}
 	res, err := store.SwarmBoardOp(hive.BoardInput{
-		TargetURL:   *target,
-		Project:     *project,
-		Action:      act,
-		TaskID:      *taskID,
-		Title:       *title,
-		Priority:    *priority,
-		Role:        *role,
-		AgentID:     *agent,
-		ToAgent:     *toAgent,
-		Message:     *message,
-		Resolution:  *resolution,
-		TokensUsed:  *tokens,
-		CostUSD:     *cost,
-		DurationSec: *duration,
-		EVUSD:       *ev,
+		TargetURL:    *target,
+		Project:      *project,
+		Action:       act,
+		TaskID:       *taskID,
+		Title:        *title,
+		Description:  *description,
+		Priority:     *priority,
+		Role:         *role,
+		AgentID:      *agent,
+		ToAgent:      *toAgent,
+		LinkedItemID: *linked,
+		Message:      *message,
+		Kind:         *kind,
+		LeaseMinutes: *leaseMinutes,
+		Resolution:   *resolution,
+		TokensUsed:   *tokens,
+		CostUSD:      *cost,
+		DurationSec:  *duration,
+		EVUSD:        *ev,
 	})
 	if err != nil {
 		return err
 	}
 	return renderBoardOutput(stdout, res, *asJSON)
+}
+
+func validateBoardCLIArgs(act, title, agent, taskID, message string, leaseMinutes int) error {
+	if leaseMinutes < 0 {
+		return errors.New("lease-minutes must be non-negative")
+	}
+	switch act {
+	case "status", "sync":
+		return nil
+	case "add":
+		if strings.TrimSpace(title) == "" {
+			return errors.New("title is required to add a swarm task")
+		}
+		return nil
+	case "claim":
+		if strings.TrimSpace(agent) == "" {
+			return errors.New("agent_id is required to claim a swarm task")
+		}
+		return nil
+	case "complete", "release", "block":
+		if strings.TrimSpace(taskID) == "" {
+			return fmt.Errorf("task is required for board action %q", act)
+		}
+		return nil
+	case "post", "handoff":
+		if strings.TrimSpace(message) == "" {
+			return errors.New("message is required for post or handoff action")
+		}
+		return nil
+	default:
+		return fmt.Errorf("unsupported swarm board action %q (use status, sync, add, claim, complete, release, block, post, or handoff)", act)
+	}
+}
+
+func resolveSwarmProjectsDir(cmdName, rawDir string, explicit, readOnly bool, markerRelPaths []string) (string, error) {
+	if explicit {
+		dir := strings.TrimSpace(rawDir)
+		if dir == "" {
+			return "", fmt.Errorf("%s requires a non-empty --projects-dir", cmdName)
+		}
+		if readOnly {
+			info, err := os.Stat(dir)
+			if errors.Is(err, os.ErrNotExist) {
+				return "", nil
+			}
+			if err != nil {
+				return "", err
+			}
+			if !info.IsDir() {
+				return "", fmt.Errorf("projects-dir %q is not a directory", dir)
+			}
+		}
+		return dir, nil
+	}
+
+	candidates := []string{"data/projects", ".copatel/projects"}
+	for _, cand := range candidates {
+		for _, rel := range markerRelPaths {
+			_, err := os.Stat(filepath.Join(cand, rel))
+			if err == nil {
+				return cand, nil
+			}
+			if !errors.Is(err, os.ErrNotExist) {
+				return "", err
+			}
+		}
+	}
+	for _, cand := range candidates {
+		info, err := os.Stat(cand)
+		if err == nil {
+			if info.IsDir() {
+				return cand, nil
+			}
+			continue
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", err
+		}
+	}
+	if readOnly {
+		return "", nil
+	}
+	return ".copatel/projects", nil
 }
 
 func renderBoardOutput(stdout io.Writer, res hive.BoardResult, asJSON bool) error {
@@ -109,18 +222,29 @@ func runProfile(args []string, stdout, stderr io.Writer) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	dir := strings.TrimSpace(*projectsDir)
-	if strings.TrimSpace(*operatorName) == "" {
-		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
-			dir = ""
+
+	_, envExplicit := os.LookupEnv("COPATEL_PROJECTS_DIR")
+	flagExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "projects-dir" {
+			flagExplicit = true
 		}
+	})
+
+	opName := strings.TrimSpace(*operatorName)
+	dir, err := resolveSwarmProjectsDir("profile", *projectsDir, flagExplicit || envExplicit, opName == "", []string{
+		filepath.Join("_global", "agents.json"),
+		filepath.Join("_global", "lessons.json"),
+	})
+	if err != nil {
+		return err
 	}
 	store, err := hive.NewStore(dir)
 	if err != nil {
 		return err
 	}
-	if strings.TrimSpace(*operatorName) != "" {
-		if err := store.RecordAgentActivity(hive.AgentActivityInput{OperatorName: *operatorName}); err != nil {
+	if opName != "" {
+		if err := store.RecordAgentActivity(hive.AgentActivityInput{OperatorName: opName}); err != nil {
 			return err
 		}
 	}

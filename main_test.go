@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -293,5 +294,108 @@ func TestCLIBoardAndProfileSubcommands(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Commander Rex") || !strings.Contains(out.String(), "alch-1") {
 		t.Fatalf("unexpected profile JSON output:\n%s", out.String())
+	}
+}
+
+func TestCLIBoardAndProfileReadOnlyAndDiscoveryParity(t *testing.T) {
+	// WR-08: empty --action ("") and invalid actions / missing args must not create --projects-dir on disk.
+	base := t.TempDir()
+	missingDir := filepath.Join(base, "never-created")
+	var out, errBuf bytes.Buffer
+	if err := cli.Run([]string{"board", "--projects-dir", missingDir, "--project", "ro-proj", "--action", ""}, "v2.8.0", &out, &errBuf); err != nil {
+		t.Fatalf("board empty action: %v", err)
+	}
+	if _, err := os.Stat(missingDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("board --action \"\" created missingDir on disk")
+	}
+	if err := cli.Run([]string{"board", "--projects-dir", missingDir, "--project", "ro-proj", "--action", "add"}, "v2.8.0", &out, &errBuf); err == nil {
+		t.Fatalf("expected error on board add without --title")
+	}
+	if _, err := os.Stat(missingDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid board add created missingDir on disk")
+	}
+	if err := cli.Run([]string{"board", "--projects-dir", missingDir, "--project", "ro-proj", "--action", "bogus"}, "v2.8.0", &out, &errBuf); err == nil {
+		t.Fatalf("expected error on unsupported board action")
+	}
+	if _, err := os.Stat(missingDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("invalid board action created missingDir on disk")
+	}
+
+	// WR-08: regular file as --projects-dir must return an error, not silently pretend empty.
+	regFile := filepath.Join(base, "not-a-dir")
+	if err := os.WriteFile(regFile, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write regFile: %v", err)
+	}
+	if err := cli.Run([]string{"board", "--projects-dir", regFile, "--project", "ro-proj", "--action", "status"}, "v2.8.0", &out, &errBuf); err == nil {
+		t.Fatalf("expected error when board --projects-dir points to regular file")
+	}
+	if err := cli.Run([]string{"profile", "--projects-dir", regFile}, "v2.8.0", &out, &errBuf); err == nil {
+		t.Fatalf("expected error when profile --projects-dir points to regular file")
+	}
+	// WR-08: empty --projects-dir with --operator must fail instead of silently discarding rename.
+	if err := cli.Run([]string{"profile", "--projects-dir", "", "--operator", "Rex"}, "v2.8.0", &out, &errBuf); err == nil {
+		t.Fatalf("expected error when profile --projects-dir is empty with --operator")
+	}
+
+	// IN-02: board CLI supports --description, --linked, --kind, --lease-minutes (and rejects negative lease).
+	flagDir := t.TempDir()
+	out.Reset()
+	if err := cli.Run([]string{
+		"board", "--projects-dir", flagDir, "--project", "flag-proj", "--action", "add",
+		"--title", "Check /api/v1/orders", "--description", "Detailed check", "--linked", "CHAIN-001", "--json",
+	}, "v2.8.0", &out, &errBuf); err != nil {
+		t.Fatalf("board add with --description/--linked: %v", err)
+	}
+	if !strings.Contains(out.String(), "Detailed check") || !strings.Contains(out.String(), "CHAIN-001") {
+		t.Fatalf("expected description and linked_item_id in board output:\n%s", out.String())
+	}
+	if err := cli.Run([]string{
+		"board", "--projects-dir", flagDir, "--project", "flag-proj", "--action", "claim",
+		"--agent", "scout-1", "--lease-minutes", "-1",
+	}, "v2.8.0", &out, &errBuf); err == nil {
+		t.Fatalf("expected error on negative --lease-minutes")
+	}
+	out.Reset()
+	if err := cli.Run([]string{
+		"board", "--projects-dir", flagDir, "--project", "flag-proj", "--action", "post",
+		"--agent", "scout-1", "--kind", "alert", "--message", "Watch rate limit", "--json",
+	}, "v2.8.0", &out, &errBuf); err != nil {
+		t.Fatalf("board post with --kind: %v", err)
+	}
+	if !strings.Contains(out.String(), `"kind": "alert"`) {
+		t.Fatalf("expected kind=alert in board post output:\n%s", out.String())
+	}
+
+	// WR-08: data/projects auto-discovery parity with copatel serve / hive / lessons.
+	workDir := t.TempDir()
+	t.Chdir(workDir)
+	t.Setenv("COPATEL_PROJECTS_DIR", "")
+	_ = os.Unsetenv("COPATEL_PROJECTS_DIR")
+
+	dataProjects := filepath.Join(workDir, "data", "projects")
+	store, err := hive.NewStore(dataProjects)
+	if err != nil {
+		t.Fatalf("NewStore data/projects: %v", err)
+	}
+	if _, err := store.SwarmBoardOp(hive.BoardInput{Project: "served-proj", Action: "add", Title: "Discovered from data/projects"}); err != nil {
+		t.Fatalf("seed board: %v", err)
+	}
+	if err := store.RecordAgentActivity(hive.AgentActivityInput{OperatorName: "DataDir Commander", AgentID: "scout-data", SessionsLaunched: 1}); err != nil {
+		t.Fatalf("seed profile: %v", err)
+	}
+
+	out.Reset()
+	if err := cli.Run([]string{"board", "--project", "served-proj", "--action", "status", "--json"}, "v2.8.0", &out, &errBuf); err != nil {
+		t.Fatalf("board auto-discovery from data/projects: %v", err)
+	}
+	if !strings.Contains(out.String(), "Discovered from data/projects") {
+		t.Fatalf("expected board auto-discovery to read data/projects, got:\n%s", out.String())
+	}
+	out.Reset()
+	if err := cli.Run([]string{"profile", "--json"}, "v2.8.0", &out, &errBuf); err != nil {
+		t.Fatalf("profile auto-discovery from data/projects: %v", err)
+	}
+	if !strings.Contains(out.String(), "DataDir Commander") {
+		t.Fatalf("expected profile auto-discovery to read data/projects, got:\n%s", out.String())
 	}
 }

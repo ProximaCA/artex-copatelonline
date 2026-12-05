@@ -848,8 +848,8 @@
     } catch (e) {
       if (e.message === 'UNAUTHORIZED') {
         liveMode = false;
-        document.getElementById('arenaTicker').textContent = 'Invalid or missing Admin Key — running safe local Demo Sandbox.';
         renderUI();
+        document.getElementById('arenaTicker').textContent = 'Invalid or missing Admin Key — running safe local Demo Sandbox.';
       } else {
         document.getElementById('arenaTicker').textContent = 'Live sync error: ' + e.message;
       }

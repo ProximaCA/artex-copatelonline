@@ -1216,7 +1216,8 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			xpDelta += hive.FindingXP(recRes.RecordedFinding.Severity)
 		}
 		normRes := strings.ToLower(strings.TrimSpace(in.Resolution))
-		if strings.HasPrefix(strings.ToUpper(recRes.ResolvedItemID), "CHAIN-") &&
+		if recRes.ResolutionChanged &&
+			strings.HasPrefix(strings.ToUpper(recRes.ResolvedItemID), "CHAIN-") &&
 			(normRes == "verified" || normRes == "confirmed" || normRes == "accepted") {
 			chainsVerified = 1
 			xpDelta += hive.ChainVerifiedXP

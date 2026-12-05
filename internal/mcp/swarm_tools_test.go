@@ -268,6 +268,21 @@ func TestMCPSessionProjectSlugChainXPStdioFallbackAndStorageErrors(t *testing.T)
 		t.Fatalf("expected XP=%d chains=1 after combo finding+confirmed chain, got XP=%d chains=%d", wantXP, pqAfterCombo.Agent.XP, pqAfterCombo.Agent.ChainsVerified)
 	}
 
+	// Pass-2 WR-02: re-resolving an already-verified CHAIN-* must NOT re-award ChainVerifiedXP or double-count ChainsVerified.
+	reResolve := srv.executeTool(context.Background(), "copatel_memory_record", json.RawMessage(`{
+		"project": "explicit-proj",
+		"resolve_id": "`+chainID+`",
+		"resolution": "verified",
+		"agent_id": "alch-xp"
+	}`), nil)
+	if reResolve.IsError {
+		t.Fatalf("reResolve failed: %s", reResolve.Content[0].Text)
+	}
+	pqAfterReResolve, _ := store.AgentProfileQuery("alch-xp")
+	if pqAfterReResolve.Agent.XP != wantXP || pqAfterReResolve.Agent.ChainsVerified != 1 {
+		t.Fatalf("re-resolving already-verified chain double-awarded XP/count: got XP=%d chains=%d want XP=%d chains=1", pqAfterReResolve.Agent.XP, pqAfterReResolve.Agent.ChainsVerified, wantXP)
+	}
+
 	// CR-04 & WR-11: corrupt memory.json sync and corrupt board.json overview return INTERNAL_ERROR with zero host path leakage.
 	badSlug := hive.SlugifyTarget("", "corrupt-mcp")
 	badDir := filepath.Join(dir, badSlug)

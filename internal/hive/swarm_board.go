@@ -562,7 +562,7 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		cp := *t
 		res.Task = &cp
 		dirty = true
-		if agentID != "" {
+		if agentID != "" && strings.EqualFold(prevOwner, agentID) {
 			activity = &AgentActivityInput{
 				AgentID:        agentID,
 				Role:           firstNonEmptyRole(role, cp.Role),
@@ -643,6 +643,7 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		kind := normalizeMessageKind(in.Kind, action)
 		taskID := sanitizeLessonIdentifier(in.TaskID, 32)
 		handedTask := false
+		handedPrevOwner := ""
 		if action == "handoff" && taskID != "" && to != "all" {
 			leaseTTL, leaseErr := resolveLeaseTTL(in.LeaseMinutes)
 			if leaseErr != nil {
@@ -663,6 +664,7 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 				return BoardResult{}, ownErr
 			}
 			prevOwner := t.OwnerAgentID
+			handedPrevOwner = prevOwner
 			t.Column = "in_progress"
 			t.OwnerAgentID = to
 			t.Blocked = false
@@ -700,8 +702,10 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		}
 		if handedTask && res.Task != nil {
 			if !strings.EqualFold(from, to) {
-				fromAct.Status = "idle"
-				fromAct.ClearTask = true
+				if strings.EqualFold(handedPrevOwner, from) {
+					fromAct.Status = "idle"
+					fromAct.ClearTask = true
+				}
 				handoffRecipient = &AgentActivityInput{
 					AgentID:          to,
 					Role:             res.Task.Role,

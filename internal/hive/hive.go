@@ -305,16 +305,17 @@ func (r *RecordInput) UnmarshalJSON(data []byte) error {
 
 // RecordResult reports the updated state and newly synthesized leads/chains after recording a signal.
 type RecordResult struct {
-	ProjectSlug     string           `json:"project_slug"`
-	ProjectDir      string           `json:"-"`
-	RecordedFinding *FindingSignal   `json:"recorded_finding,omitempty"`
-	FindingCreated  bool             `json:"finding_created,omitempty"`
-	FindingUpgraded bool             `json:"finding_upgraded,omitempty"`
-	ResolvedItemID  string           `json:"resolved_item_id,omitempty"`
-	NewLeads        []OpenLead       `json:"new_leads,omitempty"`
-	NewChains       []ChainCandidate `json:"new_chains,omitempty"`
-	Stats           ProjectStats     `json:"stats"`
-	NextDirectives  []string         `json:"next_directives,omitempty"`
+	ProjectSlug       string           `json:"project_slug"`
+	ProjectDir        string           `json:"-"`
+	RecordedFinding   *FindingSignal   `json:"recorded_finding,omitempty"`
+	FindingCreated    bool             `json:"finding_created,omitempty"`
+	FindingUpgraded   bool             `json:"finding_upgraded,omitempty"`
+	ResolvedItemID    string           `json:"resolved_item_id,omitempty"`
+	ResolutionChanged bool             `json:"resolution_changed,omitempty"`
+	NewLeads          []OpenLead       `json:"new_leads,omitempty"`
+	NewChains         []ChainCandidate `json:"new_chains,omitempty"`
+	Stats             ProjectStats     `json:"stats"`
+	NextDirectives    []string         `json:"next_directives,omitempty"`
 }
 
 // SessionBudgetState supplies optional runtime Wave-1/Wave-2 spend context to EvaluateFinishGate.
@@ -784,8 +785,9 @@ func (s *Store) Record(in RecordInput) (RecordResult, error) {
 
 	if resID := strings.TrimSpace(in.ResolveID); resID != "" {
 		status := normalizeResolution(in.Resolution)
-		if resolveItem(pm, resID, status) {
+		if matched, changed := resolveItemWithChange(pm, resID, status); matched {
 			res.ResolvedItemID = resID
+			res.ResolutionChanged = changed
 			dirty = true
 		}
 	}

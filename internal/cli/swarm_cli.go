@@ -165,6 +165,13 @@ func resolveSwarmProjectsDir(cmdName, rawDir string, explicit, readOnly bool, ma
 
 	candidates := []string{"data/projects", ".copatel/projects"}
 	for _, cand := range candidates {
+		info, cErr := os.Stat(cand)
+		if errors.Is(cErr, os.ErrNotExist) || (cErr == nil && !info.IsDir()) {
+			continue
+		}
+		if cErr != nil {
+			return "", cErr
+		}
 		for _, rel := range markerRelPaths {
 			_, err := os.Stat(filepath.Join(cand, rel))
 			if err == nil {

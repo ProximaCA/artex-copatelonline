@@ -502,7 +502,7 @@ func (s *Store) discoverProjectsReadOnlyLocked() []ProjectOverviewSummary {
 	for slug := range slugSet {
 		summary := ProjectOverviewSummary{ProjectSlug: slug}
 		if pm, err := s.loadExistingLocked("", slug); err == nil && pm != nil {
-			summary.TargetURL = pm.TargetURL
+			summary.TargetURL = sanitizeBoardTargetURL(pm.TargetURL)
 			summary.TaskMode = pm.TaskMode
 			summary.Project = pm.Stats
 			summary.UpdatedUTC = pm.UpdatedUTC

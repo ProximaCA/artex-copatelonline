@@ -627,4 +627,35 @@ func TestSwarmBoardDiskSanitizationAndReclaimClearsPrevOwner(t *testing.T) {
 	if ovAfter.Operator.ActiveAgents != 1 {
 		t.Fatalf("expected only rescue-bee active after reclaim, got ActiveAgents=%d", ovAfter.Operator.ActiveAgents)
 	}
+
+	// Pass-2 WR-01: handoff or release of an unowned todo task must NOT clobber caller's own active task.
+	ownTask, err := memStore.SwarmBoardOp(BoardInput{Project: "reclaim-proj", Action: "add", Title: "Caller own active task"})
+	if err != nil {
+		t.Fatalf("add ownTask: %v", err)
+	}
+	unownedTask, err := memStore.SwarmBoardOp(BoardInput{Project: "reclaim-proj", Action: "add", Title: "Unowned todo task"})
+	if err != nil {
+		t.Fatalf("add unownedTask: %v", err)
+	}
+	if _, err := memStore.SwarmBoardOp(BoardInput{Project: "reclaim-proj", Action: "claim", TaskID: ownTask.Task.ID, AgentID: "lead-bee"}); err != nil {
+		t.Fatalf("claim ownTask: %v", err)
+	}
+	if _, err := memStore.SwarmBoardOp(BoardInput{Project: "reclaim-proj", Action: "handoff", TaskID: unownedTask.Task.ID, AgentID: "lead-bee", ToAgent: "helper-bee", Message: "Please pick up unowned task"}); err != nil {
+		t.Fatalf("handoff unownedTask: %v", err)
+	}
+	pqLead, _ := memStore.AgentProfileQuery("lead-bee")
+	if pqLead.Agent == nil || pqLead.Agent.CurrentTaskID != ownTask.Task.ID || pqLead.Agent.Status != "working" {
+		t.Fatalf("handoff of unowned task clobbered caller active task: %+v", pqLead.Agent)
+	}
+	unowned2, err := memStore.SwarmBoardOp(BoardInput{Project: "reclaim-proj", Action: "add", Title: "Another unowned todo"})
+	if err != nil {
+		t.Fatalf("add unowned2: %v", err)
+	}
+	if _, err := memStore.SwarmBoardOp(BoardInput{Project: "reclaim-proj", Action: "release", TaskID: unowned2.Task.ID, AgentID: "lead-bee"}); err != nil {
+		t.Fatalf("release unowned2: %v", err)
+	}
+	pqLead2, _ := memStore.AgentProfileQuery("lead-bee")
+	if pqLead2.Agent == nil || pqLead2.Agent.CurrentTaskID != ownTask.Task.ID || pqLead2.Agent.Status != "working" {
+		t.Fatalf("release of unowned task clobbered caller active task: %+v", pqLead2.Agent)
+	}
 }

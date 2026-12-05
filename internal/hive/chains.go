@@ -561,12 +561,18 @@ func markPriorMediumsExpandedIfRelated(pm *ProjectMemory, newest FindingSignal) 
 }
 
 func resolveItem(pm *ProjectMemory, id, status string) bool {
+	matched, _ := resolveItemWithChange(pm, id, status)
+	return matched
+}
+
+func resolveItemWithChange(pm *ProjectMemory, id, status string) (bool, bool) {
 	target := strings.TrimSpace(id)
 	for i := range pm.Chains {
 		if strings.EqualFold(pm.Chains[i].ID, target) {
 			prev := pm.Chains[i].Status
 			pm.Chains[i].Status = status
-			if prev != status {
+			changed := prev != status
+			if changed {
 				tel := ensureTelemetry(pm)
 				switch status {
 				case "verified":
@@ -582,14 +588,15 @@ func resolveItem(pm *ProjectMemory, id, status string) bool {
 					}
 				}
 			}
-			return true
+			return true, changed
 		}
 	}
 	for i := range pm.OpenLeads {
 		if strings.EqualFold(pm.OpenLeads[i].ID, target) {
 			prev := pm.OpenLeads[i].Status
 			pm.OpenLeads[i].Status = status
-			if prev != status {
+			changed := prev != status
+			if changed {
 				tel := ensureTelemetry(pm)
 				switch status {
 				case "verified":
@@ -605,16 +612,17 @@ func resolveItem(pm *ProjectMemory, id, status string) bool {
 					}
 				}
 			}
-			return true
+			return true, changed
 		}
 	}
 	for i := range pm.Findings {
 		if strings.EqualFold(pm.Findings[i].ID, target) {
+			changed := !pm.Findings[i].Expanded
 			pm.Findings[i].Expanded = true
-			return true
+			return true, changed
 		}
 	}
-	return false
+	return false, false
 }
 
 func recomputeStats(pm *ProjectMemory) {

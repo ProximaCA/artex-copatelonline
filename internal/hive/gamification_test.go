@@ -343,4 +343,22 @@ func TestGamificationClampingSanitizationEvictionAndCorruptBoardError(t *testing
 	if _, ovErr := corruptStore.SwarmOverview("broken-board"); !errors.Is(ovErr, ErrBoardStorage) {
 		t.Fatalf("expected ErrBoardStorage from SwarmOverview on corrupt board.json, got %v", ovErr)
 	}
+
+	// Pass-2 WR-03: SwarmOverview.Projects[].TargetURL must strip embedded credentials and query strings.
+	credStore, _ := NewStore(t.TempDir())
+	if _, err := credStore.Record(RecordInput{
+		TargetURL: "https://admin:topsecret@portal.example/api/v1?token=leak123#frag",
+		Endpoint:  "/api/v1/status",
+		Severity:  "low",
+		Summary:   "test cred scrub",
+	}); err != nil {
+		t.Fatalf("Record cred target: %v", err)
+	}
+	ovCred, err := credStore.SwarmOverview("")
+	if err != nil {
+		t.Fatalf("SwarmOverview cred: %v", err)
+	}
+	if len(ovCred.Projects) != 1 || ovCred.Projects[0].TargetURL != "https://portal.example/api/v1" {
+		t.Fatalf("expected scrubbed Projects[0].TargetURL, got %+v", ovCred.Projects)
+	}
 }

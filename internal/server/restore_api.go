@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strings"
@@ -8,6 +9,7 @@ import (
 	"github.com/ProximaCA/artex-copatelonline/internal/apperr"
 	"github.com/ProximaCA/artex-copatelonline/internal/bridge"
 	"github.com/ProximaCA/artex-copatelonline/internal/hive"
+	"github.com/ProximaCA/artex-copatelonline/internal/mcp"
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
 	"github.com/ProximaCA/artex-copatelonline/internal/validator"
 )
@@ -53,6 +55,15 @@ func (e *Engine) handleSessionRestore(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, "budget_usd, token_budget, and max_workers must be non-negative", "Provide non-negative numeric values.", false))
 		return
 	}
+	targetURL := firstNonEmptyHTTP(req.TargetURL, req.Target, req.URL)
+	if targetURL != "" {
+		cleanTarget, err := mcp.ValidateTargetURL(targetURL)
+		if err != nil {
+			writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "Provide an http:// or https:// target URL with a non-empty host.", false))
+			return
+		}
+		targetURL = cleanTarget
+	}
 	expID := firstNonEmptyHTTP(req.ExplorationID, req.Exploration)
 	tok := firstNonEmptyHTTP(req.RestoreToken, req.ResumeToken, req.Token)
 	if expID == "" {
@@ -80,10 +91,13 @@ func (e *Engine) handleSessionRestore(w http.ResponseWriter, r *http.Request) {
 	res, err := e.restoreWarmSessionHTTP(r, hive.RestoreInput{
 		ExplorationID: expID,
 		RestoreToken:  tok,
-		TargetURL:     firstNonEmptyHTTP(req.TargetURL, req.Target, req.URL),
+		TargetURL:     targetURL,
 		Project:       firstNonEmptyHTTP(req.Project, req.ProjectID),
 		Workers:       workers,
-	}, budget, tokBudget, firstNonEmptyHTTP(req.AgentID, req.Agent), req.Role)
+	}, mcp.RestoreSessionOptions{
+		BudgetUSD:   budget,
+		TokenBudget: tokBudget,
+	}, firstNonEmptyHTTP(req.AgentID, req.Agent), req.Role)
 	if err != nil {
 		status, detail := mapHTTPRestoreError(err)
 		writeDetailError(w, status, detail)
@@ -107,9 +121,6 @@ func (e *Engine) tryRestoreInHTTPLaunch(w http.ResponseWriter, r *http.Request, 
 		expID = hive.DefaultExplorationID(hive.SlugifyTarget(req.TargetURL, req.Project))
 	}
 	if expID == "" {
-		if strings.TrimSpace(req.TargetURL) != "" {
-			return false, "missing_exploration_id"
-		}
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, "exploration_id is required when restoring without target_url", "Pass exploration_id with restore_token or provide target_url.", false))
 		return true, ""
 	}
@@ -119,14 +130,22 @@ func (e *Engine) tryRestoreInHTTPLaunch(w http.ResponseWriter, r *http.Request, 
 		TargetURL:     req.TargetURL,
 		Project:       req.Project,
 		Workers:       req.MaxWorkers,
-	}, req.BudgetUSD, req.TokenBudget, "", hive.RoleScout)
+	}, mcp.RestoreSessionOptions{
+		BudgetUSD:       req.BudgetUSD,
+		TokenBudget:     req.TokenBudget,
+		Layers:          req.Layers,
+		EnableChains:    req.EnableChains,
+		EnableChainsSet: req.EnableChainsSet,
+		EarlyStopEV:     req.EarlyStopEV,
+		EarlyStopEVSet:  req.EarlyStopEVSet,
+	}, "", hive.RoleScout)
 	if err == nil {
 		e.telemetry.TrackHTTP(r, "api_session_restore", "", res.Plan.Regime)
 		writeJSON(w, http.StatusOK, res)
 		return true, ""
 	}
 	if strings.TrimSpace(req.TargetURL) != "" {
-		return false, httpRestoreFallbackCode(err)
+		return false, mcp.RestoreFallbackCode(err)
 	}
 	status, detail := mapHTTPRestoreError(err)
 	writeDetailError(w, status, detail)
@@ -144,7 +163,7 @@ func (e *Engine) attachLaunchRestoreHook(sess *validator.Session, req planner.Pl
 	if e.hive == nil || !e.authorizedProjectAccess(r) {
 		return
 	}
-	saved := fromValidatorRestoreStateHTTP(sess.ExportRestoreState())
+	saved := mcp.SavedStateFromValidator(sess.ExportRestoreState())
 	if hook, err := e.hive.UpsertCheckpoint(hive.CheckpointInput{
 		ExplorationID:   expID,
 		TargetURL:       req.TargetURL,
@@ -164,138 +183,28 @@ func (e *Engine) attachLaunchRestoreHook(sess *validator.Session, req planner.Pl
 func (e *Engine) restoreWarmSessionHTTP(
 	r *http.Request,
 	in hive.RestoreInput,
-	overrideBudgetUSD float64,
-	overrideTokenBudget int64,
+	opts mcp.RestoreSessionOptions,
 	agentID, role string,
 ) (bridge.LaunchResult, error) {
-	restored, err := e.hive.VerifyAndRestoreCheckpoint(in)
+	res, err := mcp.RestoreWarmSession(r.Context(), e.hive, e.registry, in, opts, func(ctx context.Context) []planner.ModelProfile {
+		if e.artex != nil && e.artex.Enabled() && e.authorizedBridgeDispatch(r) {
+			return e.artex.FetchProfilesCached(ctx)
+		}
+		return planner.DefaultCatalog()
+	})
 	if err != nil {
 		return bridge.LaunchResult{}, err
-	}
-
-	var (
-		plan planner.SwarmPlan
-		st   validator.SessionRestoreState
-	)
-	hasOverride := overrideBudgetUSD > 0 || overrideTokenBudget > 0
-	if !hasOverride && restored.Checkpoint.SessionState != nil && restored.Checkpoint.SessionState.Plan.TotalBudgetUSD > 0 {
-		plan = restored.Checkpoint.SessionState.Plan
-		st = toValidatorRestoreStateHTTP(restored.Checkpoint)
-	} else {
-		planReq := planner.PlanRequest{
-			TargetURL:   restored.TargetURL,
-			Project:     restored.ProjectSlug,
-			TaskMode:    restored.TaskMode,
-			BudgetUSD:   overrideBudgetUSD,
-			TokenBudget: overrideTokenBudget,
-			MaxWorkers:  in.Workers,
-		}
-		if overrideTokenBudget > 0 && overrideBudgetUSD <= 0 {
-			planReq.BudgetMode = "tokens"
-		}
-		if planReq.BudgetUSD <= 0 && planReq.TokenBudget <= 0 {
-			planReq.BudgetUSD = 50
-		}
-		plan = planner.Compute(planReq, planner.DefaultCatalog())
-		st = validator.SessionRestoreState{
-			TargetURL:     restored.TargetURL,
-			ProjectSlug:   restored.ProjectSlug,
-			ExplorationID: restored.ExplorationID,
-			Plan:          plan,
-		}
-		if restored.Checkpoint.SessionState != nil {
-			st.Branches = toValidatorRestoreStateHTTP(restored.Checkpoint).Branches
-		}
-	}
-
-	sess := e.registry.CreateRestored(plan, st)
-	saved := fromValidatorRestoreStateHTTP(sess.ExportRestoreState())
-	if hook, upErr := e.hive.UpsertCheckpoint(hive.CheckpointInput{
-		ExplorationID:   restored.ExplorationID,
-		TargetURL:       restored.TargetURL,
-		Project:         restored.ProjectSlug,
-		TaskMode:        restored.TaskMode,
-		SessionID:       sess.ID,
-		ActivitySummary: "restored warm session",
-		SessionState:    &saved,
-	}); upErr == nil {
-		restored.Hook = hook
 	}
 	if strings.TrimSpace(agentID) != "" {
 		_ = e.hive.RecordAgentActivity(hive.AgentActivityInput{
 			AgentID:          agentID,
 			Role:             role,
-			ProjectSlug:      restored.ProjectSlug,
+			ProjectSlug:      res.WarmContext.ProjectSlug,
 			Status:           "working",
 			SessionsLaunched: 1,
 		})
 	}
-
-	briefCopy := restored.Brief
-	warmCopy := restored.WarmContext
-	savCopy := restored.Savings
-	return bridge.LaunchResult{
-		SessionID:            sess.ID,
-		ExplorationID:        restored.ExplorationID,
-		RestoreToken:         restored.Hook.RestoreToken,
-		RestoreExpiresUTC:    restored.Hook.ExpiresUTC,
-		Restored:             true,
-		ResumedFromSessionID: restored.ResumedFromSessionID,
-		Iteration:            restored.Iteration,
-		Plan:                 plan,
-		ProjectBrief:         &briefCopy,
-		WarmContext:          &warmCopy,
-		ContextSavings:       &savCopy,
-	}, nil
-}
-
-func fromValidatorRestoreStateHTTP(st validator.SessionRestoreState) hive.SavedSessionState {
-	out := hive.SavedSessionState{
-		SessionID:     st.SessionID,
-		Plan:          st.Plan,
-		Wave1SpentUSD: st.Wave1Spent,
-		Wave2SpentUSD: st.Wave2Spent,
-	}
-	if len(st.Branches) > 0 {
-		out.Branches = make(map[string]hive.SavedBranchState, len(st.Branches))
-		for k, b := range st.Branches {
-			out.Branches[k] = hive.SavedBranchState{
-				Turns:      b.Turns,
-				Tokens:     b.Tokens,
-				Stalled:    b.Stalled,
-				Tripped:    b.Tripped,
-				Hypotheses: b.Hypotheses,
-			}
-		}
-	}
-	return out
-}
-
-func toValidatorRestoreStateHTTP(cp hive.ExplorationCheckpoint) validator.SessionRestoreState {
-	out := validator.SessionRestoreState{
-		TargetURL:     cp.TargetURL,
-		ProjectSlug:   cp.ProjectSlug,
-		ExplorationID: cp.ExplorationID,
-	}
-	if cp.SessionState != nil {
-		out.SessionID = cp.SessionState.SessionID
-		out.Plan = cp.SessionState.Plan
-		out.Wave1Spent = cp.SessionState.Wave1SpentUSD
-		out.Wave2Spent = cp.SessionState.Wave2SpentUSD
-		if len(cp.SessionState.Branches) > 0 {
-			out.Branches = make(map[string]validator.BranchRestoreState, len(cp.SessionState.Branches))
-			for k, b := range cp.SessionState.Branches {
-				out.Branches[k] = validator.BranchRestoreState{
-					Turns:      b.Turns,
-					Tokens:     b.Tokens,
-					Stalled:    b.Stalled,
-					Tripped:    b.Tripped,
-					Hypotheses: b.Hypotheses,
-				}
-			}
-		}
-	}
-	return out
+	return res, nil
 }
 
 func mapHTTPRestoreError(err error) (int, apperr.Detail) {
@@ -313,19 +222,6 @@ func mapHTTPRestoreError(err error) (int, apperr.Detail) {
 	}
 }
 
-func httpRestoreFallbackCode(err error) string {
-	switch {
-	case errors.Is(err, hive.ErrRestoreTokenExpired):
-		return "restore_token_expired"
-	case errors.Is(err, hive.ErrInvalidRestoreToken):
-		return "invalid_restore_token"
-	case errors.Is(err, hive.ErrExplorationNotFound):
-		return "exploration_not_found"
-	default:
-		return "restore_unavailable"
-	}
-}
-
 func firstNonEmptyHTTP(vals ...string) string {
 	for _, v := range vals {
 		if t := strings.TrimSpace(v); t != "" {
@@ -336,43 +232,8 @@ func firstNonEmptyHTTP(vals ...string) string {
 }
 
 func (e *Engine) refreshHTTPCheckpoint(sessionID, targetURL, project, taskMode, summary string) *hive.RestoreHook {
-	if e == nil || e.hive == nil {
+	if e.hive == nil {
 		return nil
 	}
-	var (
-		expID      string
-		savedState *hive.SavedSessionState
-	)
-	if sid := strings.TrimSpace(sessionID); sid != "" {
-		if sess, ok := e.registry.Get(sid); ok && sess != nil {
-			expID = sess.Exploration()
-			st := fromValidatorRestoreStateHTTP(sess.ExportRestoreState())
-			savedState = &st
-			if targetURL == "" || project == "" {
-				tURL, pSlug := sess.TargetProject()
-				if targetURL == "" {
-					targetURL = tURL
-				}
-				if project == "" {
-					project = pSlug
-				}
-			}
-		}
-	}
-	if strings.TrimSpace(targetURL) == "" && strings.TrimSpace(project) == "" {
-		return nil
-	}
-	hook, err := e.hive.UpsertCheckpoint(hive.CheckpointInput{
-		ExplorationID:   expID,
-		TargetURL:       targetURL,
-		Project:         project,
-		TaskMode:        taskMode,
-		SessionID:       sessionID,
-		ActivitySummary: summary,
-		SessionState:    savedState,
-	})
-	if err != nil {
-		return nil
-	}
-	return &hook
+	return mcp.RefreshSessionCheckpoint(e.hive, e.registry, sessionID, targetURL, project, taskMode, summary)
 }

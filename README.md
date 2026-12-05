@@ -234,6 +234,7 @@ copatel [serve|mcp|plan|validate|hive|rci|lessons|skill|stats|version|help] [fla
     -projects-dir string    directory holding persisted project checkpoints (default ".copatel/projects")
     -exploration-id string  exploration ID bound to restore_token
     -restore-token string   deterministic short-lived HMAC token (crt1.*)
+    -target / -project      optional target URL or project slug hint
     -json                   output hydrated warm context & context savings estimate as JSON
 ```
 

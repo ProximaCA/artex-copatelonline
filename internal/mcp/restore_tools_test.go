@@ -3,12 +3,18 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
+	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/apperr"
 	"github.com/ProximaCA/artex-copatelonline/internal/bridge"
 	"github.com/ProximaCA/artex-copatelonline/internal/hive"
+	"github.com/ProximaCA/artex-copatelonline/internal/planner"
+	"github.com/ProximaCA/artex-copatelonline/internal/validator"
 )
 
 func TestMCPSessionRestoreAndStartExtensionPoint(t *testing.T) {
@@ -200,5 +206,281 @@ func TestMCPSessionRestoreAndStartExtensionPoint(t *testing.T) {
 	_ = json.Unmarshal(rawErr, &errEnv)
 	if errEnv.Error.Code != apperr.CodeUnauthorized {
 		t.Fatalf("expected UNAUTHORIZED code, got %+v", errEnv.Error)
+	}
+}
+
+func TestMCPRestorePlanFlagsPersistedSpendTrippedM3AuthOrderingAndConcurrency(t *testing.T) {
+	dir := t.TempDir()
+	store1, err := hive.NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	srv1 := New(Config{Version: "2.8.0-test", Hive: store1})
+
+	// 1. Start session with custom layers (enable_chains & early_stop_ev default true).
+	startRes := srv1.executeTool(context.Background(), "copatel_session_start", json.RawMessage(`{
+		"target_url": "https://cr02-mcp.example",
+		"exploration_id": "exp-cr02",
+		"budget_usd": 50,
+		"layers": ["L1_WEB", "L2_BACKEND"]
+	}`), nil)
+	if startRes.IsError {
+		t.Fatalf("session_start failed: %s", startRes.Content[0].Text)
+	}
+	var l1 bridge.LaunchResult
+	raw1, _ := json.Marshal(startRes.StructuredContent)
+	_ = json.Unmarshal(raw1, &l1)
+	origWave1Cap := l1.Plan.Wave1CapUSD
+
+	// 2. WR-02: Wave-1 authorize WITHOUT made_progress (defaults false) MUST still persist spend to checkpoint.
+	w1Res := srv1.executeTool(context.Background(), "copatel_session_authorize", json.RawMessage(`{
+		"session_id": "`+l1.SessionID+`",
+		"wave": 1,
+		"method": "M2_CONFIG_ENUM",
+		"cost_usd": 1.50,
+		"estimated_ev_usd": 5000,
+		"tokens": 2000
+	}`), nil)
+	if w1Res.IsError {
+		t.Fatalf("W1 authorize failed: %s", w1Res.Content[0].Text)
+	}
+
+	// 3. WR-02 + WR-03: Trip M3 circuit breaker (dec.Allowed==false, Escalation!=nil) -> MUST persist tripped branch!
+	for range 3 {
+		_ = srv1.executeTool(context.Background(), "copatel_session_authorize", json.RawMessage(`{
+			"session_id": "`+l1.SessionID+`",
+			"wave": 2,
+			"method": "M3_LOGIC_CHAIN",
+			"branch_key": "CHAIN-TRIP",
+			"cost_usd": 0.50,
+			"estimated_ev_usd": 9000,
+			"tokens": 1000,
+			"made_progress": false,
+			"hypothesis": "stall hop"
+		}`), nil)
+	}
+
+	// Record 2 medium clues -> synthesize pending chain, then run RCI cycle to rebalance Wave-1 cap down.
+	_ = srv1.executeTool(context.Background(), "copatel_memory_record", json.RawMessage(`{
+		"session_id": "`+l1.SessionID+`",
+		"target_url": "https://cr02-mcp.example",
+		"endpoint": "/api/v1/webhooks",
+		"severity": "medium",
+		"category": "ssrf_primitive",
+		"summary": "SSRF clue"
+	}`), nil)
+	_ = srv1.executeTool(context.Background(), "copatel_memory_record", json.RawMessage(`{
+		"session_id": "`+l1.SessionID+`",
+		"target_url": "https://cr02-mcp.example",
+		"endpoint": "/api/v1/metadata",
+		"severity": "medium",
+		"category": "config_leak",
+		"summary": "Metadata clue"
+	}`), nil)
+	rciRes := srv1.executeTool(context.Background(), "copatel_rci_cycle", json.RawMessage(`{
+		"session_id": "`+l1.SessionID+`",
+		"target_url": "https://cr02-mcp.example",
+		"action": "cycle"
+	}`), nil)
+	if rciRes.IsError {
+		t.Fatalf("rci_cycle failed: %s", rciRes.Content[0].Text)
+	}
+
+	// 4. Cold-restart and verify WR-02 + WR-03: spend, tripped HITL escalation, and RCI reset cap recovery!
+	store2, _ := hive.NewStore(dir)
+	srv2 := New(Config{Version: "2.8.0-test", Hive: store2})
+	restRes := srv2.executeTool(context.Background(), "copatel_session_restore", json.RawMessage(`{
+		"exploration_id": "exp-cr02",
+		"restore_token": "`+l1.RestoreToken+`"
+	}`), nil)
+	if restRes.IsError {
+		t.Fatalf("restore failed: %s", restRes.Content[0].Text)
+	}
+	var l2 bridge.LaunchResult
+	raw2, _ := json.Marshal(restRes.StructuredContent)
+	_ = json.Unmarshal(raw2, &l2)
+
+	sess2, ok := srv2.cfg.Registry.Get(l2.SessionID)
+	if !ok {
+		t.Fatalf("restored session missing from registry")
+	}
+	snap2 := sess2.Snapshot()
+	if snap2.Wave1SpentUSD != 1.50 {
+		t.Fatalf("expected Wave1SpentUSD=1.50 persisted without made_progress, got %v", snap2.Wave1SpentUSD)
+	}
+	if len(snap2.Escalations) != 1 || snap2.Escalations[0].BranchKey != "CHAIN-TRIP" {
+		t.Fatalf("expected tripped CHAIN-TRIP escalation restored, got %+v", snap2.Escalations)
+	}
+	// Resetting RCI must recover the ORIGINAL Wave-1 cap (not the rebalanced reduced cap).
+	resetRes := srv2.executeTool(context.Background(), "copatel_rci_cycle", json.RawMessage(`{
+		"session_id": "`+l2.SessionID+`",
+		"target_url": "https://cr02-mcp.example",
+		"action": "reset"
+	}`), nil)
+	if resetRes.IsError {
+		t.Fatalf("rci reset failed: %s", resetRes.Content[0].Text)
+	}
+	if gotCap := sess2.Snapshot().Plan.Wave1CapUSD; gotCap != origWave1Cap {
+		t.Fatalf("expected RCI reset after restore to recover initialWave1Cap=%v, got %v", origWave1Cap, gotCap)
+	}
+
+	// 5. CR-02: Restore WITH budget_usd override must preserve EnableChains=true, EarlyStopEV=true, ActiveLayers=["L1_WEB","L2_BACKEND"]!
+	overRes := srv2.executeTool(context.Background(), "copatel_session_restore", json.RawMessage(`{
+		"exploration_id": "exp-cr02",
+		"restore_token": "`+l2.RestoreToken+`",
+		"budget_usd": 80
+	}`), nil)
+	if overRes.IsError {
+		t.Fatalf("override restore failed: %s", overRes.Content[0].Text)
+	}
+	var lOver bridge.LaunchResult
+	rawOver, _ := json.Marshal(overRes.StructuredContent)
+	_ = json.Unmarshal(rawOver, &lOver)
+	if !lOver.Plan.EnableChains || !lOver.Plan.EarlyStopEV {
+		t.Fatalf("CR-02: override restore disabled chains/EV: enable_chains=%v early_stop_ev=%v", lOver.Plan.EnableChains, lOver.Plan.EarlyStopEV)
+	}
+	wantLayers := []string{planner.LayerWeb, planner.LayerBackend}
+	if !slices.Equal(lOver.Plan.ActiveLayers, wantLayers) {
+		t.Fatalf("CR-02: override restore dropped prior ActiveLayers: got %v want %v", lOver.Plan.ActiveLayers, wantLayers)
+	}
+	// Verify Wave-2 M3_LOGIC_CHAIN probe is ALLOWED on budget-overridden restored session (not chains_disabled_by_plan)!
+	w2Probe := srv2.executeTool(context.Background(), "copatel_session_authorize", json.RawMessage(`{
+		"session_id": "`+lOver.SessionID+`",
+		"wave": 2,
+		"method": "M3_LOGIC_CHAIN",
+		"branch_key": "CHAIN-NEW",
+		"cost_usd": 1.0,
+		"estimated_ev_usd": 9000,
+		"tokens": 2000,
+		"made_progress": true
+	}`), nil)
+	var decW2 validator.ProbeDecision
+	rawDec, _ := json.Marshal(w2Probe.StructuredContent)
+	_ = json.Unmarshal(rawDec, &decW2)
+	if !decW2.Allowed {
+		t.Fatalf("CR-02: expected Wave-2 M3 probe allowed after budget-override restore, got %+v", decW2)
+	}
+
+	// 6. CR-02 (memory-only checkpoint without prior SessionState.Plan): defaults EnableChains=true, EarlyStopEV=true!
+	memOnlyRec := srv2.executeTool(context.Background(), "copatel_memory_record", json.RawMessage(`{
+		"target_url": "https://mem-only.example",
+		"endpoint": "/api/v1/items",
+		"severity": "medium",
+		"category": "idor_read",
+		"summary": "memory-only checkpoint"
+	}`), nil)
+	var recOut hive.RecordResult
+	rawRec, _ := json.Marshal(memOnlyRec.StructuredContent)
+	_ = json.Unmarshal(rawRec, &recOut)
+	if recOut.SessionResume == nil {
+		t.Fatalf("expected session_resume on memory_record")
+	}
+	memRestore := srv2.executeTool(context.Background(), "copatel_session_restore", json.RawMessage(`{
+		"exploration_id": "`+recOut.SessionResume.ExplorationID+`",
+		"restore_token": "`+recOut.SessionResume.RestoreToken+`"
+	}`), nil)
+	var lMem bridge.LaunchResult
+	rawMem, _ := json.Marshal(memRestore.StructuredContent)
+	_ = json.Unmarshal(rawMem, &lMem)
+	if !lMem.Plan.EnableChains || !lMem.Plan.EarlyStopEV {
+		t.Fatalf("CR-02: memory-only restore disabled chains/EV: %+v", lMem.Plan)
+	}
+
+	// 7. WR-06: Auth-before-validation & ValidateTargetURL ordering & Bridge AdminAuth gating!
+	var bridgeHits atomic.Int32
+	fakeBridge := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		bridgeHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer fakeBridge.Close()
+
+	// 7a. Unauthenticated HTTP session_start with restore_token + negative budget_usd -> UNAUTHORIZED (not INVALID_ARGUMENT).
+	unauthReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/mcp", nil)
+	resUnauthNeg := srv2.executeTool(context.Background(), "copatel_session_start", json.RawMessage(`{
+		"exploration_id": "exp-cr02",
+		"restore_token": "`+l2.RestoreToken+`",
+		"budget_usd": -10
+	}`), unauthReq)
+	var errEnv struct {
+		Error apperr.Detail `json:"error"`
+	}
+	rawErr, _ := json.Marshal(resUnauthNeg.StructuredContent)
+	_ = json.Unmarshal(rawErr, &errEnv)
+	if !resUnauthNeg.IsError || errEnv.Error.Code != apperr.CodeUnauthorized {
+		t.Fatalf("WR-06: expected UNAUTHORIZED before negative budget validation, got %+v", errEnv.Error)
+	}
+
+	// 7b. Bridged server with ProjectAuth=true, AdminAuth=nil -> session_start MUST return UNAUTHORIZED and NOT contact bridge.
+	bridgedSrv := New(Config{
+		Version:     "2.8.0-test",
+		Hive:        store2,
+		Bridge:      bridge.NewClient(fakeBridge.URL, ""),
+		ProjectAuth: func(*http.Request) bool { return true },
+		AdminAuth:   nil,
+	})
+	resBridgeDenied := bridgedSrv.executeTool(context.Background(), "copatel_session_start", json.RawMessage(`{
+		"exploration_id": "exp-cr02",
+		"restore_token": "`+l2.RestoreToken+`",
+		"budget_usd": 75
+	}`), unauthReq)
+	rawErr2, _ := json.Marshal(resBridgeDenied.StructuredContent)
+	_ = json.Unmarshal(rawErr2, &errEnv)
+	if !resBridgeDenied.IsError || errEnv.Error.Code != apperr.CodeUnauthorized {
+		t.Fatalf("WR-06: expected UNAUTHORIZED when Bridge enabled without AdminAuth, got %+v", errEnv.Error)
+	}
+	if bridgeHits.Load() != 0 {
+		t.Fatalf("WR-06: unauthenticated AdminAuth caller must not contact bridged ARTEX, got %d hits", bridgeHits.Load())
+	}
+
+	// 7c. Invalid target_url scheme (ftp:// / javascript:) with valid restore_token -> INVALID_ARGUMENT!
+	resBadURL := srv2.executeTool(context.Background(), "copatel_session_start", json.RawMessage(`{
+		"target_url": "javascript:alert(1)",
+		"exploration_id": "exp-cr02",
+		"restore_token": "`+l2.RestoreToken+`"
+	}`), nil)
+	rawErr3, _ := json.Marshal(resBadURL.StructuredContent)
+	_ = json.Unmarshal(rawErr3, &errEnv)
+	if !resBadURL.IsError || errEnv.Error.Code != apperr.CodeInvalidArgument {
+		t.Fatalf("WR-06: expected INVALID_ARGUMENT for invalid target_url on session_start restore, got %+v", errEnv.Error)
+	}
+	resBadURLRestore := srv2.executeTool(context.Background(), "copatel_session_restore", json.RawMessage(`{
+		"target_url": "ftp://bad.example",
+		"exploration_id": "exp-cr02",
+		"restore_token": "`+l2.RestoreToken+`"
+	}`), nil)
+	rawErr4, _ := json.Marshal(resBadURLRestore.StructuredContent)
+	_ = json.Unmarshal(rawErr4, &errEnv)
+	if !resBadURLRestore.IsError || errEnv.Error.Code != apperr.CodeInvalidArgument {
+		t.Fatalf("WR-06: expected INVALID_ARGUMENT for invalid target_url on session_restore, got %+v", errEnv.Error)
+	}
+
+	// 8. WR-08: Concurrent restores of the same exploration_id succeed race-free with distinct registered session IDs.
+	const workers = 6
+	var wg sync.WaitGroup
+	errs := make(chan string, workers)
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := srv2.executeTool(context.Background(), "copatel_session_restore", json.RawMessage(`{
+				"exploration_id": "exp-cr02",
+				"restore_token": "`+l2.RestoreToken+`"
+			}`), nil)
+			if r.IsError {
+				errs <- r.Content[0].Text
+				return
+			}
+			var out bridge.LaunchResult
+			b, _ := json.Marshal(r.StructuredContent)
+			_ = json.Unmarshal(b, &out)
+			if out.SessionID == "" || out.Iteration < 2 {
+				errs <- "missing session id or iteration"
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for msg := range errs {
+		t.Fatalf("WR-08 concurrent restore failed: %s", msg)
 	}
 }

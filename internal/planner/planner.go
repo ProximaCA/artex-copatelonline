@@ -57,6 +57,8 @@ type PlanRequest struct {
 	Layers            []string `json:"layers"`
 	EnableChains      bool     `json:"enable_chains"`
 	EarlyStopEV       bool     `json:"early_stop_ev"`
+	EnableChainsSet   bool     `json:"-"`
+	EarlyStopEVSet    bool     `json:"-"`
 	FallbackLocal     bool     `json:"fallback_local,omitempty"`
 	BudgetMode        string   `json:"budget_mode"`
 	BudgetUSD         float64  `json:"budget_usd"`
@@ -127,6 +129,8 @@ func (r *PlanRequest) UnmarshalJSON(data []byte) error {
 	if r.MaxWorkers == 0 && aux.Workers != nil {
 		r.MaxWorkers = *aux.Workers
 	}
+	r.EnableChainsSet = aux.EnableChains != nil
+	r.EarlyStopEVSet = aux.EarlyStopEV != nil
 	r.EnableChains = aux.EnableChains == nil || *aux.EnableChains
 	r.EarlyStopEV = aux.EarlyStopEV == nil || *aux.EarlyStopEV
 	return nil

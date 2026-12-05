@@ -395,6 +395,9 @@ func (e *Engine) handleValidate(w http.ResponseWriter, r *http.Request) {
 		if err := e.hive.RecordProofVerdict(bundle.TargetURL, verdict.Accepted, verdict.Reason); err != nil {
 			e.telemetry.TrackHTTP(r, "hive_persist_error", "", "validate")
 		}
+		if verdict.Accepted {
+			_ = e.refreshHTTPCheckpoint("", bundle.TargetURL, "", "", "verified HTTP proof")
+		}
 	}
 	writeJSON(w, http.StatusOK, verdict)
 }
@@ -413,9 +416,21 @@ func (e *Engine) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidJSON, "invalid JSON payload: "+err.Error(), "Send a valid JSON object with target_url (or alias target/url) or restore_token.", false))
 		return
 	}
+	if strings.TrimSpace(req.RestoreToken) != "" && !e.authorizedProjectAccess(r) {
+		writeDetailError(w, http.StatusUnauthorized, apperr.FromHTTPGuard(http.StatusUnauthorized, "admin token required to restore a session"))
+		return
+	}
 	if req.BudgetUSD < 0 || req.TokenBudget < 0 || req.MaxWorkers < 0 {
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, "budget_usd, token_budget, and max_workers must be non-negative", "Provide non-negative numeric values.", false))
 		return
+	}
+	if strings.TrimSpace(req.TargetURL) != "" {
+		cleanTarget, err := mcp.ValidateTargetURL(req.TargetURL)
+		if err != nil {
+			writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "Provide an http:// or https:// target URL with a non-empty host.", false))
+			return
+		}
+		req.TargetURL = cleanTarget
 	}
 	if handled, fallbackReason := e.tryRestoreInHTTPLaunch(w, r, req); handled {
 		return
@@ -429,12 +444,6 @@ func (e *Engine) finishHTTPLaunch(w http.ResponseWriter, r *http.Request, req pl
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeMissingTargetURL, "target_url is required", "Provide target_url (aliases target or url are also accepted).", false))
 		return
 	}
-	cleanTarget, err := mcp.ValidateTargetURL(req.TargetURL)
-	if err != nil {
-		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "Provide an http:// or https:// target URL with a non-empty host.", false))
-		return
-	}
-	req.TargetURL = cleanTarget
 
 	var (
 		profiles []planner.ModelProfile
@@ -624,6 +633,13 @@ func (e *Engine) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		dec := sess.AuthorizeWithContext(req.Wave, req.Method, req.AssetTier, branch, req.resolvedCost(), req.resolvedEV(), req.Tokens, req.MadeProgress, req.Hypothesis, pctx)
 		if e.hive != nil && (targetURL != "" || projSlug != "") {
 			e.hive.RecordProbeOutcome(targetURL, projSlug, ep, dec.Wave, dec.Allowed)
+		}
+		if dec.Allowed || dec.Escalation != nil {
+			summary := "authorized probe spend"
+			if dec.Escalation != nil {
+				summary = "m3 circuit breaker tripped"
+			}
+			_ = e.refreshHTTPCheckpoint(id, targetURL, projSlug, "", summary)
 		}
 		writeJSON(w, http.StatusOK, dec)
 		return
@@ -1066,6 +1082,7 @@ func (e *Engine) handleProjectRCICycle(w http.ResponseWriter, r *http.Request) {
 		}
 		if activeSess != nil {
 			_ = activeSess.RebalanceWaveCaps(0)
+			_ = e.refreshHTTPCheckpoint(rawSID, targetURL, slug, "", "reset RCI wave caps")
 		}
 		writeJSON(w, http.StatusOK, st)
 	case "diagnose":
@@ -1115,6 +1132,7 @@ func (e *Engine) handleProjectRCICycle(w http.ResponseWriter, r *http.Request) {
 		if req.AutoBrainstorm {
 			rci.PostCycleBrainstorm(e.hive, e.rci, targetURL, proj, &rep)
 		}
+		_ = e.refreshHTTPCheckpoint(rawSID, targetURL, pm.ProjectSlug, pm.TaskMode, "completed RCI cycle")
 		writeJSON(w, http.StatusOK, rep)
 	default:
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, "invalid action: "+req.Action, "Expected cycle, diagnose, status, or reset.", false))

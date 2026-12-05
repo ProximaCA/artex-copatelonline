@@ -937,12 +937,25 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		return okTool(verdict)
 
 	case "copatel_session_start":
+		if s.cfg.Bridge != nil && s.cfg.Bridge.Enabled() && !s.canUseBridge(httpReq) {
+			return errToolDetail(apperr.New(apperr.CodeUnauthorized, "admin token required to dispatch tasks to bridged ARTEX server", "Provide header Authorization: Bearer <COPATEL_ADMIN_TOKEN>.", false))
+		}
 		var req planner.PlanRequest
 		if err := json.Unmarshal(rawArgs, &req); err != nil {
 			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass a valid JSON object with target_url (or alias target/url) or restore_token.", false))
 		}
+		if strings.TrimSpace(req.RestoreToken) != "" && !s.canAccessProject(httpReq) {
+			return errToolDetail(apperr.New(apperr.CodeUnauthorized, "admin token required to restore a session over HTTP", "Provide header Authorization: Bearer <COPATEL_ADMIN_TOKEN>.", false))
+		}
 		if req.BudgetUSD < 0 || req.TokenBudget < 0 || req.MaxWorkers < 0 {
 			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, "budget_usd, token_budget, and max_workers must be non-negative", "Provide non-negative numeric values.", false))
+		}
+		if strings.TrimSpace(req.TargetURL) != "" {
+			cleanTarget, targetErr := ValidateTargetURL(req.TargetURL)
+			if targetErr != nil {
+				return errToolDetail(apperr.New(apperr.CodeInvalidArgument, targetErr.Error(), "Provide an http:// or https:// target URL with a non-empty host.", false))
+			}
+			req.TargetURL = cleanTarget
 		}
 		// Extension-point: if restore_token is provided and alive, resume warm context FIRST.
 		restoredRes, handled, fallbackReason := s.tryRestoreInSessionStart(ctx, req, httpReq)
@@ -952,19 +965,11 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		if strings.TrimSpace(req.TargetURL) == "" {
 			return errToolDetail(apperr.New(apperr.CodeMissingTargetURL, "target_url is required", "Provide target_url (aliases target or url are also accepted).", false))
 		}
-		cleanTarget, targetErr := ValidateTargetURL(req.TargetURL)
-		if targetErr != nil {
-			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, targetErr.Error(), "Provide an http:// or https:// target URL with a non-empty host.", false))
-		}
-		req.TargetURL = cleanTarget
 		var (
 			pool []planner.ModelProfile
 			res  bridge.LaunchResult
 		)
 		if s.cfg.Bridge != nil && s.cfg.Bridge.Enabled() {
-			if httpReq != nil && (s.cfg.AdminAuth == nil || !s.cfg.AdminAuth(httpReq)) {
-				return errToolDetail(apperr.New(apperr.CodeUnauthorized, "admin token required to dispatch tasks to bridged ARTEX server", "Provide header Authorization: Bearer <COPATEL_ADMIN_TOKEN>.", false))
-			}
 			var err error
 			pool, err = s.cfg.Bridge.FetchProfiles(ctx)
 			if err != nil {
@@ -1046,9 +1051,13 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 					TokensUsed:  toks,
 					CostUSD:     req.resolvedCost(),
 				})
-				if req.MadeProgress {
-					_ = s.refreshUsefulCheckpoint(httpReq, sid, targetURL, projSlug, "", "authorized probe progress")
+			}
+			if dec.Allowed || dec.Escalation != nil {
+				summary := "authorized probe spend"
+				if dec.Escalation != nil {
+					summary = "m3 circuit breaker tripped"
 				}
+				_ = s.refreshUsefulCheckpoint(httpReq, sid, targetURL, projSlug, "", summary)
 			}
 			return okTool(dec)
 		}
@@ -1383,6 +1392,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			}
 			if activeSess != nil {
 				_ = activeSess.RebalanceWaveCaps(0)
+				_ = s.refreshUsefulCheckpoint(httpReq, sid, targetURL, slug, "", "reset RCI wave caps")
 			}
 			return okTool(st)
 		case "diagnose":
@@ -1503,6 +1513,10 @@ func (s *Server) canAccessProject(httpReq *http.Request) bool {
 	return httpReq == nil || (s.cfg.ProjectAuth != nil && s.cfg.ProjectAuth(httpReq))
 }
 
+func (s *Server) canUseBridge(httpReq *http.Request) bool {
+	return httpReq == nil || (s.cfg.AdminAuth != nil && s.cfg.AdminAuth(httpReq))
+}
+
 func (s *Server) buildAuthorizeContext(sess *validator.Session, wave int, method, branchKey, endpoint string) (string, string, validator.ProbeContext) {
 	targetURL, projSlug := sess.TargetProject()
 	var pmPtr *hive.ProjectMemory
@@ -1561,6 +1575,13 @@ func firstNonEmpty(vals ...string) string {
 
 func (s *Server) fetchPool(ctx context.Context) []planner.ModelProfile {
 	if s.cfg.Bridge != nil && s.cfg.Bridge.Enabled() {
+		return s.cfg.Bridge.FetchProfilesCached(ctx)
+	}
+	return planner.DefaultCatalog()
+}
+
+func (s *Server) fetchPoolForRequest(ctx context.Context, httpReq *http.Request) []planner.ModelProfile {
+	if s.cfg.Bridge != nil && s.cfg.Bridge.Enabled() && s.canUseBridge(httpReq) {
 		return s.cfg.Bridge.FetchProfilesCached(ctx)
 	}
 	return planner.DefaultCatalog()

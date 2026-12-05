@@ -30,6 +30,10 @@ const (
 	maxCachedCheckpoints     = 512
 	maxCheckpointsPerProject = 32
 	maxCheckpointBranches    = 64
+	maxSavedBranchHyps       = 16
+	maxSavedBudgetUSD        = 1_000_000.0
+	maxSavedTokenBudget      = int64(1_000_000_000_000)
+	maxSavedWorkers          = 64
 	restoreTokenPrefix       = "crt1"
 	restoreKeyFileName       = "restore.key"
 	checkpointsDirName       = "checkpoints"
@@ -271,13 +275,14 @@ func (s *Store) UpsertCheckpoint(in CheckpointInput) (RestoreHook, error) {
 		cp.ActivitySummary = sum
 	}
 	if in.SessionState != nil {
-		cloned := cloneSavedSessionState(*in.SessionState)
-		cp.SessionState = &cloned
+		cleaned := sanitizeSavedSessionState(*in.SessionState)
+		cp.SessionState = &cleaned
 	}
 
 	// Keep the exact same ExpiresUnix (and therefore exact same deterministic HMAC restore_token)
-	// while the existing window still has > restoreReuseMargin remaining.
-	if cp.ExpiresUnix <= 0 || cp.ExpiresUnix <= now.Add(restoreReuseMargin).Unix() {
+	// while the existing window still has > restoreReuseMargin remaining and does not exceed maxRestoreTTL.
+	maxAllowedExp := now.Add(maxRestoreTTL).Unix()
+	if cp.ExpiresUnix <= 0 || cp.ExpiresUnix <= now.Add(restoreReuseMargin).Unix() || cp.ExpiresUnix > maxAllowedExp {
 		expTime := now.Add(ttl)
 		cp.IssuedUTC = nowUTC
 		cp.ExpiresUnix = expTime.Unix()
@@ -403,8 +408,10 @@ func (s *Store) VerifyAndRestoreCheckpoint(in RestoreInput) (RestoreResult, erro
 	if cleanTarget := sanitizeBoardTargetURL(in.TargetURL); cleanTarget != "" && updated.TargetURL == "" {
 		updated.TargetURL = cleanTarget
 	}
-	// Slide expiration window if remaining lifetime is under restoreSlideMargin so long campaigns stay warm.
-	if updated.ExpiresUnix <= now.Add(restoreSlideMargin).Unix() {
+	// Slide expiration window if remaining lifetime is under restoreSlideMargin,
+	// and clamp any corrupted/inflated ExpiresUnix strictly to maxRestoreTTL.
+	maxAllowedExp := now.Add(maxRestoreTTL).Unix()
+	if updated.ExpiresUnix <= now.Add(restoreSlideMargin).Unix() || updated.ExpiresUnix > maxAllowedExp {
 		newExp := now.Add(ttl)
 		updated.IssuedUTC = nowUTC
 		updated.ExpiresUnix = newExp.Unix()
@@ -979,31 +986,141 @@ func sanitizeLoadedCheckpoint(cp ExplorationCheckpoint, slug, expID string) Expl
 	if cp.Iteration < 1 {
 		cp.Iteration = 1
 	}
+	if cp.ExpiresUnix < 0 {
+		cp.ExpiresUnix = 0
+	}
 	cp.IssuedUTC = sanitizeRFC3339(cp.IssuedUTC)
 	cp.ExpiresUTC = sanitizeRFC3339(cp.ExpiresUTC)
 	cp.LastActivityUTC = sanitizeRFC3339(cp.LastActivityUTC)
 	cp.ActivitySummary = sanitizeBoardText(cp.ActivitySummary, 200)
 	if cp.SessionState != nil {
-		st := cloneSavedSessionState(*cp.SessionState)
-		st.SessionID = sanitizeLessonIdentifier(st.SessionID, 64)
-		st.Wave1SpentUSD = roundMetric(clampPositive(st.Wave1SpentUSD))
-		st.Wave2SpentUSD = roundMetric(clampPositive(st.Wave2SpentUSD))
-		for k, b := range st.Branches {
-			if b.Turns < 0 {
-				b.Turns = 0
-			}
-			if b.Tokens < 0 {
-				b.Tokens = 0
-			}
-			if b.Stalled < 0 {
-				b.Stalled = 0
-			}
-			for i := range b.Hypotheses {
-				b.Hypotheses[i] = sanitizeBoardText(b.Hypotheses[i], 200)
-			}
-			st.Branches[k] = b
-		}
-		cp.SessionState = &st
+		cleaned := sanitizeSavedSessionState(*cp.SessionState)
+		cp.SessionState = &cleaned
 	}
 	return cp
+}
+
+func sanitizeSavedSessionState(src SavedSessionState) SavedSessionState {
+	st := cloneSavedSessionState(src)
+	st.SessionID = sanitizeLessonIdentifier(st.SessionID, 64)
+	st.Wave1SpentUSD = roundMicroUSD(clampFiniteRange(st.Wave1SpentUSD, 0, maxSavedBudgetUSD))
+	st.Wave2SpentUSD = roundMicroUSD(clampFiniteRange(st.Wave2SpentUSD, 0, maxSavedBudgetUSD))
+	st.Plan = sanitizeSavedPlan(st.Plan)
+	if len(st.Branches) > 0 {
+		cleanBranches := make(map[string]SavedBranchState, min(len(st.Branches), maxCheckpointBranches))
+		keys := make([]string, 0, len(st.Branches))
+		for k := range st.Branches {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if len(cleanBranches) >= maxCheckpointBranches {
+				break
+			}
+			cleanKey := sanitizeBoardText(k, 96)
+			if cleanKey == "" {
+				continue
+			}
+			b := st.Branches[k]
+			b.Turns = clampNonNegInt(b.Turns)
+			b.Tokens = clampInt64Range(b.Tokens, 0, maxSavedTokenBudget)
+			b.Stalled = clampNonNegInt(b.Stalled)
+			if len(b.Hypotheses) > maxSavedBranchHyps {
+				b.Hypotheses = b.Hypotheses[len(b.Hypotheses)-maxSavedBranchHyps:]
+			}
+			cleanHyps := make([]string, 0, len(b.Hypotheses))
+			for _, h := range b.Hypotheses {
+				if ch := sanitizeBoardText(h, 200); ch != "" {
+					cleanHyps = append(cleanHyps, ch)
+				}
+			}
+			if len(cleanHyps) == 0 {
+				b.Hypotheses = nil
+			} else {
+				b.Hypotheses = cleanHyps
+			}
+			cleanBranches[cleanKey] = b
+		}
+		if len(cleanBranches) == 0 {
+			st.Branches = nil
+		} else {
+			st.Branches = cleanBranches
+		}
+	} else {
+		st.Branches = nil
+	}
+	return st
+}
+
+func sanitizeSavedPlan(src planner.SwarmPlan) planner.SwarmPlan {
+	p := src
+	p.TotalBudgetUSD = clampFiniteRange(p.TotalBudgetUSD, 0, maxSavedBudgetUSD)
+	p.Wave1CapUSD = clampFiniteRange(p.Wave1CapUSD, 0, p.TotalBudgetUSD)
+	p.Wave2ReserveUSD = clampFiniteRange(p.Wave2ReserveUSD, 0, p.TotalBudgetUSD)
+	p.Wave1Share = clampFiniteRange(p.Wave1Share, 0, 1.0)
+	p.Wave1MaxItemCostUSD = clampFiniteRange(p.Wave1MaxItemCostUSD, 0, maxSavedBudgetUSD)
+	p.MarginalEVFloorUSD = clampFiniteRange(p.MarginalEVFloorUSD, 0, maxSavedBudgetUSD)
+	p.RoutineBlendedPerM = clampFiniteRange(p.RoutineBlendedPerM, 0, maxSavedBudgetUSD)
+	p.FlagshipBlendedPerM = clampFiniteRange(p.FlagshipBlendedPerM, 0, maxSavedBudgetUSD)
+	p.BlendedSwarmPerM = clampFiniteRange(p.BlendedSwarmPerM, 0, maxSavedBudgetUSD)
+	p.TokenBudget = clampInt64Range(p.TokenBudget, 0, maxSavedTokenBudget)
+	p.RecommendedWorkers = clampIntRange(p.RecommendedWorkers, 0, maxSavedWorkers)
+	p.MaxWorkersCap = clampIntRange(p.MaxWorkersCap, 0, maxSavedWorkers)
+	p.ParallelWave2Workers = clampIntRange(p.ParallelWave2Workers, 0, maxSavedWorkers)
+	switch p.Regime {
+	case planner.RegimeScarcity, planner.RegimeBalanced, planner.RegimeAbundance:
+	default:
+		switch {
+		case p.TotalBudgetUSD <= 0:
+			p.Regime = ""
+		case p.TotalBudgetUSD <= 15.0:
+			p.Regime = planner.RegimeScarcity
+		case p.TotalBudgetUSD <= 100.0:
+			p.Regime = planner.RegimeBalanced
+		default:
+			p.Regime = planner.RegimeAbundance
+		}
+	}
+	if len(p.ActiveLayers) > 0 || p.TotalBudgetUSD > 0 {
+		p.ActiveLayers = planner.NormalizeLayers(p.ActiveLayers)
+	} else {
+		p.ActiveLayers = nil
+	}
+	p.RoutineModel = sanitizeBoardText(p.RoutineModel, 120)
+	p.FlagshipModel = sanitizeBoardText(p.FlagshipModel, 120)
+	return p
+}
+
+func clampFiniteRange(v, low, high float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < low {
+		return low
+	}
+	if v > high {
+		return high
+	}
+	return v
+}
+
+func roundMicroUSD(v float64) float64 {
+	return math.Round(v*1_000_000.0) / 1_000_000.0
+}
+
+func clampIntRange(v, low, high int) int {
+	if v < low {
+		return low
+	}
+	if v > high {
+		return high
+	}
+	return v
+}
+
+func clampInt64Range(v, low, high int64) int64 {
+	if v < low {
+		return low
+	}
+	if v > high {
+		return high
+	}
+	return v
 }

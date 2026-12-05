@@ -1,7 +1,10 @@
 package hive
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -332,5 +335,183 @@ func TestSessionRestoreMultiProjectScopingAndCorruptIsolation(t *testing.T) {
 	})
 	if err != nil || resA2.TargetURL != "https://alpha.example" {
 		t.Fatalf("unscoped restore should isolate unrelated corrupt checkpoint: res=%+v err=%v", resA2, err)
+	}
+}
+
+func TestSessionRestoreSanitizationAndTTLUpperClamp(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	baseNow := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+	target := "https://sanitize.example"
+	slug := SlugifyTarget(target, "")
+
+	hook, err := store.UpsertCheckpoint(CheckpointInput{
+		ExplorationID: "exp-san",
+		TargetURL:     target,
+		Now:           baseNow,
+	})
+	if err != nil {
+		t.Fatalf("UpsertCheckpoint: %v", err)
+	}
+
+	// Craft a hostile checkpoint on disk with inflated expires_unix, 1e305 plan floats, negative caps,
+	// bogus layers, secret-bearing branch key, and 30 hypotheses.
+	hyps := make([]string, 30)
+	for i := range hyps {
+		hyps[i] = fmt.Sprintf("hyp-%02d", i)
+	}
+	hostile := map[string]any{
+		"exploration_id":    "exp-san",
+		"project_slug":      slug,
+		"target_url":        target,
+		"iteration":         2,
+		"issued_utc":        baseNow.Format(time.RFC3339),
+		"expires_unix":      int64(99999999999999),
+		"expires_utc":       "9999-12-31T23:59:59Z",
+		"last_activity_utc": baseNow.Format(time.RFC3339),
+		"session_state": map[string]any{
+			"session_id":      "sess-1",
+			"wave1_spent_usd": 1e305,
+			"wave2_spent_usd": -50.0,
+			"plan": map[string]any{
+				"regime":                  "bogus",
+				"total_budget_usd":        1e305,
+				"token_budget":            int64(9_000_000_000_000_000),
+				"recommended_workers":     999,
+				"max_workers_cap":         -5,
+				"wave1_share":             9.5,
+				"wave1_cap_usd":           -100.0,
+				"wave2_reserve_usd":       1e305,
+				"wave1_max_item_cost_usd": -2.0,
+				"parallel_wave2_workers":  -3,
+				"marginal_ev_floor_usd":   -500.0,
+				"active_layers":           []string{"BOGUS_LAYER", "L2_BACKEND"},
+				"enable_chains":           true,
+				"early_stop_ev":           true,
+				"routine_model":           "openai/gpt-5.4-mini",
+				"flagship_model":          "claude-haiku-3.5",
+				"routine_blended_per_m":   1e305,
+				"flagship_blended_per_m":  -1.0,
+				"blended_swarm_per_m":     1e305,
+			},
+			"branches": map[string]any{
+				"branch\nwith-sk-1234567890-" + strings.Repeat("x", 120): map[string]any{
+					"turns":      -4,
+					"tokens":     int64(-99),
+					"stalled":    -2,
+					"tripped":    true,
+					"hypotheses": hyps,
+				},
+			},
+		},
+	}
+	rawHostile, err := json.Marshal(hostile)
+	if err != nil {
+		t.Fatalf("marshal hostile: %v", err)
+	}
+	cpPath := filepath.Join(dir, slug, checkpointsDirName, checkpointFileName("exp-san"))
+	if err := os.WriteFile(cpPath, rawHostile, 0o600); err != nil {
+		t.Fatalf("write hostile checkpoint: %v", err)
+	}
+
+	restarted, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("restarted NewStore: %v", err)
+	}
+	restoreNow := baseNow.Add(10 * time.Minute)
+	res, err := restarted.VerifyAndRestoreCheckpoint(RestoreInput{
+		ExplorationID: "exp-san",
+		RestoreToken:  hook.RestoreToken,
+		Now:           restoreNow,
+	})
+	if err != nil {
+		t.Fatalf("VerifyAndRestoreCheckpoint: %v", err)
+	}
+
+	// 1. Upper-bound clamp on ExpiresUnix and redaction compatibility of re-signed token.
+	maxExp := restoreNow.Add(maxRestoreTTL).Unix()
+	if res.Checkpoint.ExpiresUnix > maxExp {
+		t.Fatalf("ExpiresUnix=%d exceeded maxRestoreTTL bound %d", res.Checkpoint.ExpiresUnix, maxExp)
+	}
+	scrubbed := redactSensitiveText("tok "+res.Hook.RestoreToken, 256)
+	if strings.Contains(scrubbed, res.Hook.RestoreToken) {
+		t.Fatalf("clamped restore_token failed redaction: %q", scrubbed)
+	}
+
+	// 2. Plan floats/caps/layers/models sanitized and JSON-serializable without +Inf overflow.
+	st := res.Checkpoint.SessionState
+	if st == nil {
+		t.Fatalf("expected non-nil SessionState")
+	}
+	if st.Plan.TotalBudgetUSD != maxSavedBudgetUSD || st.Plan.Wave1CapUSD != 0 || st.Plan.Wave2ReserveUSD != maxSavedBudgetUSD {
+		t.Fatalf("plan budgets not clamped: %+v", st.Plan)
+	}
+	if st.Plan.Wave1Share != 1.0 || st.Plan.Wave1MaxItemCostUSD != 0 || st.Plan.MarginalEVFloorUSD != 0 {
+		t.Fatalf("plan gates not clamped: %+v", st.Plan)
+	}
+	if st.Plan.TokenBudget != maxSavedTokenBudget || st.Plan.RecommendedWorkers != maxSavedWorkers || st.Plan.MaxWorkersCap != 0 || st.Plan.ParallelWave2Workers != 0 {
+		t.Fatalf("plan counters not clamped: %+v", st.Plan)
+	}
+	if st.Plan.Regime != planner.RegimeAbundance || len(st.Plan.ActiveLayers) != 1 || st.Plan.ActiveLayers[0] != planner.LayerBackend {
+		t.Fatalf("plan regime/layers not normalized: regime=%q layers=%v", st.Plan.Regime, st.Plan.ActiveLayers)
+	}
+	if st.Plan.RoutineModel != "openai/gpt-5.4-mini" || st.Plan.FlagshipModel != "claude-haiku-3.5" {
+		t.Fatalf("valid model names mangled: routine=%q flagship=%q", st.Plan.RoutineModel, st.Plan.FlagshipModel)
+	}
+	if st.Wave1SpentUSD != maxSavedBudgetUSD || st.Wave2SpentUSD != 0 {
+		t.Fatalf("spend not clamped: w1=%v w2=%v", st.Wave1SpentUSD, st.Wave2SpentUSD)
+	}
+	if _, err := json.Marshal(res); err != nil {
+		t.Fatalf("json.Marshal(res) failed after sanitization: %v", err)
+	}
+
+	// 3. Branch keys sanitized/capped and Hypotheses capped to 16.
+	if len(st.Branches) != 1 {
+		t.Fatalf("expected 1 sanitized branch, got %d", len(st.Branches))
+	}
+	for k, b := range st.Branches {
+		if len(k) > 96 || strings.Contains(k, "\n") || strings.Contains(k, "sk-1234567890-") {
+			t.Fatalf("branch key not sanitized/capped: %q", k)
+		}
+		if b.Turns != 0 || b.Tokens != 0 || b.Stalled != 0 || !b.Tripped {
+			t.Fatalf("branch counters not clamped: %+v", b)
+		}
+		if len(b.Hypotheses) != maxSavedBranchHyps || b.Hypotheses[0] != "hyp-14" || b.Hypotheses[15] != "hyp-29" {
+			t.Fatalf("hypotheses not capped to last 16: len=%d first=%v", len(b.Hypotheses), b.Hypotheses)
+		}
+	}
+
+	// 4. Write-side sanitization in pure in-memory store rejects/clamps NaN/+Inf cleanly.
+	memStore, _ := NewStore("")
+	memHook, err := memStore.UpsertCheckpoint(CheckpointInput{
+		ExplorationID: "exp-nan",
+		TargetURL:     target,
+		Now:           baseNow,
+		SessionState: &SavedSessionState{
+			Wave1SpentUSD: math.NaN(),
+			Wave2SpentUSD: math.Inf(1),
+			Plan: planner.SwarmPlan{
+				TotalBudgetUSD: math.Inf(1),
+				Wave1CapUSD:    math.NaN(),
+				Wave1Share:     math.Inf(-1),
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("memStore UpsertCheckpoint: %v", err)
+	}
+	memRes, err := memStore.VerifyAndRestoreCheckpoint(RestoreInput{
+		ExplorationID: "exp-nan",
+		RestoreToken:  memHook.RestoreToken,
+		Now:           baseNow.Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("memStore VerifyAndRestoreCheckpoint: %v", err)
+	}
+	if _, err := json.Marshal(memRes); err != nil {
+		t.Fatalf("json.Marshal(memRes) failed after write sanitization: %v", err)
 	}
 }

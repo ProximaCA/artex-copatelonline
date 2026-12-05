@@ -188,3 +188,59 @@ func TestTargetsLoopbackIsolationAndClose(t *testing.T) {
 		t.Fatalf("second Close failed: %v", err)
 	}
 }
+
+func TestArenaStrictBudgetCapAndTightBudgetLookaheadRecall(t *testing.T) {
+	// Strict $3.00 budget cap must never be exceeded by any regime.
+	rep3, err := RunArena(context.Background(), Options{Seed: 42, BudgetUSD: 3.0})
+	if err != nil {
+		t.Fatalf("RunArena($3) failed: %v", err)
+	}
+	for _, m := range rep3.Regimes {
+		if m.CostUSD > 3.0+1e-6 {
+			t.Fatalf("regime %s exceeded $3.00 budget cap: spent $%.2f", m.Regime, m.CostUSD)
+		}
+	}
+
+	// Tight $6.00 budget: M2 Smith-Kadane LookaheadVoI must recover all 3 core findings ($27,500 EV, 0 FP).
+	rep6, err := RunArena(context.Background(), Options{Seed: 42, BudgetUSD: 6.0})
+	if err != nil {
+		t.Fatalf("RunArena($6) failed: %v", err)
+	}
+	v30 := rep6.Regimes[2]
+	if v30.CostUSD > 6.0+1e-6 {
+		t.Fatalf("adaptive regime exceeded $6.00 cap: $%.2f", v30.CostUSD)
+	}
+	if v30.VerifiedFindings != 3 || v30.VerifiedEVUSD != 27500.0 || v30.FalsePositives != 0 {
+		t.Fatalf("expected $6.00 M2 LookaheadVoI to recover 3/3 ($27,500 EV, 0 FP), got %+v", v30)
+	}
+}
+
+func TestArenaScorecardSignatureTamperAndBYOA(t *testing.T) {
+	rep, err := RunArena(context.Background(), Options{
+		Seed:      99,
+		Pack:      PackFull,
+		BudgetUSD: 12.0,
+		AgentCmd:  "echo byoa-ok",
+	})
+	if err != nil {
+		t.Fatalf("RunArena with scorecard & BYOA failed: %v", err)
+	}
+	if rep.Scorecard == nil {
+		t.Fatalf("expected signed ArenaScorecard")
+	}
+	ok, micros, verr := VerifyScorecard(*rep.Scorecard, rep.Scorecard.SignerPubKey)
+	if !ok || verr != nil {
+		t.Fatalf("VerifyScorecard failed: ok=%v err=%v", ok, verr)
+	}
+	if !isRaceEnabled() && micros >= 50000 {
+		t.Fatalf("VerifyScorecard too slow: %d us", micros)
+	}
+	tampered := *rep.Scorecard
+	tampered.ROIMultiple += 1.0
+	if ok2, _, err2 := VerifyScorecard(tampered, rep.Scorecard.SignerPubKey); ok2 || err2 == nil {
+		t.Fatalf("expected tampered Scorecard to fail verification")
+	}
+	if rep.BYOA == nil || rep.BYOA.ExitCode != 0 || !strings.Contains(rep.BYOA.Output, "byoa-ok") {
+		t.Fatalf("expected BYOA command success, got %+v", rep.BYOA)
+	}
+}

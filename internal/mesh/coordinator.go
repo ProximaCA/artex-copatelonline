@@ -126,6 +126,10 @@ type Coordinator struct {
 	onCRDTMerge    SyncHandler
 	onWitnessSign  func(ctx context.Context, nodeID string, payload json.RawMessage) (json.RawMessage, error)
 
+	fallbackMu        sync.RWMutex
+	onFallbackSync    SyncHandler
+	onFallbackWitness func(ctx context.Context, nodeID string, payload json.RawMessage) (json.RawMessage, error)
+
 	mu    sync.RWMutex
 	nodes map[string]*NodeInfo
 }

@@ -3,6 +3,7 @@ package server
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/subtle"
 	_ "embed"
@@ -84,6 +85,10 @@ type Engine struct {
 	meshMu       sync.RWMutex
 	meshCoord    *mesh.Coordinator
 	meshHandler  http.Handler
+	crdtMu       sync.Mutex
+	crdtStates   map[string]mesh.CRDTState
+	witnessMu    sync.Mutex
+	witnessKey   ed25519.PrivateKey
 }
 
 // New constructs an Engine with default in-memory telemetry and session registry.
@@ -142,6 +147,9 @@ func NewWithOptions(opts Options) *Engine {
 		meshHandler:  meshHandler,
 	}
 	eng.attachMCPServer(opts)
+	if opts.MeshCoordinator != nil {
+		opts.MeshCoordinator.SetFallbackHandlers(eng.handleDefaultMeshSync, eng.handleDefaultMeshWitness)
+	}
 	return eng
 }
 

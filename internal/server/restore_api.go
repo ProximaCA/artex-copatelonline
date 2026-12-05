@@ -34,6 +34,13 @@ type httpSessionRestoreRequest struct {
 	AgentID       string  `json:"agent_id"`
 	Agent         string  `json:"agent"`
 	Role          string  `json:"role"`
+	TaskID        string  `json:"task_id"`
+	Task          string  `json:"task"`
+}
+
+type httpSessionRestoreResponse struct {
+	bridge.LaunchResult
+	TaskResume *hive.TaskResumeResult `json:"task_resume,omitempty"`
 }
 
 func (e *Engine) handleSessionRestore(w http.ResponseWriter, r *http.Request) {
@@ -66,6 +73,36 @@ func (e *Engine) handleSessionRestore(w http.ResponseWriter, r *http.Request) {
 	}
 	expID := firstNonEmptyHTTP(req.ExplorationID, req.Exploration)
 	tok := firstNonEmptyHTTP(req.RestoreToken, req.ResumeToken, req.Token)
+	taskID := firstNonEmptyHTTP(req.TaskID, req.Task)
+	projectSlug := firstNonEmptyHTTP(req.Project, req.ProjectID)
+	if taskID != "" && expID == "" && tok == "" {
+		resolvedSlug := hive.SlugifyTarget(targetURL, projectSlug)
+		if resolvedSlug == "" {
+			writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, "project or target_url is required with task_id", "Pass project (or target_url) alongside task_id.", false))
+			return
+		}
+		taskRes, err := e.hive.RestoreTaskContext(resolvedSlug, taskID)
+		if err != nil {
+			status := http.StatusBadRequest
+			code := apperr.CodeInvalidArgument
+			if errors.Is(err, hive.ErrTaskNotFound) {
+				status = http.StatusNotFound
+				code = apperr.CodeTaskNotFound
+			}
+			writeDetailError(w, status, apperr.New(code, err.Error(), "Call GET /api/v1/projects/{slug}/board to inspect valid task IDs.", false))
+			return
+		}
+		e.telemetry.TrackHTTP(r, "api_session_restore", "", "task_resume")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"restored":     true,
+			"project_slug": taskRes.ProjectSlug,
+			"task":         taskRes.Task,
+			"resume_body":  taskRes.ResumeBody,
+			"warm_context": taskRes.WarmContext,
+			"task_resume":  taskRes,
+		})
+		return
+	}
 	if expID == "" {
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, "exploration_id is required", "Pass exploration_id alongside restore_token.", false))
 		return
@@ -92,7 +129,7 @@ func (e *Engine) handleSessionRestore(w http.ResponseWriter, r *http.Request) {
 		ExplorationID: expID,
 		RestoreToken:  tok,
 		TargetURL:     targetURL,
-		Project:       firstNonEmptyHTTP(req.Project, req.ProjectID),
+		Project:       projectSlug,
 		Workers:       workers,
 	}, mcp.RestoreSessionOptions{
 		BudgetUSD:   budget,
@@ -104,6 +141,13 @@ func (e *Engine) handleSessionRestore(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	e.telemetry.TrackHTTP(r, "api_session_restore", "", res.Plan.Regime)
+	if taskID != "" {
+		slug := firstNonEmptyHTTP(projectSlug, res.WarmContext.ProjectSlug)
+		if taskRes, tErr := e.hive.RestoreTaskContext(slug, taskID); tErr == nil {
+			writeJSON(w, http.StatusOK, httpSessionRestoreResponse{LaunchResult: res, TaskResume: &taskRes})
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, res)
 }
 

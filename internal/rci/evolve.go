@@ -358,8 +358,10 @@ func evolvePolicy(prev HarnessPolicy, diag Diagnostic, pm hive.ProjectMemory, sn
 	return next
 }
 
-// ApplyPolicyToBandit applies bounded, anti-collapse BanditPriorNudges from policy to eng in deterministic order.
-// It returns the number of nudges accepted by the bandit engine.
+const maxBanditPriorKL = 1.5
+
+// ApplyPolicyToBandit applies idempotent, KL-trust-region-bounded BanditPriorNudges from policy to eng in deterministic order.
+// Repeated invocations with the same policy produce the exact same prior without additive stacking.
 func ApplyPolicyToBandit(eng *bandit.Engine, policy HarnessPolicy) int {
 	if eng == nil || len(policy.BanditPriorNudges) == 0 {
 		return 0
@@ -377,7 +379,13 @@ func ApplyPolicyToBandit(eng *bandit.Engine, policy HarnessPolicy) int {
 		if dA == 0 && dB == 0 && dEV == 0 {
 			continue
 		}
-		if eng.ApplyPriorNudge(n.Arm.Normalize(), dA, dB, dEV) {
+		k := n.Arm.Normalize()
+		baseA, baseB, _ := bandit.DefaultArmPrior(k)
+		ok := eng.ApplyAnchoredPrior(k, math.Max(bandit.MinBetaParam, baseA+dA), math.Max(bandit.MinBetaParam, baseB+dB), maxBanditPriorKL)
+		if ok && dEV > 0 {
+			_ = eng.ApplyPriorNudge(k, 0, 0, dEV)
+		}
+		if ok {
 			applied++
 		}
 	}

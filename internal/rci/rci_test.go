@@ -418,6 +418,19 @@ func TestDiagnoseAndApplyBanditPriorNudgesAntiCollapse(t *testing.T) {
 	if !(afterWaste < beforeWaste && afterHot > beforeHot) {
 		t.Fatalf("nudges did not steer posteriors: waste %.4f->%.4f hot %.4f->%.4f", beforeWaste, afterWaste, beforeHot, afterHot)
 	}
+	// M5 idempotency: applying the same policy 100x must produce the exact same priors (zero additive stacking).
+	snapOnce := targetBandit.ExportSnapshot()
+	for range 100 {
+		_ = ApplyPolicyToBandit(targetBandit, rep.Policy)
+	}
+	snap100 := targetBandit.ExportSnapshot()
+	for i := range snapOnce.Arms {
+		a1, a2 := snapOnce.Arms[i], snap100.Arms[i]
+		if math.Abs(a1.PriorAlpha-a2.PriorAlpha) > 1e-12 || math.Abs(a1.PriorBeta-a2.PriorBeta) > 1e-12 ||
+			math.Abs(a1.Alpha-a2.Alpha) > 1e-12 || math.Abs(a1.Beta-a2.Beta) > 1e-12 || math.Abs(a1.ChainDeltaEV-a2.ChainDeltaEV) > 1e-12 {
+			t.Fatalf("M5 ApplyPolicyToBandit not idempotent after 100x: once=%+v x100=%+v", a1, a2)
+		}
+	}
 
 	// Anti-collapse guard: repeated extreme/NaN/Inf nudges must never collapse Alpha to 0 or produce NaN.
 	extremePol := HarnessPolicy{

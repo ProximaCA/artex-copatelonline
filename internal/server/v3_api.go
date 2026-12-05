@@ -1,8 +1,6 @@
 package server
 
 import (
-	"bytes"
-	"context"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -31,10 +29,11 @@ const (
 )
 
 var allowedSwarmAssets = map[string]string{
-	"swarm.css":       "text/css; charset=utf-8",
-	"swarm-colony.js": "application/javascript; charset=utf-8",
-	"swarm-graph.js":  "application/javascript; charset=utf-8",
-	"swarm-export.js": "application/javascript; charset=utf-8",
+	"swarm.css":         "text/css; charset=utf-8",
+	"swarm-colony.js":   "application/javascript; charset=utf-8",
+	"swarm-graph.js":    "application/javascript; charset=utf-8",
+	"swarm-controls.js": "application/javascript; charset=utf-8",
+	"swarm-export.js":   "application/javascript; charset=utf-8",
 }
 
 // Broker returns the unified in-process SSE event broker shared by /swarm Cinema and Mesh federation.
@@ -48,6 +47,7 @@ func (e *Engine) Broker() *mesh.Broker {
 func (e *Engine) AttachMeshCoordinator(coord *mesh.Coordinator) {
 	var handler http.Handler
 	if coord != nil {
+		coord.SetFallbackHandlers(e.handleDefaultMeshSync, e.handleDefaultMeshWitness)
 		handler = coord.Handler()
 	}
 	e.meshMu.Lock()
@@ -91,6 +91,7 @@ func (e *Engine) registerV3Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/mesh/nodes", e.handleMeshDispatch)
 	mux.HandleFunc("GET /api/v1/mesh/events", e.handleMeshDispatch)
 	mux.HandleFunc("POST /api/v1/mesh/rpc", e.handleMeshDispatch)
+	e.registerV4Routes(mux)
 }
 
 func (e *Engine) handleSwarmUI(w http.ResponseWriter, _ *http.Request) {
@@ -252,84 +253,7 @@ func (e *Engine) handleMeshDispatch(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusServiceUnavailable, apperr.New("MESH_DISABLED", "mesh coordinator is not enabled on this server", "Start Copatel with mesh coordinator enabled.", false))
 		return
 	}
-	if r.Method != http.MethodPost || r.URL.Path != "/api/v1/mesh/rpc" || e.hive == nil {
-		handler.ServeHTTP(w, r)
-		return
-	}
-	if _, tokErr := mesh.ExtractRequestToken(r); tokErr != nil {
-		handler.ServeHTTP(w, r)
-		return
-	}
-
-	rawBody, err := io.ReadAll(io.LimitReader(r.Body, maxRequestBytes+1))
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, mesh.SyncResponse{OK: false, Code: "MESH_INVALID_JSON", Error: "failed to read rpc body"})
-		return
-	}
-	if int64(len(rawBody)) > maxRequestBytes {
-		writeJSON(w, http.StatusRequestEntityTooLarge, mesh.SyncResponse{OK: false, Code: "MESH_PAYLOAD_TOO_LARGE", Error: "rpc payload exceeds 1 MiB limit"})
-		return
-	}
-
-	cloned := r.Clone(r.Context())
-	cloned.Body = io.NopCloser(bytes.NewReader(rawBody))
-	capResp := &meshResponseCapture{header: make(http.Header)}
-	handler.ServeHTTP(capResp, cloned)
-
-	// Only fall back to default Engine hive sync callbacks when Coordinator authenticated the node
-	// and explicitly reported MESH_SYNC_UNCONFIGURED (preserving any caller-overridden OnSync* hooks).
-	if capResp.status != http.StatusNotImplemented || !isMeshSyncUnconfigured(capResp.body.Bytes()) {
-		capResp.writeTo(w)
-		return
-	}
-
-	var syncReq mesh.SyncRequest
-	if err := json.Unmarshal(rawBody, &syncReq); err != nil {
-		capResp.writeTo(w)
-		return
-	}
-	tok, tokErr := mesh.ExtractRequestToken(r)
-	if tokErr != nil {
-		capResp.writeTo(w)
-		return
-	}
-	parts := strings.Split(tok, ".")
-	if len(parts) != 4 || parts[0] != mesh.TokenPrefix {
-		capResp.writeTo(w)
-		return
-	}
-	syncReq.NodeID = parts[1]
-
-	resp, handled := e.handleDefaultMeshSync(r.Context(), syncReq)
-	if !handled {
-		capResp.writeTo(w)
-		return
-	}
-	code := resp.HTTPStatus
-	if code == 0 {
-		if resp.OK {
-			code = http.StatusOK
-		} else {
-			code = http.StatusBadRequest
-		}
-	}
-	writeJSON(w, code, resp)
-}
-
-func (e *Engine) handleDefaultMeshSync(_ context.Context, req mesh.SyncRequest) (mesh.SyncResponse, bool) {
-	lower := strings.ToLower(strings.TrimSpace(req.Op))
-	switch {
-	case strings.HasPrefix(lower, "task.") || strings.HasPrefix(lower, "board."):
-		return e.syncMeshTask(lower, req), true
-	case strings.HasPrefix(lower, "proof."):
-		return e.syncMeshProof(lower, req), true
-	case strings.HasPrefix(lower, "graph."):
-		return e.syncMeshGraph(req), true
-	case strings.HasPrefix(lower, "restore.") || strings.HasPrefix(lower, "session."):
-		return e.syncMeshRestore(lower, req), true
-	default:
-		return mesh.SyncResponse{}, false
-	}
+	handler.ServeHTTP(w, r)
 }
 
 func (e *Engine) syncMeshTask(op string, req mesh.SyncRequest) mesh.SyncResponse {
@@ -511,48 +435,6 @@ func proofErrToSyncResp(err error) mesh.SyncResponse {
 	default:
 		return mesh.SyncResponse{OK: false, Code: apperr.CodeInvalidArgument, Error: err.Error(), HTTPStatus: http.StatusBadRequest}
 	}
-}
-
-type meshResponseCapture struct {
-	header http.Header
-	status int
-	body   bytes.Buffer
-}
-
-func (c *meshResponseCapture) Header() http.Header { return c.header }
-
-func (c *meshResponseCapture) WriteHeader(code int) {
-	if c.status == 0 {
-		c.status = code
-	}
-}
-
-func (c *meshResponseCapture) Write(p []byte) (int, error) {
-	if c.status == 0 {
-		c.status = http.StatusOK
-	}
-	return c.body.Write(p)
-}
-
-func (c *meshResponseCapture) writeTo(w http.ResponseWriter) {
-	for k, vals := range c.header {
-		for _, v := range vals {
-			w.Header().Add(k, v)
-		}
-	}
-	code := c.status
-	if code == 0 {
-		code = http.StatusOK
-	}
-	w.WriteHeader(code)
-	_, _ = w.Write(c.body.Bytes())
-}
-
-func isMeshSyncUnconfigured(raw []byte) bool {
-	var env struct {
-		Code string `json:"code"`
-	}
-	return json.Unmarshal(raw, &env) == nil && env.Code == "MESH_SYNC_UNCONFIGURED"
 }
 
 func validatePolicyMode(mode bandit.PolicyMode) (bandit.PolicyMode, error) {

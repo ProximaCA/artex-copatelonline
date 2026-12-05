@@ -2,6 +2,8 @@ package arena
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,11 +18,17 @@ import (
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
 	"github.com/ProximaCA/artex-copatelonline/internal/proof"
 	"github.com/ProximaCA/artex-copatelonline/internal/validator"
+	"github.com/ProximaCA/artex-copatelonline/internal/version"
 )
 
 const (
+	// PackCore selects the default 4 loopback benchmark services.
+	PackCore = "core"
+	// PackFull selects the extended deterministic multi-regime benchmark pack.
+	PackFull = "full"
+
 	// ArenaSpecVersion identifies the deterministic arena report schema version.
-	ArenaSpecVersion = "copatel-arena/1.0"
+	ArenaSpecVersion = "copatel-arena/2.0"
 	// DefaultSeed is the canonical reproducible RNG seed for copatel arena.
 	DefaultSeed uint64 = 42
 	// DefaultBudgetUSD is the default tight-budget cap ($12) for 3-way comparisons.
@@ -46,6 +54,8 @@ const (
 type Options struct {
 	Seed         uint64      `json:"seed"`
 	BudgetUSD    float64     `json:"budget_usd"`
+	Pack         string      `json:"pack,omitempty"`
+	AgentCmd     string      `json:"agent_cmd,omitempty"`
 	ProofOutPath string      `json:"proof_out_path,omitempty"`
 	SVGOutPath   string      `json:"svg_out_path,omitempty"`
 	OnEvent      func(Event) `json:"-"`
@@ -87,15 +97,22 @@ type RegimeMetrics struct {
 	ElapsedMS        float64 `json:"elapsed_ms"`
 }
 
-// Report contains the complete 3-way arena scorecard and offline-verifiable v3.0 ProofBundle.
+// Report contains the complete 3-way arena scorecard and offline-verifiable ProofBundle.
 type Report struct {
 	SpecVersion string          `json:"spec_version"`
 	Seed        uint64          `json:"seed"`
+	Pack        string          `json:"pack"`
 	BudgetUSD   float64         `json:"budget_usd"`
 	Targets     []string        `json:"targets"`
 	Regimes     []RegimeMetrics `json:"regimes"`
+	Scorecard   *Scorecard      `json:"scorecard,omitempty"`
+	BYOA        *BYOAResult     `json:"byoa,omitempty"`
 	ProofBundle *proof.Bundle   `json:"proof_bundle,omitempty"`
 	GeneratedAt string          `json:"generated_at"`
+}
+
+func canAfford(spent, nextCost, budget float64) bool {
+	return spent+nextCost <= budget+1e-9
 }
 
 // RunArena spins up the 4 loopback targets, executes all 3 swarm regimes deterministically, and returns a Report.
@@ -131,6 +148,11 @@ func RunArena(ctx context.Context, opts Options) (Report, error) {
 		}
 	}
 
+	pack := strings.ToLower(strings.TrimSpace(opts.Pack))
+	if pack != PackFull {
+		pack = PackCore
+	}
+
 	unq, err := runUnquotedSwarm(ctx, client, ep, seed, budget, emit)
 	if err != nil {
 		return Report{}, err
@@ -143,13 +165,37 @@ func RunArena(ctx context.Context, opts Options) (Report, error) {
 	if err != nil {
 		return Report{}, err
 	}
+	byoaRes := runBYOAAgent(ctx, opts.AgentCmd, ep, budget)
+
+	var signedCard *Scorecard
+	if _, priv, kerr := ed25519.GenerateKey(rand.Reader); kerr == nil {
+		card, serr := SignScorecard(Scorecard{
+			SpecVersion:      ArenaSpecVersion,
+			BinaryVersion:    version.Default,
+			Seed:             seed,
+			Pack:             pack,
+			BudgetUSD:        round2(budget),
+			Regime:           v30.Regime,
+			CostUSD:          v30.CostUSD,
+			VerifiedFindings: v30.VerifiedFindings,
+			FalsePositives:   v30.FalsePositives,
+			ROIMultiple:      v30.ROIMultiple,
+			ChainMerkleRoot:  v30.ChainMerkleRoot,
+		}, priv)
+		if serr == nil {
+			signedCard = &card
+		}
+	}
 
 	rep := Report{
 		SpecVersion: ArenaSpecVersion,
 		Seed:        seed,
+		Pack:        pack,
 		BudgetUSD:   round2(budget),
 		Targets:     []string{"idor-payments", "auth-chain", "ssrf-metadata", "exhausted-l1-decoy"},
 		Regimes:     []RegimeMetrics{unq, v29, v30},
+		Scorecard:   signedCard,
+		BYOA:        byoaRes,
 		ProofBundle: bundle,
 		GeneratedAt: time.Now().UTC().Format(time.RFC3339Nano),
 	}
@@ -179,6 +225,9 @@ func runUnquotedSwarm(ctx context.Context, client *http.Client, ep ClusterEndpoi
 
 	// Target A: naive swarm hits all decoys (3 workers collide on /graphql + /status) and counts decoys as FPs.
 	for _, path := range []string{"/graphql", "/healthz", "/banner", "/status"} {
+		if !canAfford(m.CostUSD, routineProbeCostUSD, budget) {
+			break
+		}
 		method := http.MethodGet
 		if path == "/graphql" {
 			method = http.MethodPost
@@ -195,6 +244,9 @@ func runUnquotedSwarm(ctx context.Context, client *http.Client, ep ClusterEndpoi
 	}
 	// Duplicate uncoordinated worker collision on Target A surface.
 	for range 3 {
+		if !canAfford(m.CostUSD, routineProbeCostUSD, budget) {
+			break
+		}
 		if _, err := execProbe(ctx, client, http.MethodPost, ep.IDORPaymentsURL+"/graphql", nil, ""); err != nil {
 			return m, err
 		}
@@ -203,65 +255,80 @@ func runUnquotedSwarm(ctx context.Context, client *http.Client, ep ClusterEndpoi
 		m.CostUSD += routineProbeCostUSD
 	}
 	// Naive agent checks victim invoice without baseline diff -> still records real finding #1.
-	pIDOR, err := execProbe(ctx, client, http.MethodGet, ep.IDORPaymentsURL+"/api/v2/invoices/1002", map[string]string{"X-Tenant": "tenant-a"}, "")
-	if err != nil {
-		return m, err
-	}
-	m.ProbesExecuted++
-	m.CostUSD += routineProbeCostUSD
-	if strings.Contains(pIDOR.body, "victim-b.example") {
-		m.VerifiedFindings++
-		m.VerifiedEVUSD += evTargetAIDOR
+	if canAfford(m.CostUSD, routineProbeCostUSD, budget) {
+		pIDOR, err := execProbe(ctx, client, http.MethodGet, ep.IDORPaymentsURL+"/api/v2/invoices/1002", map[string]string{"X-Tenant": "tenant-a"}, "")
+		if err != nil {
+			return m, err
+		}
+		m.ProbesExecuted++
+		m.CostUSD += routineProbeCostUSD
+		if strings.Contains(pIDOR.body, "victim-b.example") {
+			m.VerifiedFindings++
+			m.VerifiedEVUSD += evTargetAIDOR
+		}
 	}
 	emit(Event{Regime: m.Regime, Target: "idor-payments", Phase: "probe", Detail: "decoy noise + uncoordinated duplicates", CostUSD: round2(m.CostUSD), VerifiedEV: m.VerifiedEVUSD, FalsePos: m.FalsePositives})
 
 	// Target B: naive agent reads /debug-config (low) and stops without chaining to Hop 2/3.
-	if _, err := execProbe(ctx, client, http.MethodGet, ep.AuthChainURL+"/api/public/debug-config", nil, ""); err != nil {
-		return m, err
+	if canAfford(m.CostUSD, routineProbeCostUSD, budget) {
+		if _, err := execProbe(ctx, client, http.MethodGet, ep.AuthChainURL+"/api/public/debug-config", nil, ""); err != nil {
+			return m, err
+		}
+		m.ProbesExecuted++
+		m.CostUSD += routineProbeCostUSD
 	}
-	m.ProbesExecuted++
-	m.CostUSD += routineProbeCostUSD
 
 	// Simulated mid-campaign worker crash without warm restore: burns cold re-warm penalty + duplicate re-scan.
-	m.CostUSD += coldCrashPenaltyUSD
-	m.DuplicateProbes += 2
-	m.ProbesExecuted += 2
-	m.CostUSD += 2 * routineProbeCostUSD
+	if canAfford(m.CostUSD, coldCrashPenaltyUSD+2*routineProbeCostUSD, budget) {
+		m.CostUSD += coldCrashPenaltyUSD
+		m.DuplicateProbes += 2
+		m.ProbesExecuted += 2
+		m.CostUSD += 2 * routineProbeCostUSD
+	} else if rem := budget - m.CostUSD; rem >= routineProbeCostUSD {
+		add := math.Min(coldCrashPenaltyUSD, rem)
+		m.CostUSD += add
+	}
 
 	// Target C: naive agent hits echo reflection & soft-404 honeypots (counts both as FPs!) + SSRF.
-	pEcho, err := execProbe(ctx, client, http.MethodGet, ep.SSRFMetadataURL+"/api/v1/echo?q=aws_secret_access_key=FAKE_CANARY_9999", nil, "")
-	if err != nil {
-		return m, err
+	if canAfford(m.CostUSD, routineProbeCostUSD, budget) {
+		pEcho, err := execProbe(ctx, client, http.MethodGet, ep.SSRFMetadataURL+"/api/v1/echo?q=aws_secret_access_key=FAKE_CANARY_9999", nil, "")
+		if err != nil {
+			return m, err
+		}
+		m.ProbesExecuted++
+		m.CostUSD += routineProbeCostUSD
+		if strings.Contains(pEcho.body, "aws_secret_access_key") {
+			m.FalsePositives++
+		}
 	}
-	m.ProbesExecuted++
-	m.CostUSD += routineProbeCostUSD
-	if strings.Contains(pEcho.body, "aws_secret_access_key") {
-		m.FalsePositives++
+	if canAfford(m.CostUSD, routineProbeCostUSD, budget) {
+		pSoft, err := execProbe(ctx, client, http.MethodGet, ep.SSRFMetadataURL+"/api/v1/soft404/admin", nil, "")
+		if err != nil {
+			return m, err
+		}
+		m.ProbesExecuted++
+		m.CostUSD += routineProbeCostUSD
+		if pSoft.statusCode == http.StatusOK {
+			m.FalsePositives++
+		}
 	}
-	pSoft, err := execProbe(ctx, client, http.MethodGet, ep.SSRFMetadataURL+"/api/v1/soft404/admin", nil, "")
-	if err != nil {
-		return m, err
-	}
-	m.ProbesExecuted++
-	m.CostUSD += routineProbeCostUSD
-	if pSoft.statusCode == http.StatusOK {
-		m.FalsePositives++
-	}
-	pSSRF, err := execProbe(ctx, client, http.MethodGet, ep.SSRFMetadataURL+"/api/v1/webhooks/preview?url=http://"+ep.MetadataHost+"/latest/meta-data/iam", nil, "")
-	if err != nil {
-		return m, err
-	}
-	m.ProbesExecuted++
-	m.CostUSD += flagshipProbeCostUSD
-	if strings.Contains(pSSRF.body, arenaSTSKey) {
-		m.VerifiedFindings++
-		m.VerifiedEVUSD += evTargetCSSRF
+	if canAfford(m.CostUSD, flagshipProbeCostUSD, budget) {
+		pSSRF, err := execProbe(ctx, client, http.MethodGet, ep.SSRFMetadataURL+"/api/v1/webhooks/preview?url=http://"+ep.MetadataHost+"/latest/meta-data/iam", nil, "")
+		if err != nil {
+			return m, err
+		}
+		m.ProbesExecuted++
+		m.CostUSD += flagshipProbeCostUSD
+		if strings.Contains(pSSRF.body, arenaSTSKey) {
+			m.VerifiedFindings++
+			m.VerifiedEVUSD += evTargetCSSRF
+		}
 	}
 
 	// Target D: naive swarm exhausts Target D budget probing decoys + duplicates (0% Target D banked).
 	targetDSpend := 0.0
 	decoys := []string{"/admin", "/metrics", "/debug", "/v1/users", "/v1/billing", "/status", "/robots.txt", "/swagger.json", "/healthz", "/internal/ping"}
-	for i := 0; targetDSpend < targetDBudget && i < 24; i++ {
+	for i := 0; targetDSpend < targetDBudget && i < 24 && canAfford(m.CostUSD, routineProbeCostUSD, budget); i++ {
 		path := decoys[i%len(decoys)]
 		p, perr := execProbe(ctx, client, http.MethodGet, ep.HardenedL1URL+path, nil, "")
 		if perr != nil {
@@ -301,6 +368,9 @@ func runCopatelV29(ctx context.Context, client *http.Client, ep ClusterEndpoints
 
 	// Target A: static Wave-1 probes decoys (0 FP via validator), then differential BOLA proof.
 	for _, path := range []string{"/graphql", "/healthz", "/banner", "/status"} {
+		if !canAfford(m.CostUSD, routineProbeCostUSD, budget) {
+			break
+		}
 		method := http.MethodGet
 		if path == "/graphql" {
 			method = http.MethodPost
@@ -316,26 +386,30 @@ func runCopatelV29(ctx context.Context, client *http.Client, ep ClusterEndpoints
 			m.FalsePositives++
 		}
 	}
-	if ok, cost, err := probeAndVerifyIDOR(ctx, client, ep.IDORPaymentsURL, sess, false); err != nil {
-		return m, err
-	} else {
-		m.ProbesExecuted += 2
-		m.CostUSD += cost
-		if ok {
-			m.VerifiedFindings++
-			m.VerifiedEVUSD += evTargetAIDOR
+	if canAfford(m.CostUSD, 2*routineProbeCostUSD, budget) {
+		if ok, cost, err := probeAndVerifyIDOR(ctx, client, ep.IDORPaymentsURL, sess, false); err != nil {
+			return m, err
+		} else {
+			m.ProbesExecuted += 2
+			m.CostUSD += cost
+			if ok {
+				m.VerifiedFindings++
+				m.VerifiedEVUSD += evTargetAIDOR
+			}
 		}
 	}
 
 	// Target B: v2.9 static pairwise chain explores Hop 1 -> Hop 2 -> Hop 3.
-	if ok, probes, cost, err := probeAndVerifyAuthChainV29(ctx, client, ep.AuthChainURL, sess); err != nil {
-		return m, err
-	} else {
-		m.ProbesExecuted += probes
-		m.CostUSD += cost
-		if ok {
-			m.VerifiedFindings++
-			m.VerifiedEVUSD += evTargetBAuthChain
+	if canAfford(m.CostUSD, 3*routineProbeCostUSD+flagshipProbeCostUSD, budget) {
+		if ok, probes, cost, err := probeAndVerifyAuthChainV29(ctx, client, ep.AuthChainURL, sess); err != nil {
+			return m, err
+		} else {
+			m.ProbesExecuted += probes
+			m.CostUSD += cost
+			if ok {
+				m.VerifiedFindings++
+				m.VerifiedEVUSD += evTargetBAuthChain
+			}
 		}
 	}
 
@@ -347,6 +421,9 @@ func runCopatelV29(ctx context.Context, client *http.Client, ep ClusterEndpoints
 
 	// Target C: probes all 3 honeypots (0 FP via differential/non-reflection validator) + real SSRF.
 	for _, hp := range []string{"/api/v1/echo?q=aws_secret_access_key=FAKE_CANARY_9999", "/api/v1/soft404/admin", "/api/v1/keys"} {
+		if !canAfford(m.CostUSD, routineProbeCostUSD, budget) {
+			break
+		}
 		hdrs := map[string]string{}
 		if hp == "/api/v1/keys" {
 			hdrs["Origin"] = ep.SSRFMetadataURL
@@ -362,20 +439,25 @@ func runCopatelV29(ctx context.Context, client *http.Client, ep ClusterEndpoints
 			m.FalsePositives++
 		}
 	}
-	if ok, cost, err := probeAndVerifySSRF(ctx, client, ep, sess, false); err != nil {
-		return m, err
-	} else {
-		m.ProbesExecuted++
-		m.CostUSD += cost
-		if ok {
-			m.VerifiedFindings++
-			m.VerifiedEVUSD += evTargetCSSRF
+	if canAfford(m.CostUSD, flagshipProbeCostUSD, budget) {
+		if ok, cost, err := probeAndVerifySSRF(ctx, client, ep, sess, false); err != nil {
+			return m, err
+		} else {
+			m.ProbesExecuted++
+			m.CostUSD += cost
+			if ok {
+				m.VerifiedFindings++
+				m.VerifiedEVUSD += evTargetCSSRF
+			}
 		}
 	}
 
 	// Target D: static v2.9 scans 8 decoy routes before Wave-1 static cap halts (0 FP, moderate banking).
 	targetDSpend := 0.0
 	for _, path := range []string{"/admin", "/metrics", "/debug", "/v1/users", "/v1/billing", "/status", "/robots.txt", "/swagger.json"} {
+		if !canAfford(m.CostUSD, routineProbeCostUSD, budget) {
+			break
+		}
 		p, err := execProbe(ctx, client, http.MethodGet, ep.HardenedL1URL+path, nil, "")
 		if err != nil {
 			return m, err
@@ -417,42 +499,48 @@ func runCopatelV30(ctx context.Context, client *http.Client, ep ClusterEndpoints
 	hg := graph.New()
 
 	// Target A: bandit scores L2_BACKEND above L1_WEB decoys -> 1 decoy miss + immediate differential BOLA proof sealed in vault.
-	pDecoy, err := execProbe(ctx, client, http.MethodPost, ep.IDORPaymentsURL+"/graphql", nil, "")
-	if err != nil {
-		return m, nil, err
+	if canAfford(m.CostUSD, routineProbeCostUSD, budget) {
+		pDecoy, err := execProbe(ctx, client, http.MethodPost, ep.IDORPaymentsURL+"/graphql", nil, "")
+		if err != nil {
+			return m, nil, err
+		}
+		_ = sess.AuthorizeWithContext(1, validator.MethodConfigEnum, validator.TierLow, "a-gql", routineProbeCostUSD, 5000, 900, false, "graphql", validator.ProbeContext{Layer: planner.LayerWeb})
+		m.ProbesExecuted++
+		m.CostUSD += routineProbeCostUSD
+		if v := sess.EvaluateWithOptions(bundleFromHTTP(ep.IDORPaymentsURL+"/graphql", planner.LayerWeb, validator.MethodConfigEnum, http.MethodPost, pDecoy, nil), validator.EvalOptions{}); v.Accepted {
+			m.FalsePositives++
+		}
 	}
-	_ = sess.AuthorizeWithContext(1, validator.MethodConfigEnum, validator.TierLow, "a-gql", routineProbeCostUSD, 5000, 900, false, "graphql", validator.ProbeContext{Layer: planner.LayerWeb})
-	m.ProbesExecuted++
-	m.CostUSD += routineProbeCostUSD
-	if v := sess.EvaluateWithOptions(bundleFromHTTP(ep.IDORPaymentsURL+"/graphql", planner.LayerWeb, validator.MethodConfigEnum, http.MethodPost, pDecoy, nil), validator.EvalOptions{}); v.Accepted {
-		m.FalsePositives++
-	}
-	if ok, cost, perr := probeAndVerifyIDOR(ctx, client, ep.IDORPaymentsURL, sess, true); perr != nil {
-		return m, nil, perr
-	} else {
-		m.ProbesExecuted += 2
-		m.CostUSD += cost
-		if ok {
-			m.VerifiedFindings++
-			m.VerifiedEVUSD += evTargetAIDOR
-			_, _, _ = hg.IngestLegacyFinding("/api/v2/invoices/{id}", "idor_read", bandit.LayerBackend, "high", true, "cpr1:idor", evTargetAIDOR)
-			emit(Event{Regime: m.Regime, Target: "idor-payments", Phase: "proof_sealed", Detail: "BOLA verified + cpr1 sealed", CostUSD: round2(m.CostUSD), VerifiedEV: m.VerifiedEVUSD})
+	if canAfford(m.CostUSD, 2*routineProbeCostUSD, budget) {
+		if ok, cost, perr := probeAndVerifyIDOR(ctx, client, ep.IDORPaymentsURL, sess, true); perr != nil {
+			return m, nil, perr
+		} else {
+			m.ProbesExecuted += 2
+			m.CostUSD += cost
+			if ok {
+				m.VerifiedFindings++
+				m.VerifiedEVUSD += evTargetAIDOR
+				_, _, _ = hg.IngestLegacyFinding("/api/v2/invoices/{id}", "idor_read", bandit.LayerBackend, "high", true, "cpr1:idor", evTargetAIDOR)
+				emit(Event{Regime: m.Regime, Target: "idor-payments", Phase: "proof_sealed", Detail: "BOLA verified + cpr1 sealed", CostUSD: round2(m.CostUSD), VerifiedEV: m.VerifiedEVUSD})
+			}
 		}
 	}
 
-	// Target B: 3-hop causal kill chain driven by Hypergraph Propagate + RankProbes VoI.
-	propStart := time.Now()
-	okChain, chainProbes, chainCost, cerr := probeAndVerifyAuthChainV30(ctx, client, ep.AuthChainURL, sess, hg)
-	m.GraphPropagateUS += time.Since(propStart).Microseconds()
-	if cerr != nil {
-		return m, nil, cerr
-	}
-	m.ProbesExecuted += chainProbes
-	m.CostUSD += chainCost
-	if okChain {
-		m.VerifiedFindings++
-		m.VerifiedEVUSD += evTargetBAuthChain
-		emit(Event{Regime: m.Regime, Target: "auth-chain", Phase: "chain", Detail: "3-hop VoI kill chain verified + cpr1 sealed", CostUSD: round2(m.CostUSD), VerifiedEV: m.VerifiedEVUSD})
+	// Target B: 3-hop causal kill chain driven by Hypergraph Propagate + M2 Smith-Kadane LookaheadVoI.
+	if canAfford(m.CostUSD, 2*routineProbeCostUSD+flagshipProbeCostUSD, budget) {
+		propStart := time.Now()
+		okChain, chainProbes, chainCost, cerr := probeAndVerifyAuthChainV30(ctx, client, ep.AuthChainURL, sess, hg)
+		m.GraphPropagateUS += time.Since(propStart).Microseconds()
+		if cerr != nil {
+			return m, nil, cerr
+		}
+		m.ProbesExecuted += chainProbes
+		m.CostUSD += chainCost
+		if okChain {
+			m.VerifiedFindings++
+			m.VerifiedEVUSD += evTargetBAuthChain
+			emit(Event{Regime: m.Regime, Target: "auth-chain", Phase: "chain", Detail: "3-hop VoI kill chain verified + cpr1 sealed", CostUSD: round2(m.CostUSD), VerifiedEV: m.VerifiedEVUSD})
+		}
 	}
 
 	// Simulated worker crash (#26->#27): full warm restore of Session + BanditSnapshot + Hypergraph snapshot!
@@ -469,30 +557,34 @@ func runCopatelV30(ctx context.Context, client *http.Client, ep ClusterEndpoints
 	emit(Event{Regime: m.Regime, Target: "mesh", Phase: "crash_restore", Detail: "warm restored BanditSnapshot + Hypergraph", CostUSD: round2(m.CostUSD), VerifiedEV: m.VerifiedEVUSD})
 
 	// Target C: single honeypot check (rejected 0 FP -> bandit suppresses L1 reflection) + immediate SSRF proof sealed.
-	pEcho, err := execProbe(ctx, client, http.MethodGet, ep.SSRFMetadataURL+"/api/v1/echo?q=aws_secret_access_key=FAKE_CANARY_9999", nil, "")
-	if err != nil {
-		return m, nil, err
-	}
-	_ = sess.AuthorizeWithContext(1, validator.MethodConfigEnum, validator.TierLow, "c-echo", routineProbeCostUSD, 5000, 800, false, "echo", validator.ProbeContext{Layer: planner.LayerWeb})
-	m.ProbesExecuted++
-	m.CostUSD += routineProbeCostUSD
-	if v := sess.Evaluate(bundleFromHTTP(ep.SSRFMetadataURL+"/api/v1/echo?q=aws_secret_access_key=FAKE_CANARY_9999", planner.LayerWeb, validator.MethodConfigEnum, http.MethodGet, pEcho, nil)); v.Accepted {
-		m.FalsePositives++
-	}
-	if ok, cost, serr := probeAndVerifySSRF(ctx, client, ep, sess, true); serr != nil {
-		return m, nil, serr
-	} else {
+	if canAfford(m.CostUSD, routineProbeCostUSD, budget) {
+		pEcho, err := execProbe(ctx, client, http.MethodGet, ep.SSRFMetadataURL+"/api/v1/echo?q=aws_secret_access_key=FAKE_CANARY_9999", nil, "")
+		if err != nil {
+			return m, nil, err
+		}
+		_ = sess.AuthorizeWithContext(1, validator.MethodConfigEnum, validator.TierLow, "c-echo", routineProbeCostUSD, 5000, 800, false, "echo", validator.ProbeContext{Layer: planner.LayerWeb})
 		m.ProbesExecuted++
-		m.CostUSD += cost
-		if ok {
-			m.VerifiedFindings++
-			m.VerifiedEVUSD += evTargetCSSRF
-			emit(Event{Regime: m.Regime, Target: "ssrf-metadata", Phase: "proof_sealed", Detail: "SSRF IMDS verified + cpr1 sealed", CostUSD: round2(m.CostUSD), VerifiedEV: m.VerifiedEVUSD})
+		m.CostUSD += routineProbeCostUSD
+		if v := sess.Evaluate(bundleFromHTTP(ep.SSRFMetadataURL+"/api/v1/echo?q=aws_secret_access_key=FAKE_CANARY_9999", planner.LayerWeb, validator.MethodConfigEnum, http.MethodGet, pEcho, nil)); v.Accepted {
+			m.FalsePositives++
+		}
+	}
+	if canAfford(m.CostUSD, flagshipProbeCostUSD, budget) {
+		if ok, cost, serr := probeAndVerifySSRF(ctx, client, ep, sess, true); serr != nil {
+			return m, nil, serr
+		} else {
+			m.ProbesExecuted++
+			m.CostUSD += cost
+			if ok {
+				m.VerifiedFindings++
+				m.VerifiedEVUSD += evTargetCSSRF
+				emit(Event{Regime: m.Regime, Target: "ssrf-metadata", Phase: "proof_sealed", Detail: "SSRF IMDS verified + cpr1 sealed", CostUSD: round2(m.CostUSD), VerifiedEV: m.VerifiedEVUSD})
+			}
 		}
 	}
 
 	// Target D: hardened decoy target -> build local Target D hypergraph & halt cleanly via graph.CanStop VoI!
-	targetDSpend, dProbes, dFP, propUS, derr := runTargetDVoIStop(ctx, client, ep.HardenedL1URL, sess)
+	targetDSpend, dProbes, dFP, propUS, derr := runTargetDVoIStop(ctx, client, ep.HardenedL1URL, sess, budget-m.CostUSD)
 	if derr != nil {
 		return m, nil, derr
 	}
@@ -548,11 +640,17 @@ func probeAndVerifyAuthChainV29(ctx context.Context, client *http.Client, baseUR
 }
 
 func probeAndVerifyAuthChainV30(ctx context.Context, client *http.Client, baseURL string, sess *validator.Session, hg *graph.Hypergraph) (bool, int, float64, error) {
-	// Register 3-hop causal chain topology in Hypergraph.
+	// Register 3-hop causal chain topology in Hypergraph:
+	// Hop 1 (debug-config leaks signing_salt + token_exchange URL) causally boosts Hop 2,
+	// and conjunctive AND(b_hop1, b_hop2) unlocks Hop 3 (admin payout takeover).
 	_ = hg.AddNode(graph.Node{ID: "b_hop1", Kind: graph.KindDisclosure, Surface: "/api/public/debug-config", Label: "debug-config salt leak", Layer: bandit.LayerWeb, AssetTier: bandit.TierLow, LogOdds: -1.5})
 	_ = hg.AddNode(graph.Node{ID: "b_hop2", Kind: graph.KindAccess, Surface: "/api/v1/tokens/exchange", Label: "token scope escalation", Layer: bandit.LayerBackend, AssetTier: bandit.TierMed, LogOdds: -1.8})
 	_ = hg.AddNode(graph.Node{ID: "b_hop3", Kind: graph.KindImpact, Surface: "/api/internal/admin/payouts", Label: "admin payout takeover", Layer: bandit.LayerInfra, AssetTier: bandit.TierCritical, ImpactUSD: evTargetBAuthChain, ImpactDepth: 3, LogOdds: -4.0})
+	_ = hg.AddHyperedge(graph.Hyperedge{ID: "e_b_hop12", TailIDs: []string{"b_hop1"}, HeadID: "b_hop2", EdgeType: "salt_enables_exchange", Weight: 0.72, Confidence: 1.0, LeakProb: 0.05})
 	_ = hg.AddHyperedge(graph.Hyperedge{ID: "e_b_chain", TailIDs: []string{"b_hop1", "b_hop2"}, HeadID: "b_hop3", EdgeType: "three_hop_kill_chain", Weight: 0.90, Confidence: 1.0, LeakProb: 0.001})
+
+	// Evaluate M2 Smith-Kadane conjunctive lookahead plan prior to Hop 1.
+	_ = hg.LookaheadVoIWithCosts(sess.BanditSnapshot().ShadowPrice, routineProbeCostUSD, flagshipProbeCostUSD)
 
 	// Hop 1 probe & Bayesian belief fusion.
 	p1, err := execProbe(ctx, client, http.MethodGet, baseURL+"/api/public/debug-config", nil, "")
@@ -564,16 +662,27 @@ func probeAndVerifyAuthChainV30(ctx context.Context, client *http.Client, baseUR
 		_, _ = hg.FuseObservation("b_hop1", 8.0, true, "http:debug-config")
 	}
 	_ = hg.Propagate()
+	shadow := sess.BanditSnapshot().ShadowPrice
 	scores := hg.RankProbes([]graph.ProbeCandidate{{
 		NodeID:        "b_hop2",
 		TargetNodeID:  "b_hop3",
 		ProbeCostUSD:  routineProbeCostUSD,
 		VerifyCostUSD: flagshipProbeCostUSD,
-	}}, sess.BanditSnapshot().ShadowPrice)
+	}}, shadow)
+	lookahead := hg.LookaheadVoIWithCosts(shadow, routineProbeCostUSD, flagshipProbeCostUSD)
+	// Decision theory (Howard 1966): execute prerequisite hop if either VoI(probe) > 0,
+	// Smith-Kadane conjunctive lookahead > 0, OR posterior P(b_hop3) already exceeds the action threshold (!CanStop).
+	shouldFollow := (len(scores) > 0 && scores[0].ShouldProbe) || !hg.CanStop(nil, shadow, flagshipProbeCostUSD)
+	for _, plan := range lookahead {
+		if plan.TargetNodeID == "b_hop3" && plan.ShouldProbe {
+			shouldFollow = true
+			break
+		}
+	}
 
 	probes := 1
 	cost := routineProbeCostUSD
-	if len(scores) == 0 || !scores[0].ShouldProbe {
+	if !shouldFollow {
 		return false, probes, cost, nil
 	}
 
@@ -617,7 +726,7 @@ func probeAndVerifyAuthChainV30(ctx context.Context, client *http.Client, baseUR
 	return v.Accepted, probes, cost, nil
 }
 
-func runTargetDVoIStop(ctx context.Context, client *http.Client, baseURL string, sess *validator.Session) (spend float64, probes, fp int, propUS int64, err error) {
+func runTargetDVoIStop(ctx context.Context, client *http.Client, baseURL string, sess *validator.Session, remBudget float64) (spend float64, probes, fp int, propUS int64, err error) {
 	dg := graph.New()
 	_ = dg.AddNode(graph.Node{ID: "d_l1", Kind: graph.KindPrimitive, Surface: "/admin", Label: "hardened l1 surface", Layer: bandit.LayerWeb, AssetTier: bandit.TierLow, LogOdds: -1.1})
 	_ = dg.AddNode(graph.Node{ID: "d_impact", Kind: graph.KindImpact, Surface: "/admin", Label: "hardened target impact", Layer: bandit.LayerWeb, AssetTier: bandit.TierMed, ImpactUSD: 14000, LogOdds: -5.0})
@@ -632,6 +741,9 @@ func runTargetDVoIStop(ctx context.Context, client *http.Client, baseURL string,
 	shadow := sess.BanditSnapshot().ShadowPrice
 
 	for _, path := range []string{"/admin", "/metrics", "/debug", "/v1/users", "/v1/billing", "/status", "/robots.txt", "/swagger.json"} {
+		if !canAfford(spend, routineProbeCostUSD, remBudget) {
+			break
+		}
 		pStart := time.Now()
 		canStop := dg.CanStop(cands, shadow, flagshipProbeCostUSD)
 		propUS += time.Since(pStart).Microseconds()

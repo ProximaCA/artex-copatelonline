@@ -20,6 +20,7 @@ import (
 	"github.com/ProximaCA/artex-copatelonline/internal/graph"
 	"github.com/ProximaCA/artex-copatelonline/internal/hive"
 	"github.com/ProximaCA/artex-copatelonline/internal/mesh"
+	"github.com/ProximaCA/artex-copatelonline/internal/planner"
 	"github.com/ProximaCA/artex-copatelonline/internal/proof"
 	"github.com/ProximaCA/artex-copatelonline/internal/rci"
 	"github.com/ProximaCA/artex-copatelonline/internal/validator"
@@ -1184,5 +1185,373 @@ func TestFixBCR04WR06WR07ServerParityAndClosedLoop(t *testing.T) {
 	if w4RestArm.Alpha != w4AfterVal.Alpha || w4RestArm.Beta != w4AfterVal.Beta {
 		t.Fatalf("WR-04 HTTP /api/v1/validate failed to persist updated Bandit posteriors into checkpoint: want (%.4f, %.4f), got (%.4f, %.4f)",
 			w4AfterVal.Alpha, w4AfterVal.Beta, w4RestArm.Alpha, w4RestArm.Beta)
+	}
+}
+
+func TestV4SwarmConfigRoleModelsAndStopCockHTTP(t *testing.T) {
+	dir := t.TempDir()
+	store, err := hive.NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	eng := NewWithOptions(Options{Version: "4.0.0-test", AdminToken: "v4-admin", Hive: store})
+	defer eng.Close()
+	h := eng.Handler()
+
+	// 1. Fail-closed auth & query-token rejection on GET /api/v1/swarm/config.
+	recNoAuth := httptest.NewRecorder()
+	h.ServeHTTP(recNoAuth, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/v1/swarm/config", nil))
+	if recNoAuth.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /api/v1/swarm/config unauth = %d, want 401", recNoAuth.Code)
+	}
+	recQueryTok := httptest.NewRecorder()
+	reqQT := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/v1/swarm/config?token=v4-admin", nil)
+	reqQT.Header.Set("Authorization", "Bearer v4-admin")
+	h.ServeHTTP(recQueryTok, reqQT)
+	if recQueryTok.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /api/v1/swarm/config ?token= = %d, want 401", recQueryTok.Code)
+	}
+
+	// 2. Authenticated GET is strictly read-only (zero _global/ creation on disk).
+	reqGet := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/v1/swarm/config", nil)
+	reqGet.Header.Set("Authorization", "Bearer v4-admin")
+	recGet := httptest.NewRecorder()
+	h.ServeHTTP(recGet, reqGet)
+	if recGet.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/swarm/config = %d: %s", recGet.Code, recGet.Body.String())
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "_global")); !os.IsNotExist(statErr) {
+		t.Fatalf("GET /api/v1/swarm/config must not create _global/ directory on disk")
+	}
+
+	// 3. PUT validates bad keys/negative caps (400) and persists valid RoleModels + ProviderHourlyCaps.
+	putConfig := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPut, "http://127.0.0.1/api/v1/swarm/config", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer v4-admin")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := putConfig(`{"provider_hourly_caps":{"anthropic":-5}}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("negative cap expected 400, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := putConfig(`{"role_models":{"unknown_role":"gpt-4o"}}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown role expected 400, got %d %s", rec.Code, rec.Body.String())
+	}
+	recPut := putConfig(`{"role_models":{"scout":"gemini-2.5-flash","alchemist":"claude-sonnet-4","default":"gpt-4o-mini"},"provider_hourly_caps":{"anthropic":1.0,"global":2.0},"emergency_stop":false}`)
+	if recPut.Code != http.StatusOK {
+		t.Fatalf("PUT /api/v1/swarm/config = %d: %s", recPut.Code, recPut.Body.String())
+	}
+
+	// 4. POST /api/v1/plan auto-applies stored RoleModels without clobbering caller override.
+	reqPlan := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/plan", strings.NewReader(`{"target_url":"https://cfg.example","budget_usd":12,"role_models":{"scout":"custom-scout"}}`))
+	reqPlan.Header.Set("Content-Type", "application/json")
+	recPlan := httptest.NewRecorder()
+	h.ServeHTTP(recPlan, reqPlan)
+	if recPlan.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/plan = %d: %s", recPlan.Code, recPlan.Body.String())
+	}
+	var planEnv struct {
+		Plan planner.SwarmPlan `json:"plan"`
+	}
+	_ = json.Unmarshal(recPlan.Body.Bytes(), &planEnv)
+	if planEnv.Plan.RoleModels["scout"] != "custom-scout" || planEnv.Plan.RoleModels["alchemist"] != "claude-sonnet-4" {
+		t.Fatalf("expected merged role_models on plan, got %+v", planEnv.Plan.RoleModels)
+	}
+
+	// 5. Launch session, then confirm unauthenticated /authorize MUST NOT record provider spend or exhaust caps.
+	reqLaunch := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/launch", strings.NewReader(`{"target_url":"https://cfg.example","project":"cfg-proj","budget_usd":20,"provider":"anthropic"}`))
+	reqLaunch.Header.Set("Content-Type", "application/json")
+	reqLaunch.Header.Set("Authorization", "Bearer v4-admin")
+	recLaunch := httptest.NewRecorder()
+	h.ServeHTTP(recLaunch, reqLaunch)
+	if recLaunch.Code != http.StatusCreated {
+		t.Fatalf("POST /api/v1/launch = %d: %s", recLaunch.Code, recLaunch.Body.String())
+	}
+	var launched bridge.LaunchResult
+	_ = json.Unmarshal(recLaunch.Body.Bytes(), &launched)
+
+	reqUnauthAuth := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/sessions/"+launched.SessionID+"/authorize",
+		strings.NewReader(`{"wave":1,"method":"M1_KNOWN_SIG","provider":"anthropic","cost_usd":0.95,"estimated_ev_usd":5000}`))
+	reqUnauthAuth.Header.Set("Content-Type", "application/json")
+	recUnauthAuth := httptest.NewRecorder()
+	h.ServeHTTP(recUnauthAuth, reqUnauthAuth)
+	if recUnauthAuth.Code != http.StatusOK {
+		t.Fatalf("unauthenticated authorize expected 200 without mutating global ledger, got %d %s", recUnauthAuth.Code, recUnauthAuth.Body.String())
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, "_global", "provider_budget.json")); !os.IsNotExist(statErr) {
+		t.Fatalf("unauthenticated /authorize must not create _global/provider_budget.json on disk")
+	}
+
+	// 6. Authenticated authorize enforces 429 PROVIDER_HOURLY_BUDGET_EXCEEDED + Retry-After header.
+	authProbe := func(cost string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/sessions/"+launched.SessionID+"/authorize",
+			strings.NewReader(`{"wave":1,"method":"M1_KNOWN_SIG","provider":"anthropic","cost_usd":`+cost+`,"estimated_ev_usd":5000}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer v4-admin")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec1 := authProbe("0.60"); rec1.Code != http.StatusOK {
+		t.Fatalf("first probe under $1/hr cap expected 200, got %d %s", rec1.Code, rec1.Body.String())
+	}
+	rec429 := authProbe("0.60")
+	if rec429.Code != http.StatusTooManyRequests || !strings.Contains(rec429.Body.String(), codeProviderHourlyBudgetExceeded) || rec429.Header().Get("Retry-After") == "" {
+		t.Fatalf("second probe exceeding $1/hr cap expected 429 + Retry-After, got %d hdr=%q body=%s", rec429.Code, rec429.Header().Get("Retry-After"), rec429.Body.String())
+	}
+
+	// 6. Emergency stop immediately blocks both /authorize and /launch with 503 EMERGENCY_STOP_ACTIVE.
+	if recES := putConfig(`{"emergency_stop":true}`); recES.Code != http.StatusOK {
+		t.Fatalf("PUT emergency_stop=true = %d: %s", recES.Code, recES.Body.String())
+	}
+	if rec503Auth := authProbe("0.01"); rec503Auth.Code != http.StatusServiceUnavailable || !strings.Contains(rec503Auth.Body.String(), codeEmergencyStopActive) {
+		t.Fatalf("authorize under E-STOP expected 503 EMERGENCY_STOP_ACTIVE, got %d %s", rec503Auth.Code, rec503Auth.Body.String())
+	}
+	reqLaunchES := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/launch", strings.NewReader(`{"target_url":"https://cfg.example","budget_usd":12}`))
+	reqLaunchES.Header.Set("Content-Type", "application/json")
+	reqLaunchES.Header.Set("Authorization", "Bearer v4-admin")
+	recLaunchES := httptest.NewRecorder()
+	h.ServeHTTP(recLaunchES, reqLaunchES)
+	if recLaunchES.Code != http.StatusServiceUnavailable || !strings.Contains(recLaunchES.Body.String(), codeEmergencyStopActive) {
+		t.Fatalf("launch under E-STOP expected 503 EMERGENCY_STOP_ACTIVE, got %d %s", recLaunchES.Code, recLaunchES.Body.String())
+	}
+}
+
+func TestV4ProjectTimelineAndTaskBodyResumeHTTP(t *testing.T) {
+	dir := t.TempDir()
+	store, err := hive.NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	eng := NewWithOptions(Options{Version: "4.0.0-test", AdminToken: "tl-secret", Hive: store})
+	defer eng.Close()
+	h := eng.Handler()
+
+	// 1. Missing project timeline returns 404 without creating directories on disk.
+	reqMiss := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/v1/projects/ghost-proj/timeline", nil)
+	reqMiss.Header.Set("Authorization", "Bearer tl-secret")
+	recMiss := httptest.NewRecorder()
+	h.ServeHTTP(recMiss, reqMiss)
+	if recMiss.Code != http.StatusNotFound {
+		t.Fatalf("missing timeline expected 404, got %d %s", recMiss.Code, recMiss.Body.String())
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Fatalf("timeline GET must be strictly read-only, found %d entries", len(entries))
+	}
+
+	// 2. Task-Body Resume lifecycle over HTTP: add -> claim -> checkpoint -> reclaim -> /api/v1/sessions/restore?task_id.
+	postBoard := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/swarm/board", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer tl-secret")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	recAdd := postBoard(`{"action":"add","project":"tl-proj","title":"Chain #30 payout BOLA","priority":"P0","role":"alchemist"}`)
+	if recAdd.Code != http.StatusOK {
+		t.Fatalf("board add = %d: %s", recAdd.Code, recAdd.Body.String())
+	}
+	var addOut hive.BoardResult
+	_ = json.Unmarshal(recAdd.Body.Bytes(), &addOut)
+	taskID := addOut.Task.ID
+
+	if recClaim := postBoard(`{"action":"claim","project":"tl-proj","task_id":"` + taskID + `","agent_id":"worker-1"}`); recClaim.Code != http.StatusOK {
+		t.Fatalf("board claim = %d: %s", recClaim.Code, recClaim.Body.String())
+	}
+	recCP := postBoard(`{"action":"checkpoint","project":"tl-proj","task_id":"` + taskID + `","agent_id":"worker-1","resume_body":{"facts":["found /api/v2/invoices BOLA"],"leads":["/api/internal/payouts"],"last_step":"token exchange verified","last_endpoint":"/api/v1/tokens/exchange"}}`)
+	if recCP.Code != http.StatusOK {
+		t.Fatalf("board checkpoint = %d: %s", recCP.Code, recCP.Body.String())
+	}
+	if recRel := postBoard(`{"action":"release","project":"tl-proj","task_id":"` + taskID + `","agent_id":"worker-1"}`); recRel.Code != http.StatusOK {
+		t.Fatalf("board release = %d: %s", recRel.Code, recRel.Body.String())
+	}
+	recReclaim := postBoard(`{"action":"reclaim","project":"tl-proj","task_id":"` + taskID + `","agent_id":"worker-2"}`)
+	if recReclaim.Code != http.StatusOK || !strings.Contains(recReclaim.Body.String(), "token exchange verified") {
+		t.Fatalf("board reclaim must preserve resume_body, got %d: %s", recReclaim.Code, recReclaim.Body.String())
+	}
+
+	reqRestTask := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/sessions/restore", strings.NewReader(`{"project":"tl-proj","task_id":"`+taskID+`"}`))
+	reqRestTask.Header.Set("Content-Type", "application/json")
+	reqRestTask.Header.Set("Authorization", "Bearer tl-secret")
+	recRestTask := httptest.NewRecorder()
+	h.ServeHTTP(recRestTask, reqRestTask)
+	if recRestTask.Code != http.StatusOK || !strings.Contains(recRestTask.Body.String(), "found /api/v2/invoices BOLA") {
+		t.Fatalf("POST /api/v1/sessions/restore by task_id = %d: %s", recRestTask.Code, recRestTask.Body.String())
+	}
+
+	// 3. Seal a cpr1 receipt + verify GET /api/v1/projects/tl-proj/timeline returns chronological events + Merkle root.
+	reqVal := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/validate", strings.NewReader(`{
+		"project":"tl-proj","target_url":"https://tl.example/api/v2/invoices/1002",
+		"layer":"L2_BACKEND","method":"M1_KNOWN_SIG","asset_tier":"A2_MED",
+		"http_method":"GET","status_code":200,
+		"request_raw":"GET /api/v2/invoices/1002 HTTP/1.1\r\nAuthorization: Bearer userA\r\n",
+		"response_body":"{\"invoice_id\":1002,\"tenant\":\"userB\",\"balance\":45000}",
+		"baseline":{"status_code":403,"response_body":"{\"error\":\"forbidden\"}"}
+	}`))
+	reqVal.Header.Set("Content-Type", "application/json")
+	reqVal.Header.Set("Authorization", "Bearer tl-secret")
+	recVal := httptest.NewRecorder()
+	h.ServeHTTP(recVal, reqVal)
+	if recVal.Code != http.StatusOK {
+		t.Fatalf("validate = %d: %s", recVal.Code, recVal.Body.String())
+	}
+
+	reqTL := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/v1/projects/tl-proj/timeline", nil)
+	reqTL.Header.Set("Authorization", "Bearer tl-secret")
+	recTL := httptest.NewRecorder()
+	h.ServeHTTP(recTL, reqTL)
+	if recTL.Code != http.StatusOK {
+		t.Fatalf("GET timeline = %d: %s", recTL.Code, recTL.Body.String())
+	}
+	var tl ProjectTimeline
+	if err := json.Unmarshal(recTL.Body.Bytes(), &tl); err != nil {
+		t.Fatalf("decode timeline: %v", err)
+	}
+	if tl.Count < 2 || tl.ChainMerkleRoot == "" || tl.TotalEVUSD <= 0 {
+		t.Fatalf("unexpected populated timeline: %+v", tl)
+	}
+}
+
+func TestV4Mesh9DomainsCRDTRevocationAndWitness(t *testing.T) {
+	store, err := hive.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	eng := NewWithOptions(Options{Version: "4.0.0-test", AdminToken: "m4-admin", Hive: store})
+	defer eng.Close()
+	coord := mesh.NewCoordinator(mesh.CoordinatorConfig{
+		JoinSecret: "m4-join-secret",
+		Broker:     eng.Broker(),
+	})
+	eng.AttachMeshCoordinator(coord)
+	h := eng.Handler()
+
+	// Join worker via coordinator.
+	reqJoin := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/mesh/join", strings.NewReader(`{"node_id":"worker-v4","role":"worker"}`))
+	reqJoin.Header.Set("Content-Type", "application/json")
+	reqJoin.Header.Set("Authorization", "Bearer m4-join-secret")
+	recJoin := httptest.NewRecorder()
+	h.ServeHTTP(recJoin, reqJoin)
+	if recJoin.Code != http.StatusOK {
+		t.Fatalf("mesh join = %d: %s", recJoin.Code, recJoin.Body.String())
+	}
+	var joinOut mesh.JoinResponse
+	_ = json.Unmarshal(recJoin.Body.Bytes(), &joinOut)
+
+	callRPC := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/mesh/rpc", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+joinOut.NodeToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. memory.record + memory.finish + brainstorm.op + rci.cycle + lesson.op.
+	if rec := callRPC(`{"op":"memory.record","project":"m4-proj","payload":{"target_url":"https://m4.example","endpoint":"/api/admin","severity":"high","summary":"Auth bypass"}}`); rec.Code != http.StatusOK {
+		t.Fatalf("memory.record = %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := callRPC(`{"op":"memory.finish","project":"m4-proj","payload":{"target_url":"https://m4.example"}}`); rec.Code != http.StatusOK {
+		t.Fatalf("memory.finish = %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := callRPC(`{"op":"brainstorm.op","project":"m4-proj","payload":{"action":"open","topic":"Escalate /api/admin"}}`); rec.Code != http.StatusOK {
+		t.Fatalf("brainstorm.op = %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := callRPC(`{"op":"rci.cycle","project":"m4-proj","payload":{"action":"cycle","target_url":"https://m4.example"}}`); rec.Code != http.StatusOK {
+		t.Fatalf("rci.cycle = %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec := callRPC(`{"op":"lesson.op","payload":{"action":"record","tool":"copatel_validate","mistake":"forgot baseline","correct_usage":"include baseline 403"}}`); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"lesson"`) {
+		t.Fatalf("lesson.op record = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 2. crdt.merge idempotent convergence.
+	crdtBody := `{"op":"crdt.merge","project":"m4-proj","payload":{"project":"m4-proj","tasks":{"T-1":{"id":"T-1","status":"done","fence_epoch":2,"updated_unix_ns":100,"node_id":"worker-v4"}}}}`
+	recC1 := callRPC(crdtBody)
+	if recC1.Code != http.StatusOK || !strings.Contains(recC1.Body.String(), `"changed":true`) {
+		t.Fatalf("crdt.merge #1 = %d: %s", recC1.Code, recC1.Body.String())
+	}
+	recC2 := callRPC(crdtBody)
+	if recC2.Code != http.StatusOK || !strings.Contains(recC2.Body.String(), `"changed":false`) {
+		t.Fatalf("crdt.merge #2 repeat = %d: %s", recC2.Code, recC2.Body.String())
+	}
+
+	// 3. POST /api/v1/mesh/witness co-signs a real sealed cpr1 receipt and passes offline proof.VerifyReceiptWitness.
+	vault, err := store.OpenProofVault("m4-proj")
+	if err != nil {
+		t.Fatalf("OpenProofVault: %v", err)
+	}
+	recSealed, err := vault.Append(proof.AppendInput{
+		Evidence: proof.EvidenceInput{TargetURL: "https://m4.example/api/admin", Layer: "L2_BACKEND", Method: "M1_KNOWN_SIG", HTTPMethod: "GET", StatusCode: 200, RequestRaw: "GET /api/admin HTTP/1.1\r\n", ResponseBody: `{"ok":true}`},
+		Verdict:  proof.VerdictInput{Accepted: true, ResolvedAssetTier: "A3_CRITICAL", CalibratedLossUSD: 15000, ExpectedValueUSD: 15000, GoodhartRatio: 1.0},
+	})
+	if err != nil {
+		t.Fatalf("vault.Append: %v", err)
+	}
+	rawRec, _ := json.Marshal(recSealed)
+	reqWit := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/mesh/witness", bytes.NewReader(rawRec))
+	reqWit.Header.Set("Content-Type", "application/json")
+	reqWit.Header.Set("Authorization", "Bearer "+joinOut.NodeToken)
+	recWit := httptest.NewRecorder()
+	h.ServeHTTP(recWit, reqWit)
+	if recWit.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/mesh/witness = %d: %s", recWit.Code, recWit.Body.String())
+	}
+	var witOut mesh.WitnessSignResponse
+	_ = json.Unmarshal(recWit.Body.Bytes(), &witOut)
+	var att proof.WitnessAttestation
+	if err := json.Unmarshal(witOut.Signature, &att); err != nil || !proof.VerifyReceiptWitness(recSealed, att) {
+		t.Fatalf("offline VerifyReceiptWitness failed: err=%v att=%+v", err, att)
+	}
+
+	// 4. POST /api/v1/mesh/revoke immediately blocks active node token with 401 MESH_NODE_REVOKED.
+	reqRev := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/mesh/revoke", strings.NewReader(`{"node_id":"worker-v4","reason":"rotated"}`))
+	reqRev.Header.Set("Content-Type", "application/json")
+	reqRev.Header.Set("Authorization", "Bearer m4-join-secret")
+	recRev := httptest.NewRecorder()
+	h.ServeHTTP(recRev, reqRev)
+	if recRev.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/mesh/revoke = %d: %s", recRev.Code, recRev.Body.String())
+	}
+	if recAfter := callRPC(crdtBody); recAfter.Code != http.StatusUnauthorized || !strings.Contains(recAfter.Body.String(), "MESH_NODE_REVOKED") {
+		t.Fatalf("revoked node RPC expected 401 MESH_NODE_REVOKED, got %d: %s", recAfter.Code, recAfter.Body.String())
+	}
+}
+
+func TestV4SwarmCinemaStrictCSPAndControlsAsset(t *testing.T) {
+	eng := NewWithOptions(Options{Version: "4.0.0-test", AdminToken: "csp-tok"})
+	defer eng.Close()
+	h := eng.Handler()
+
+	recHTML := httptest.NewRecorder()
+	h.ServeHTTP(recHTML, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/swarm", nil))
+	if recHTML.Code != http.StatusOK {
+		t.Fatalf("GET /swarm = %d", recHTML.Code)
+	}
+	csp := recHTML.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "script-src 'self'") || strings.Contains(csp, "unsafe-inline' ; script") {
+		t.Fatalf("unexpected /swarm CSP: %q", csp)
+	}
+	htmlBody := recHTML.Body.String()
+	for _, want := range []string{"btn-emergency-stop", "role-scout", "provider-gauges", "replay-scrubber", "inspector-drawer", "sparkline-canvas", "/swarm/assets/swarm-controls.js"} {
+		if !strings.Contains(htmlBody, want) {
+			t.Fatalf("/swarm HTML missing %q", want)
+		}
+	}
+
+	for _, asset := range []string{"swarm.css", "swarm-colony.js", "swarm-graph.js", "swarm-controls.js", "swarm-export.js"} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/swarm/assets/"+asset, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /swarm/assets/%s = %d", asset, rec.Code)
+		}
+		body := rec.Body.String()
+		for _, banned := range []string{"innerHTML", "eval(", "|| 1420"} {
+			if strings.Contains(body, banned) {
+				t.Fatalf("asset %s contains forbidden pattern %q", asset, banned)
+			}
+		}
 	}
 }

@@ -41,6 +41,32 @@ type WitnessSignResponse struct {
 	Signature json.RawMessage `json:"signature"`
 }
 
+// SetFallbackHandlers registers default RPC sync and witness co-signing callbacks invoked only when
+// no explicit domain callback was configured on CoordinatorConfig.
+func (c *Coordinator) SetFallbackHandlers(onSync SyncHandler, onWitness func(ctx context.Context, nodeID string, payload json.RawMessage) (json.RawMessage, error)) {
+	if c == nil {
+		return
+	}
+	c.fallbackMu.Lock()
+	c.onFallbackSync = onSync
+	c.onFallbackWitness = onWitness
+	c.fallbackMu.Unlock()
+}
+
+func (c *Coordinator) fallbackSyncHandler() SyncHandler {
+	c.fallbackMu.RLock()
+	fn := c.onFallbackSync
+	c.fallbackMu.RUnlock()
+	return fn
+}
+
+func (c *Coordinator) fallbackWitnessHandler() func(ctx context.Context, nodeID string, payload json.RawMessage) (json.RawMessage, error) {
+	c.fallbackMu.RLock()
+	fn := c.onFallbackWitness
+	c.fallbackMu.RUnlock()
+	return fn
+}
+
 func (c *Coordinator) handleRPC(w http.ResponseWriter, r *http.Request) {
 	nodeID, _, status, apiErr := c.authenticateNode(r)
 	if status != 0 {
@@ -85,6 +111,9 @@ func (c *Coordinator) handleRPC(w http.ResponseWriter, r *http.Request) {
 	}
 
 	handler := c.resolveSyncHandler(req.Op)
+	if handler == nil {
+		handler = c.fallbackSyncHandler()
+	}
 	if handler == nil {
 		writeMeshJSON(w, http.StatusNotImplemented, SyncResponse{
 			OK:    false,
@@ -146,7 +175,11 @@ func (c *Coordinator) handleWitness(w http.ResponseWriter, r *http.Request) {
 		writeMeshJSON(w, status, apiErr)
 		return
 	}
-	if c.onWitnessSign == nil {
+	witnessFn := c.onWitnessSign
+	if witnessFn == nil {
+		witnessFn = c.fallbackWitnessHandler()
+	}
+	if witnessFn == nil {
 		writeMeshJSON(w, http.StatusNotImplemented, apiError{
 			Code:  "MESH_WITNESS_UNCONFIGURED",
 			Error: "witness co-signing is not configured",
@@ -167,7 +200,7 @@ func (c *Coordinator) handleWitness(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	sig, err := c.onWitnessSign(r.Context(), nodeID, json.RawMessage(trimmed))
+	sig, err := witnessFn(r.Context(), nodeID, json.RawMessage(trimmed))
 	if err != nil {
 		writeMeshJSON(w, http.StatusInternalServerError, apiError{Code: "MESH_WITNESS_SIGN_FAILED", Error: err.Error()})
 		return

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -624,5 +625,164 @@ func TestMCPv3BanditRestoreProofSealingAndPlanPolicy(t *testing.T) {
 	}
 	if rep := proof.VerifyBundle(bundle, bundle.SignerPubKey); !rep.Verified || rep.ExitCode != proof.ExitValid || rep.ReceiptsChecked != 2 {
 		t.Fatalf("offline VerifyBundle failed for 2-receipt chain: %+v", rep)
+	}
+}
+
+func TestV4TaskBodyResumeBoardAndSessionRestore(t *testing.T) {
+	store, err := hive.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	srv := New(Config{Version: "v4.0.0", Hive: store})
+
+	startRes := srv.executeTool(context.Background(), "copatel_session_start", json.RawMessage(`{
+		"target_url": "https://resume.example.com",
+		"slug": "resume-proj",
+		"budget_usd": 40
+	}`), nil)
+	if startRes.IsError {
+		t.Fatalf("session_start failed: %+v", startRes)
+	}
+	var launch bridge.LaunchResult
+	rawLaunch, _ := json.Marshal(startRes.StructuredContent)
+	_ = json.Unmarshal(rawLaunch, &launch)
+
+	// Add -> claim -> checkpoint structured ResumeBody on copatel_swarm_board.
+	addRes := srv.executeTool(context.Background(), "copatel_swarm_board", json.RawMessage(`{
+		"action": "add",
+		"slug": "resume-proj",
+		"title": "Verify tenant BOLA on /api/v2/invoices",
+		"priority": "P0",
+		"role": "alchemist"
+	}`), nil)
+	if addRes.IsError {
+		t.Fatalf("board add failed: %+v", addRes)
+	}
+	claimRes := srv.executeTool(context.Background(), "copatel_swarm_board", json.RawMessage(`{
+		"action": "claim",
+		"slug": "resume-proj",
+		"agent_id": "worker-alpha",
+		"role": "alchemist",
+		"session_id": "`+launch.SessionID+`"
+	}`), nil)
+	if claimRes.IsError {
+		t.Fatalf("board claim failed: %+v", claimRes)
+	}
+	var claimed hive.BoardResult
+	rawClaim, _ := json.Marshal(claimRes.StructuredContent)
+	_ = json.Unmarshal(rawClaim, &claimed)
+	if claimed.Task == nil {
+		t.Fatalf("expected claimed task, got %+v", claimed)
+	}
+
+	cpRes := srv.executeTool(context.Background(), "copatel_swarm_board", json.RawMessage(`{
+		"action": "checkpoint",
+		"slug": "resume-proj",
+		"task_id": "`+claimed.Task.ID+`",
+		"agent_id": "worker-alpha",
+		"session_id": "`+launch.SessionID+`",
+		"resume_body": {
+			"facts": ["JWT kid header accepts relative path"],
+			"leads": ["/api/v2/invoices/export"],
+			"dead_ends": [{"endpoint": "/api/v1/health", "method": "GET", "reason": "public 200"}],
+			"scratchpad": ["step 2: test cross-tenant invoice_id=99"],
+			"last_step": "probed baseline 403",
+			"last_endpoint": "/api/v2/invoices/99"
+		}
+	}`), nil)
+	if cpRes.IsError {
+		t.Fatalf("board checkpoint failed: %+v", cpRes)
+	}
+	var cpOut hive.BoardResult
+	rawCP, _ := json.Marshal(cpRes.StructuredContent)
+	_ = json.Unmarshal(rawCP, &cpOut)
+	if cpOut.Task == nil || cpOut.Task.ResumeBody == nil || cpOut.Task.ResumeBody.LastEndpoint != "/api/v2/invoices/99" {
+		t.Fatalf("expected persisted ResumeBody on checkpoint, got %+v", cpOut.Task)
+	}
+	if cpOut.SessionResume == nil || cpOut.SessionResume.RestoreToken == "" {
+		t.Fatalf("expected refreshed SessionResume on board checkpoint, got %+v", cpOut.SessionResume)
+	}
+
+	// Active lease still held by worker-alpha: worker-beta cannot hijack; worker-alpha can resume its own checkpoint.
+	hijackRes := srv.executeTool(context.Background(), "copatel_swarm_board", json.RawMessage(`{
+		"action": "reclaim",
+		"slug": "resume-proj",
+		"task_id": "`+claimed.Task.ID+`",
+		"agent_id": "worker-beta"
+	}`), nil)
+	if !hijackRes.IsError {
+		t.Fatalf("expected active lease conflict when worker-beta reclaims live task")
+	}
+	selfResume := srv.executeTool(context.Background(), "copatel_swarm_board", json.RawMessage(`{
+		"action": "resume",
+		"slug": "resume-proj",
+		"task_id": "`+claimed.Task.ID+`",
+		"agent_id": "worker-alpha",
+		"session_id": "`+launch.SessionID+`"
+	}`), nil)
+	if selfResume.IsError {
+		t.Fatalf("same-owner board resume failed: %+v", selfResume)
+	}
+
+	// Release task (preserving ResumeBody) -> worker-beta reclaims with incremented fence_epoch and full ResumeBody.
+	if relRes := srv.executeTool(context.Background(), "copatel_swarm_board", json.RawMessage(`{
+		"action": "release",
+		"slug": "resume-proj",
+		"task_id": "`+claimed.Task.ID+`",
+		"agent_id": "worker-alpha"
+	}`), nil); relRes.IsError {
+		t.Fatalf("board release failed: %+v", relRes)
+	}
+	reclaimRes := srv.executeTool(context.Background(), "copatel_swarm_board", json.RawMessage(`{
+		"action": "reclaim",
+		"slug": "resume-proj",
+		"task_id": "`+claimed.Task.ID+`",
+		"agent_id": "worker-beta",
+		"session_id": "`+launch.SessionID+`"
+	}`), nil)
+	if reclaimRes.IsError {
+		t.Fatalf("board reclaim after release failed: %+v", reclaimRes)
+	}
+	var resumedBoard hive.BoardResult
+	rawRB, _ := json.Marshal(reclaimRes.StructuredContent)
+	_ = json.Unmarshal(rawRB, &resumedBoard)
+	if resumedBoard.Task == nil || resumedBoard.Task.ResumeBody == nil || len(resumedBoard.Task.ResumeBody.Facts) != 1 || resumedBoard.Task.FenceEpoch <= claimed.Task.FenceEpoch {
+		t.Fatalf("expected reclaimed task to carry persisted facts and bumped fence_epoch, got %+v", resumedBoard.Task)
+	}
+
+	// Hydrate task facts/leads/dead_ends/scratchpad directly into restored session via copatel_session_restore(task_id=...).
+	restRes := srv.executeTool(context.Background(), "copatel_session_restore", json.RawMessage(`{
+		"exploration_id": "`+launch.ExplorationID+`",
+		"restore_token": "`+cpOut.SessionResume.RestoreToken+`",
+		"task_id": "`+claimed.Task.ID+`"
+	}`), nil)
+	if restRes.IsError {
+		t.Fatalf("copatel_session_restore with task_id failed: %+v", restRes)
+	}
+	var restOut mcpRestoreResponse
+	rawRest, _ := json.Marshal(restRes.StructuredContent)
+	_ = json.Unmarshal(rawRest, &restOut)
+	if restOut.TaskResume == nil || restOut.ResumeBody == nil || restOut.ResumeBody.LastStep != "probed baseline 403" {
+		t.Fatalf("expected task_resume and resume_body hydrated on session_restore, got %+v", restOut)
+	}
+	if restOut.WarmContext == nil || len(restOut.WarmContext.DeadEnds) == 0 || len(restOut.WarmContext.Scratchpad) == 0 {
+		t.Fatalf("expected dead_ends and scratchpad hydrated into warm_context, got %+v", restOut.WarmContext)
+	}
+
+	// Read-only task_id restore mode without restore_token (authenticated/stdio) + TASK_NOT_FOUND check.
+	taskOnly := srv.executeTool(context.Background(), "copatel_session_restore", json.RawMessage(`{
+		"slug": "resume-proj",
+		"task_id": "`+claimed.Task.ID+`"
+	}`), nil)
+	if taskOnly.IsError {
+		t.Fatalf("read-only task_id restore failed: %+v", taskOnly)
+	}
+	missingTask := srv.executeTool(context.Background(), "copatel_session_restore", json.RawMessage(`{
+		"slug": "resume-proj",
+		"task_id": "TASK-999"
+	}`), nil)
+	rawMissing, _ := json.Marshal(missingTask.StructuredContent)
+	if !missingTask.IsError || !strings.Contains(string(rawMissing), apperr.CodeTaskNotFound) {
+		t.Fatalf("expected TASK_NOT_FOUND for unknown task_id, got %s", string(rawMissing))
 	}
 }

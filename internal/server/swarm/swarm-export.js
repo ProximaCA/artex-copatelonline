@@ -2,6 +2,7 @@
   'use strict';
 
   var STORAGE_KEY = 'copatel_admin_key';
+  var STATS_STORAGE_KEY = 'copatel_admin_token';
 
   var appState = {
     mode: 'demo',
@@ -9,6 +10,9 @@
     projectSlug: 'demo-arena',
     lastEventID: 0,
     sseFrames: 0,
+    sseBackoffMS: 1000,
+    reconnectTimer: 0,
+    reconcileTimer: 0,
     abortController: null,
     pollTimer: 0,
     snapshot: null,
@@ -30,23 +34,22 @@
         var decoded = decodeURIComponent(match[1]);
         window.sessionStorage.setItem(STORAGE_KEY, decoded);
         window.history.replaceState(null, '', window.location.pathname + window.location.search);
-        return decoded;
+        return { token: decoded, fromHash: true };
       } catch (_) {
-        return '';
+        return { token: '', fromHash: false };
       }
     }
     try {
-      return window.sessionStorage.getItem(STORAGE_KEY) || '';
+      var stored = window.sessionStorage.getItem(STORAGE_KEY) || window.sessionStorage.getItem(STATS_STORAGE_KEY) || '';
+      return { token: stored, fromHash: false };
     } catch (_) {
-      return '';
+      return { token: '', fromHash: false };
     }
   }
 
   function authHeaders(extra) {
     var headers = {};
-    if (appState.token) {
-      headers.Authorization = 'Bearer ' + appState.token;
-    }
+    if (appState.token) headers.Authorization = 'Bearer ' + appState.token;
     if (extra) {
       Object.keys(extra).forEach(function (k) { headers[k] = extra[k]; });
     }
@@ -77,11 +80,28 @@
     for (var i = 0; i < receipts.length; i++) {
       var p = receipts[i];
       var v = p && typeof p.verdict === 'object' && p.verdict !== null ? p.verdict : null;
-      if (v && v.accepted && Number(v.expected_value_usd) > 0) {
-        total += Number(v.expected_value_usd);
-      }
+      if (v && v.accepted && Number(v.expected_value_usd) > 0) total += Number(v.expected_value_usd);
     }
     return total;
+  }
+
+  function appendSparklinePoint(snap, cost, ev, lambdaVal) {
+    if (!snap) return;
+    if (!Array.isArray(snap.sparkline)) snap.sparkline = [];
+    snap.sparkline.push({ cost: Number(cost) || 0, ev: Number(ev) || 0, lambda: Number(lambdaVal) || 0 });
+    if (snap.sparkline.length > 60) snap.sparkline.shift();
+  }
+
+  function replayActive() {
+    return Boolean(window.CopatelControls && window.CopatelControls.isReplayActive());
+  }
+
+  function scheduleLiveReconcile() {
+    if (appState.reconcileTimer || appState.mode !== 'live' || replayActive()) return;
+    appState.reconcileTimer = window.setTimeout(function () {
+      appState.reconcileTimer = 0;
+      refreshLive(false);
+    }, 1500);
   }
 
   function refreshLive(showErrors) {
@@ -103,33 +123,37 @@
         var spentUSD = s0
           ? (Number(s0.wave1_spent_usd || 0) + Number(s0.wave2_spent_usd || 0))
           : (ov.operator ? Number(ov.operator.total_cost_usd || 0) : 0);
-        var budgetUSD = s0 && s0.plan && Number(s0.plan.total_budget_usd) > 0
-          ? Number(s0.plan.total_budget_usd)
-          : 12;
-        var existingProofs = (appState.snapshot && appState.snapshot.mode === 'live' && Array.isArray(appState.snapshot.proofs))
-          ? appState.snapshot.proofs
-          : [];
+        var budgetUSD = s0 && s0.plan && Number(s0.plan.total_budget_usd) > 0 ? Number(s0.plan.total_budget_usd) : 12;
+        var prevLive = appState.snapshot && appState.snapshot.mode === 'live' ? appState.snapshot : null;
+        var existingProofs = prevLive && Array.isArray(prevLive.proofs) ? prevLive.proofs : [];
+        var existingGraph = prevLive && prevLive.graph ? prevLive.graph : { nodes: [], edges: [] };
+        var existingSpark = prevLive && Array.isArray(prevLive.sparkline) ? prevLive.sparkline.slice() : [{ cost: 0, ev: 0, lambda: 0 }];
         var operatorEV = ov.operator && Number(ov.operator.total_ev_usd) > 0 ? Number(ov.operator.total_ev_usd) : 0;
-        var existingGraph = (appState.snapshot && appState.snapshot.mode === 'live' && appState.snapshot.graph)
-          ? appState.snapshot.graph
-          : { nodes: [], edges: [] };
+        var verifiedEV = operatorEV > 0 ? operatorEV : sumAcceptedProofEV(existingProofs);
+        var shadowPrice = s0 && Number(s0.shadow_price) > 0 ? Number(s0.shadow_price) : 0;
+
         var snap = {
           mode: 'live',
           projectSlug: activeSlug || 'no-project',
           regime: s0 && s0.policy_mode ? s0.policy_mode : ((s0 && s0.plan && s0.plan.regime) || 'thompson_whittle'),
           costUSD: spentUSD,
           budgetUSD: budgetUSD,
-          verifiedEV: operatorEV > 0 ? operatorEV : sumAcceptedProofEV(existingProofs),
-          shadowPrice: s0 && Number(s0.shadow_price) > 0 ? Number(s0.shadow_price) : 0,
-          meshNodes: Math.max(1, agents.length),
+          verifiedEV: verifiedEV,
+          shadowPrice: shadowPrice,
+          meshNodes: agents.length,
           operator: ov.operator || { operator_name: 'Operator', level: 1, title: '' },
           agents: agents,
           tasks: tasks,
           achievements: ov.operator && Array.isArray(ov.operator.achievements) ? ov.operator.achievements : [],
           proofs: existingProofs,
-          graph: existingGraph
+          graph: existingGraph,
+          sparkline: existingSpark
         };
-        renderAll(snap);
+        var lastPt = existingSpark[existingSpark.length - 1];
+        if (!lastPt || lastPt.cost !== spentUSD || lastPt.ev !== verifiedEV) {
+          appendSparklinePoint(snap, spentUSD, verifiedEV, shadowPrice);
+        }
+        if (!replayActive()) renderAll(snap);
         return Promise.all([refreshProofs(activeSlug), refreshGraph(activeSlug)]);
       })
       .catch(function (err) {
@@ -148,10 +172,8 @@
         if (!data || !Array.isArray(data.receipts) || !appState.snapshot) return;
         appState.snapshot.proofs = data.receipts;
         var proofEV = sumAcceptedProofEV(data.receipts);
-        if (proofEV > appState.snapshot.verifiedEV) {
-          appState.snapshot.verifiedEV = proofEV;
-        }
-        window.CopatelColony.renderDeck(appState.snapshot, appState.sseFrames);
+        if (proofEV > appState.snapshot.verifiedEV) appState.snapshot.verifiedEV = proofEV;
+        if (!replayActive()) window.CopatelColony.renderDeck(appState.snapshot, appState.sseFrames);
       })
       .catch(function () {});
   }
@@ -167,22 +189,65 @@
         if (data && data.summary && Number(data.summary.max_expected_impact_usd) >= 0) {
           setText('graph-impact-pill', 'Max EV $' + Math.round(Number(data.summary.max_expected_impact_usd)).toLocaleString('en-US'));
         }
-        if (window.CopatelGraph) {
-          window.CopatelGraph.setGraph(g);
-        }
+        if (window.CopatelGraph && !replayActive()) window.CopatelGraph.setGraph(g);
       })
       .catch(function () {});
   }
 
+  function applySSEDelta(evType, rawJSON) {
+    var payload = null;
+    if (rawJSON) {
+      try { payload = JSON.parse(rawJSON); } catch (_) { payload = null; }
+    }
+    if (evType === 'config_updated' && payload && payload.config && window.CopatelControls) {
+      window.CopatelControls.applyConfigState(payload.config, payload.spend);
+      return;
+    }
+    var snap = appState.snapshot;
+    if (!snap) return;
+
+    if (evType === 'board.delta' && payload && payload.task) {
+      var t = payload.task;
+      var tasks = Array.isArray(snap.tasks) ? snap.tasks.slice() : [];
+      var found = false;
+      for (var i = 0; i < tasks.length; i++) {
+        if (tasks[i].id === t.id) { tasks[i] = t; found = true; break; }
+      }
+      if (!found) tasks.push(t);
+      snap.tasks = tasks;
+      if (payload.project_slug) snap.projectSlug = payload.project_slug;
+      window.CopatelColony.renderDeck(snap, appState.sseFrames);
+      return;
+    }
+
+    if (evType === 'proof_sealed' && payload) {
+      var evAdd = Number(payload.expected_value_usd) || 0;
+      if (payload.accepted && evAdd > 0) snap.verifiedEV = (Number(snap.verifiedEV) || 0) + evAdd;
+      appendSparklinePoint(snap, snap.costUSD, snap.verifiedEV, snap.shadowPrice);
+      window.CopatelColony.renderDeck(snap, appState.sseFrames);
+      refreshProofs(payload.project_slug || appState.projectSlug);
+      return;
+    }
+
+    if (payload && typeof payload.cost_usd === 'number' && typeof payload.ev_usd === 'number') {
+      snap.costUSD = payload.cost_usd;
+      snap.verifiedEV = payload.ev_usd;
+      if (typeof payload.shadow_price === 'number') snap.shadowPrice = payload.shadow_price;
+      appendSparklinePoint(snap, snap.costUSD, snap.verifiedEV, snap.shadowPrice);
+      window.CopatelColony.renderDeck(snap, appState.sseFrames);
+      return;
+    }
+
+    if (evType === 'finding.recorded' || evType === 'crdt.merged' || evType.indexOf('node.') === 0) {
+      scheduleLiveReconcile();
+    }
+  }
+
   function stopLiveStream() {
-    if (appState.abortController) {
-      appState.abortController.abort();
-      appState.abortController = null;
-    }
-    if (appState.pollTimer) {
-      window.clearInterval(appState.pollTimer);
-      appState.pollTimer = 0;
-    }
+    if (appState.abortController) { appState.abortController.abort(); appState.abortController = null; }
+    if (appState.pollTimer) { window.clearInterval(appState.pollTimer); appState.pollTimer = 0; }
+    if (appState.reconnectTimer) { window.clearTimeout(appState.reconnectTimer); appState.reconnectTimer = 0; }
+    if (appState.reconcileTimer) { window.clearTimeout(appState.reconcileTimer); appState.reconcileTimer = 0; }
   }
 
   function startSSEStream() {
@@ -192,28 +257,46 @@
       return;
     }
     appState.mode = 'live';
+    var modeBtn = byID('btn-mode-toggle');
+    if (modeBtn) modeBtn.textContent = 'Switch to Demo';
+
     var ctrl = new window.AbortController();
     appState.abortController = ctrl;
     var hdrs = authHeaders({ Accept: 'text/event-stream' });
-    if (appState.lastEventID > 0) {
-      hdrs['Last-Event-ID'] = String(appState.lastEventID);
-    }
+    if (appState.lastEventID > 0) hdrs['Last-Event-ID'] = String(appState.lastEventID);
 
     setStatusPill('CONNECTING SSE', 'status-demo');
     window.fetch('/api/v1/swarm/stream', { headers: hdrs, signal: ctrl.signal })
       .then(function (resp) {
-        if (resp.status === 401 || resp.status === 403) throw new Error('Unauthorized (check Bearer token)');
+        if (resp.status === 401 || resp.status === 403) {
+          var authErr = new Error('Unauthorized (check Bearer token)');
+          authErr.fatalAuth = true;
+          throw authErr;
+        }
         if (!resp.ok || !resp.body) throw new Error('Stream unavailable');
+        appState.sseBackoffMS = 1000;
         setStatusPill('LIVE SSE', 'status-live');
         refreshLive(false);
+        if (window.CopatelControls) window.CopatelControls.refreshConfig(authHeaders, Boolean(appState.token));
         return consumeReadableSSE(resp.body.getReader(), ctrl.signal);
       })
       .catch(function (err) {
         if (ctrl.signal.aborted) return;
-        setStatusPill('POLLING FALLBACK', 'status-demo');
-        setText('export-status', 'SSE fallback (' + err.message + ') — polling /api/v1/swarm/overview every 5s.');
-        refreshLive(true);
+        if (err && err.fatalAuth) {
+          setStatusPill('AUTH FAILED', 'status-error');
+          setText('export-status', err.message);
+          return;
+        }
+        var waitMS = appState.sseBackoffMS;
+        appState.sseBackoffMS = Math.min(15000, appState.sseBackoffMS * 2);
+        setStatusPill('RECONNECTING ' + Math.round(waitMS / 1000) + 's', 'status-demo');
+        setText('export-status', 'SSE fallback (' + err.message + ') — retrying SSE in ' + Math.round(waitMS / 1000) + 's.');
+        refreshLive(false);
         appState.pollTimer = window.setInterval(function () { refreshLive(false); }, 5000);
+        appState.reconnectTimer = window.setTimeout(function () {
+          appState.reconnectTimer = 0;
+          if (appState.mode === 'live') startSSEStream();
+        }, waitMS);
       });
   }
 
@@ -234,7 +317,7 @@
         var zone = curType.indexOf('proof') >= 0 ? 'vault' : (curType.indexOf('finding') >= 0 ? 'exploit' : 'bandit');
         window.CopatelColony.triggerRipple(zone, curType.toUpperCase());
       }
-      refreshLive(false);
+      applySSEDelta(curType, dataLines.join('\n'));
       curID = 0;
       curType = '';
       dataLines = [];
@@ -278,6 +361,8 @@
     off.height = 675;
     var c = off.getContext('2d');
     var snap = appState.snapshot || window.CopatelColony.createDemoSnapshot();
+    var ps = window.CopatelColony.computeProofStats(snap.proofs);
+    var lambdaLabel = Number(snap.shadowPrice) > 0 ? '$' + Math.round(Number(snap.shadowPrice)).toLocaleString('en-US') : 'N/A';
 
     c.fillStyle = '#080c14';
     c.fillRect(0, 0, 1200, 675);
@@ -286,23 +371,38 @@
     c.strokeRect(12, 12, 1176, 651);
     c.fillStyle = '#38bdf8';
     c.font = 'bold 26px ui-monospace, Menlo, monospace';
-    c.fillText('COPATEL v3.0 · CRYPTOGRAPHIC PROOF CARD', 36, 58);
+    c.fillText('COPATEL v4.0 · CRYPTOGRAPHIC PROOF CARD', 36, 56);
+
+    if (ps.wireCount > 0) {
+      c.fillStyle = 'rgba(34, 197, 94, 0.22)';
+      c.fillRect(920, 28, 240, 34);
+      c.strokeStyle = '#22c55e';
+      c.lineWidth = 1.5;
+      c.strokeRect(920, 28, 240, 34);
+      c.fillStyle = '#22c55e';
+      c.font = 'bold 15px ui-monospace, Menlo, monospace';
+      c.fillText('WIRE ATTESTED (' + ps.wireCount + ')', 942, 50);
+    }
+
     c.fillStyle = '#22c55e';
-    c.font = 'bold 18px ui-monospace, Menlo, monospace';
-    c.fillText('0.0% FP · Verified EV $' + Math.round(snap.verifiedEV || 0).toLocaleString('en-US') + ' · λ_t $' + Math.round(snap.shadowPrice || 1420) + ' · ' + String((snap.proofs || []).length) + ' cpr1 Proofs', 36, 94);
+    c.font = 'bold 17px ui-monospace, Menlo, monospace';
+    c.fillText(ps.fpText + ' · Verified EV $' + Math.round(snap.verifiedEV || 0).toLocaleString('en-US') + ' · λ_t ' + lambdaLabel + ' · ' + String(ps.total) + ' Proofs', 36, 92);
 
     c.save();
-    c.translate(36, 122);
-    window.CopatelColony.renderFrame(c, 560, 440, window.performance.now());
+    c.translate(36, 116);
+    window.CopatelColony.renderFrame(c, 560, 430, window.performance.now());
     c.restore();
     c.save();
-    c.translate(616, 122);
-    window.CopatelGraph.renderFrame(c, 548, 440, window.performance.now());
+    c.translate(616, 116);
+    window.CopatelGraph.renderFrame(c, 548, 430, window.performance.now());
     c.restore();
 
+    c.fillStyle = '#38bdf8';
+    c.font = 'bold 14px ui-monospace, Menlo, monospace';
+    c.fillText('Merkle Root: ' + (ps.latestRoot ? ps.latestRoot.slice(0, 32) + '…' : 'unsealed'), 36, 594);
     c.fillStyle = '#8ea2c2';
-    c.font = '15px ui-monospace, Menlo, monospace';
-    c.fillText('Verify offline (<10 ms): copatel verify-bundle --bundle ' + (snap.projectSlug || 'demo') + '-proofs.json', 36, 622);
+    c.font = '14px ui-monospace, Menlo, monospace';
+    c.fillText('Verify offline (<10 ms): copatel verify-bundle --bundle ' + (snap.projectSlug || 'demo') + '-proofs.json', 36, 628);
 
     off.toBlob(function (blob) {
       if (blob) {
@@ -322,7 +422,6 @@
       setText('export-status', 'MediaRecorder API is unavailable in this browser.');
       return;
     }
-
     var off = document.createElement('canvas');
     off.width = 1280;
     off.height = 720;
@@ -336,59 +435,46 @@
       c.fillRect(0, 0, 1280, 720);
       c.fillStyle = '#38bdf8';
       c.font = 'bold 22px ui-monospace, Menlo, monospace';
-      c.fillText('COPATEL v3.0 SWARM CINEMA · ' + String(snap.regime || 'thompson_whittle').toUpperCase(), 24, 40);
+      c.fillText('COPATEL v4.0 SWARM CINEMA · ' + String(snap.regime || 'thompson_whittle').toUpperCase(), 24, 40);
       c.fillStyle = '#22c55e';
       c.font = 'bold 16px ui-monospace, Menlo, monospace';
-      c.fillText('EV $' + Math.round(snap.verifiedEV || 0).toLocaleString('en-US') + ' · Cost $' + (Number(snap.costUSD) || 0).toFixed(2) + ' · ' + String((snap.proofs || []).length) + ' cpr1 Proofs', 760, 40);
-
+      c.fillText('EV $' + Math.round(snap.verifiedEV || 0).toLocaleString('en-US') + ' · Cost $' + (Number(snap.costUSD) || 0).toFixed(2) + ' · ' + String((snap.proofs || []).length) + ' Proofs', 760, 40);
       c.save();
       c.translate(20, 62);
-      window.CopatelColony.renderFrame(c, 630, 580, now);
+      window.CopatelColony.renderFrame(c, 640, 610, now);
       c.restore();
       c.save();
-      c.translate(664, 62);
-      window.CopatelGraph.renderFrame(c, 596, 580, now);
+      c.translate(676, 62);
+      window.CopatelGraph.renderFrame(c, 584, 610, now);
       c.restore();
-
-      c.fillStyle = '#8ea2c2';
-      c.font = '14px ui-monospace, Menlo, monospace';
-      c.fillText('Zero-Dep Pure Go · Atomic Fencing Leases · Ed25519 RFC 6962 Merkle Proofs', 24, 688);
       window.requestAnimationFrame(drawComposite);
     }
     window.requestAnimationFrame(drawComposite);
 
-    var mime = ['video/webm;codecs=vp9', 'video/webm;codecs=vp8', 'video/webm'].find(function (m) {
-      return window.MediaRecorder.isTypeSupported(m);
-    }) || '';
-    var rec = mime ? new window.MediaRecorder(off.captureStream(30), { mimeType: mime }) : new window.MediaRecorder(off.captureStream(30));
     var chunks = [];
+    var mime = window.MediaRecorder.isTypeSupported('video/webm;codecs=vp9') ? 'video/webm;codecs=vp9' : 'video/webm';
+    var rec = new window.MediaRecorder(off.captureStream(30), { mimeType: mime });
+    appState.recorder = rec;
     rec.ondataavailable = function (ev) { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
     rec.onstop = function () {
       running = false;
-      window.clearTimeout(appState.recordTimer);
-      appState.recorder = null;
-      if (btn) {
-        btn.textContent = 'Record 15s WebM';
-        btn.classList.remove('btn-recording');
-      }
-      downloadBlob(new window.Blob(chunks, { type: 'video/webm' }), 'copatel-swarm-v3.webm');
-      setText('export-status', 'Saved composite WebM clip (copatel-swarm-v3.webm).');
+      if (appState.recordTimer) { window.clearTimeout(appState.recordTimer); appState.recordTimer = 0; }
+      if (btn) { btn.textContent = 'Record 15s WebM'; btn.classList.remove('btn-recording'); }
+      downloadBlob(new window.Blob(chunks, { type: 'video/webm' }), 'copatel-swarm-cinema.webm');
+      setText('export-status', 'Saved 720p WebM Cinema clip (copatel-swarm-cinema.webm).');
     };
-    appState.recorder = rec;
     rec.start(250);
-    if (btn) {
-      btn.textContent = 'Stop Recording…';
-      btn.classList.add('btn-recording');
-    }
-    setText('export-status', 'Recording 1280x720 30fps composite WebM (auto-stops in 15s)…');
-    appState.recordTimer = window.setTimeout(function () { if (rec.state === 'recording') rec.stop(); }, 15000);
+    if (btn) { btn.textContent = 'Recording (Stop)'; btn.classList.add('btn-recording'); }
+    setText('export-status', 'Recording 15s 720p WebM Cinema clip...');
+    appState.recordTimer = window.setTimeout(function () {
+      if (rec.state === 'recording') rec.stop();
+    }, 15000);
   }
 
   function exportProofBundle(redact) {
     var slug = appState.projectSlug;
-    if (!appState.token || !slug || slug === 'demo-arena') {
-      var demo = appState.snapshot || window.CopatelColony.createDemoSnapshot();
-      downloadBlob(new window.Blob([JSON.stringify({ demo: true, redact: redact, receipts: demo.proofs }, null, 2)], { type: 'application/json' }), 'demo-proof-bundle.json');
+    if (!appState.token || !slug || slug === 'demo-arena' || slug === 'no-project') {
+      setText('export-status', 'Connect with a Bearer token and load a live project before exporting cpr2 bundles.');
       return;
     }
     window.fetch('/api/v1/projects/' + encodeURIComponent(slug) + '/proofs/export', {
@@ -398,32 +484,38 @@
     })
       .then(function (resp) {
         if (!resp.ok) throw new Error('HTTP ' + resp.status);
-        return resp.blob();
+        return resp.json();
       })
-      .then(function (blob) {
-        downloadBlob(blob, slug + (redact ? '-proofs-redacted.json' : '-proofs.json'));
-        setText('export-status', 'Exported ' + (redact ? 'redacted' : 'full') + ' cpr1 proof bundle for ' + slug + '.');
+      .then(function (bundle) {
+        var blob = new window.Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json' });
+        downloadBlob(blob, slug + (redact ? '-redacted-proofs.json' : '-proofs.json'));
+        setText('export-status', 'Exported ' + (redact ? 'redacted' : 'full') + ' cpr2 proof bundle for ' + slug + '.');
       })
       .catch(function (err) { setText('export-status', 'Proof export failed: ' + err.message); });
   }
 
   function boot() {
+    var ctrl = window.CopatelControls;
     window.CopatelColony.init();
+    window.CopatelColony.setOnSelectProof(function (rec) {
+      if (ctrl) ctrl.inspectProofReceipt(rec, appState.snapshot);
+    });
     window.CopatelGraph.init(function (node, lineageIDs) {
-      if (!node) {
-        setText('graph-lineage-text', 'Click a node to inspect posterior P(Crit|E) and upstream prerequisites.');
-        return;
-      }
-      setText('graph-lineage-text', node.label + ' · P=' + Math.round((Number(node.posterior) || 0) * 100) + '% · EV $' + Number(node.impact_usd || 0).toLocaleString('en-US') + ' · lineage: ' + lineageIDs.join(' → '));
+      if (ctrl) ctrl.inspectGraphNode(node, lineageIDs, appState.snapshot);
     });
 
-    var savedKey = readHashKey();
+    var keyInfo = readHashKey();
     var keyInput = byID('admin-key-input');
-    if (savedKey && keyInput) {
-      keyInput.value = savedKey;
-      appState.token = savedKey;
+    if (keyInfo.token && keyInput) {
+      keyInput.value = keyInfo.token;
+      appState.token = keyInfo.token;
     }
     renderAll(window.CopatelColony.createDemoSnapshot());
+    if (ctrl) ctrl.renderProviderGauges({}, null);
+
+    if (keyInfo.fromHash && appState.token) {
+      startSSEStream();
+    }
 
     byID('btn-connect').addEventListener('click', function () {
       appState.token = (keyInput && keyInput.value.trim()) || '';
@@ -438,6 +530,7 @@
         startSSEStream();
       } else {
         stopLiveStream();
+        if (ctrl) ctrl.exitReplay();
         appState.mode = 'demo';
         if (btn) btn.textContent = 'Switch to Live';
         setStatusPill('DEMO SANDBOX', 'status-demo');
@@ -448,6 +541,10 @@
       document.documentElement.setAttribute('data-theme', evt.target.value);
     });
     byID('btn-clear-lineage').addEventListener('click', function () { window.CopatelGraph.clearFocus(); });
+    byID('btn-close-inspector').addEventListener('click', function () {
+      var d = byID('inspector-drawer');
+      if (d) d.classList.add('hidden');
+    });
     byID('btn-load-project').addEventListener('click', function () {
       var inp = byID('project-slug-input');
       if (inp && inp.value.trim()) { appState.projectSlug = inp.value.trim(); refreshLive(true); }
@@ -461,6 +558,43 @@
         headers: authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ operator_name: name })
       }).then(function () { refreshLive(false); }).catch(function () {});
+    });
+    byID('btn-refresh-config').addEventListener('click', function () {
+      if (ctrl) ctrl.refreshConfig(authHeaders, Boolean(appState.token));
+    });
+    byID('btn-save-config').addEventListener('click', function () {
+      if (ctrl) ctrl.saveConfig(authHeaders, Boolean(appState.token));
+    });
+    byID('btn-save-caps').addEventListener('click', function () {
+      if (ctrl) ctrl.saveConfig(authHeaders, Boolean(appState.token));
+    });
+    byID('btn-emergency-stop').addEventListener('click', function () {
+      if (ctrl) ctrl.saveConfig(authHeaders, Boolean(appState.token), !ctrl.isEmergencyStop());
+    });
+    byID('btn-emergency-toggle').addEventListener('click', function () {
+      if (ctrl) ctrl.saveConfig(authHeaders, Boolean(appState.token), !ctrl.isEmergencyStop());
+    });
+    byID('btn-replay-load').addEventListener('click', function () {
+      if (ctrl) ctrl.loadTimeline(appState.mode, appState.projectSlug, authHeaders, Boolean(appState.token), appState.snapshot, false);
+    });
+    byID('btn-replay-play').addEventListener('click', function () {
+      if (ctrl) ctrl.toggleReplayPlay(appState.mode, appState.projectSlug, authHeaders, Boolean(appState.token), appState.snapshot);
+    });
+    byID('btn-replay-prev').addEventListener('click', function () {
+      if (ctrl) { ctrl.stopReplayTimer(); ctrl.applyReplayFrame(ctrl.replayIndex() - 1, appState.snapshot); }
+    });
+    byID('btn-replay-next').addEventListener('click', function () {
+      if (ctrl) { ctrl.stopReplayTimer(); ctrl.applyReplayFrame(ctrl.replayIndex() + 1, appState.snapshot); }
+    });
+    byID('btn-replay-speed').addEventListener('click', function () {
+      if (ctrl) ctrl.cycleSpeed();
+    });
+    byID('btn-replay-live').addEventListener('click', function () {
+      if (ctrl) ctrl.exitReplay();
+      if (appState.snapshot) renderAll(appState.snapshot);
+    });
+    byID('replay-scrubber').addEventListener('input', function (evt) {
+      if (ctrl) { ctrl.stopReplayTimer(); ctrl.applyReplayFrame(parseInt(evt.target.value, 10) || 0, appState.snapshot); }
     });
     byID('btn-record-webm').addEventListener('click', toggleRecordWebM);
     byID('btn-export-png').addEventListener('click', exportProofCardPNG);

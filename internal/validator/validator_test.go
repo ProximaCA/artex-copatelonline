@@ -990,3 +990,74 @@ func TestTwoSampleAutoVolatileMaskingM6Lite(t *testing.T) {
 		t.Fatalf("M6-Lite FN: cross-tenant novel-schema BOLA was rejected: %+v", vBOLA)
 	}
 }
+
+func TestEvaluateWithOptionsWireWitness(t *testing.T) {
+	baseEv := EvidenceBundle{
+		TargetURL:    "https://vault.example.com/v1/secret/prod",
+		Layer:        planner.LayerSupplyAccess,
+		Method:       MethodLogicChain,
+		HTTPMethod:   "GET",
+		StatusCode:   200,
+		RequestRaw:   "GET /v1/secret/prod HTTP/1.1\r\nHost: vault.example.com\r\n\r\n",
+		ResponseBody: `{"vault_token":"s.prod123","database_url":"postgres://prod"}`,
+	}
+
+	// 1. Nil WireWitness remains cpr1-compatible and fails RequireWireAttested.
+	v1, err := proof.OpenVault(filepath.Join(t.TempDir(), "v1"), "wire-nil", "exp-wire-nil")
+	if err != nil {
+		t.Fatalf("OpenVault v1: %v", err)
+	}
+	resNil := EvaluateWithOptions(baseEv, EvalOptions{
+		ProofVault:  v1,
+		ProjectSlug: "wire-nil",
+	})
+	if !resNil.Accepted || resNil.Receipt == nil || resNil.Receipt.ReceiptHash == "" {
+		t.Fatalf("expected accepted sealed verdict with nil WireWitness, got %+v", resNil)
+	}
+	b1, err := v1.ExportBundle(true)
+	if err != nil {
+		t.Fatalf("ExportBundle v1: %v", err)
+	}
+	if rep := proof.VerifyBundle(b1, ""); !rep.Verified {
+		t.Fatalf("VerifyBundle v1 failed: %+v", rep)
+	}
+	if len(b1.Receipts) != 1 || b1.Receipts[0].WireWitness != nil {
+		t.Fatalf("expected nil WireWitness on cpr1 receipt, got %+v", b1.Receipts)
+	}
+	if rep := proof.VerifyBundleWithOptions(b1, proof.VerifyOptions{RequireWireAttested: true}); rep.Verified {
+		t.Fatalf("expected RequireWireAttested to reject nil WireWitness receipt")
+	}
+
+	// 2. Non-nil WireWitness seals into cpr2 and passes RequireWireAttested.
+	v2, err := proof.OpenVault(filepath.Join(t.TempDir(), "v2"), "wire-attested", "exp-wire-attested")
+	if err != nil {
+		t.Fatalf("OpenVault v2: %v", err)
+	}
+	ww := &proof.WireWitness{
+		CaptureSource:     proof.CaptureSourceProxyWire,
+		CaptureID:         "cap-0123456789abcdef",
+		TLSSNI:            "vault.example.com",
+		TLSPeerCertSHA256: strings.Repeat("a", 64),
+		PeerIP:            "203.0.113.10",
+		WireReqSHA256:     strings.Repeat("b", 64),
+		WireRespSHA256:    strings.Repeat("c", 64),
+	}
+	resWire := EvaluateWithOptions(baseEv, EvalOptions{
+		ProofVault:  v2,
+		ProjectSlug: "wire-attested",
+		WireWitness: ww,
+	})
+	if !resWire.Accepted || resWire.Receipt == nil || resWire.Receipt.ReceiptHash == "" {
+		t.Fatalf("expected accepted sealed verdict with WireWitness, got %+v", resWire)
+	}
+	b2, err := v2.ExportBundle(true)
+	if err != nil {
+		t.Fatalf("ExportBundle v2: %v", err)
+	}
+	if rep := proof.VerifyBundleWithOptions(b2, proof.VerifyOptions{RequireWireAttested: true}); !rep.Verified || rep.WireAttestedCount != 1 {
+		t.Fatalf("expected RequireWireAttested verification to pass with 1 attested receipt, got %+v", rep)
+	}
+	if b2.Receipts[0].WireWitness == nil || b2.Receipts[0].WireWitness.CaptureID != ww.CaptureID {
+		t.Fatalf("expected persisted WireWitness capture_id %q, got %+v", ww.CaptureID, b2.Receipts[0].WireWitness)
+	}
+}

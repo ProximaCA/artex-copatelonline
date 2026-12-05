@@ -21,7 +21,7 @@
     var edges = Array.isArray(snapshot.edges) ? snapshot.edges : snapshot.hyperedges;
     graphState.hyperedges = Array.isArray(edges) ? edges.slice() : [];
     if (graphState.focusedNodeID) {
-      computeLineage(graphState.focusedNodeID);
+      computeLineage(graphState.focusedNodeID, false);
     }
   }
 
@@ -40,7 +40,9 @@
     return null;
   }
 
-  function computeLineage(nodeID) {
+  function computeLineage(nodeID, notify) {
+    var node = findNode(nodeID);
+    if (!node) return;
     var visited = {};
     var queue = [nodeID];
     visited[nodeID] = true;
@@ -65,9 +67,17 @@
     }
     graphState.focusedNodeID = nodeID;
     graphState.lineageSet = visited;
-    if (typeof graphState.onSelect === 'function') {
-      graphState.onSelect(findNode(nodeID), Object.keys(visited));
+    if (notify !== false && typeof graphState.onSelect === 'function') {
+      graphState.onSelect(node, Object.keys(visited));
     }
+  }
+
+  function focusNode(nodeID) {
+    if (!nodeID) {
+      clearFocus();
+      return;
+    }
+    computeLineage(nodeID, false);
   }
 
   function nodeCoords(node, w, h) {
@@ -98,7 +108,6 @@
     targetCtx.fillStyle = '#090f1c';
     targetCtx.fillRect(0, 0, w, h);
 
-    // Trust-boundary swimlanes
     var laneW = w / LANES.length;
     for (var l = 0; l < LANES.length; l++) {
       targetCtx.fillStyle = l % 2 === 0 ? 'rgba(15, 23, 42, 0.55)' : 'rgba(17, 26, 43, 0.35)';
@@ -117,7 +126,6 @@
 
     var hasFocus = graphState.focusedNodeID !== '';
 
-    // Hyperedges with AND-junction diamonds and animated flow pulses
     for (var e = 0; e < graphState.hyperedges.length; e++) {
       var edge = graphState.hyperedges[e];
       var head = findNode(edge.head_id);
@@ -137,7 +145,6 @@
       if (tailPoints.length === 1) {
         drawFlowLine(targetCtx, tailPoints[0].pos, headPos, '#38bdf8', now, e);
       } else {
-        // Multi-tail AND-hyperedge junction diamond
         var jx = 0;
         var jy = 0;
         for (var k = 0; k < tailPoints.length; k++) {
@@ -166,7 +173,15 @@
 
     targetCtx.globalAlpha = 1;
 
-    // Nodes
+    if (graphState.nodes.length === 0) {
+      targetCtx.fillStyle = '#8ea2c2';
+      targetCtx.font = '12px ui-monospace, Menlo, monospace';
+      targetCtx.textAlign = 'center';
+      targetCtx.fillText('No causal kill-chain nodes recorded for this project yet.', w / 2, h / 2 + 4);
+      targetCtx.restore();
+      return;
+    }
+
     for (var n = 0; n < graphState.nodes.length; n++) {
       var node = graphState.nodes[n];
       var pos = nodeCoords(node, w, h);
@@ -174,7 +189,6 @@
       var focused = !hasFocus || Boolean(graphState.lineageSet[node.id]);
       targetCtx.globalAlpha = focused ? 1 : 0.25;
 
-      // Pulsing VoI halo for highest-value unverified probe
       if (node.top_voi) {
         var pulse = 18 + Math.sin(now * 0.007) * 5;
         targetCtx.strokeStyle = 'rgba(245, 158, 11, 0.75)';
@@ -208,7 +222,7 @@
         var verified = isVerifiedNode(node);
         targetCtx.fillStyle = verified ? '#22c55e' : '#f59e0b';
         targetCtx.font = '9px ui-monospace, Menlo, monospace';
-        var tag = '$' + Number(node.impact_usd).toLocaleString('en-US') + (verified ? ' cpr1' : '');
+        var tag = '$' + Number(node.impact_usd).toLocaleString('en-US') + (verified ? ' cpr2' : '');
         targetCtx.fillText(tag, pos.x, pos.y - 20);
       }
     }
@@ -234,9 +248,7 @@
   }
 
   function loop(now) {
-    if (ctx && canvas) {
-      renderFrame(ctx, canvas.width, canvas.height, now);
-    }
+    if (ctx && canvas) renderFrame(ctx, canvas.width, canvas.height, now);
     rafID = window.requestAnimationFrame(loop);
   }
 
@@ -255,22 +267,22 @@
         var dx = sx - pos.x;
         var dy = sy - pos.y;
         if (dx * dx + dy * dy <= 22 * 22) {
-          computeLineage(graphState.nodes[i].id);
+          computeLineage(graphState.nodes[i].id, true);
           return;
         }
       }
       clearFocus();
     });
 
-    if (!rafID) {
-      rafID = window.requestAnimationFrame(loop);
-    }
+    if (!rafID) rafID = window.requestAnimationFrame(loop);
   }
 
   window.CopatelGraph = {
     init: init,
     setGraph: setGraph,
     clearFocus: clearFocus,
+    focusNode: focusNode,
+    getNode: findNode,
     renderFrame: renderFrame
   };
 })();

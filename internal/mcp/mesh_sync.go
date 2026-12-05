@@ -270,6 +270,279 @@ func (s *Server) syncMeshProofAppend(ctx context.Context, slug string, ev valida
 	return &rec, nil
 }
 
+func (s *Server) syncMeshMemoryRecord(ctx context.Context, in hive.RecordInput) (hive.RecordResult, *apperr.Detail) {
+	payload, err := json.Marshal(in)
+	if err != nil {
+		d := apperr.New(apperr.CodeInvalidJSON, "failed to encode memory record payload", "Check copatel_memory_record arguments.", false)
+		return hive.RecordResult{}, &d
+	}
+	slug := hive.SlugifyTarget(in.TargetURL, in.Project)
+	rpcCtx, cancel := s.meshRPCContext(ctx)
+	defer cancel()
+
+	resp, err := s.cfg.MeshClient.SyncRPC(rpcCtx, mesh.SyncRequest{
+		Op:      "memory.record",
+		Project: slug,
+		Payload: payload,
+	})
+	if err != nil {
+		d := apperr.New(codeMeshSyncError, "mesh coordinator memory.record sync failed: "+err.Error(), "Verify --coordinator reachability and cmn1 node token.", true)
+		return hive.RecordResult{}, &d
+	}
+	if !resp.OK {
+		d := mapMeshSyncError(resp, "Check memory record inputs on the Mesh Coordinator.")
+		return hive.RecordResult{}, &d
+	}
+	var out hive.RecordResult
+	if err := json.Unmarshal(resp.Data, &out); err != nil {
+		d := apperr.New(codeMeshSyncError, "invalid coordinator memory.record response", "Check coordinator version compatibility.", false)
+		return hive.RecordResult{}, &d
+	}
+	return out, nil
+}
+
+func (s *Server) syncMeshMemoryFinish(ctx context.Context, targetURL, project string, budget hive.SessionBudgetState) (hive.FinishVerdict, *apperr.Detail) {
+	slug := hive.SlugifyTarget(targetURL, project)
+	reqBody := struct {
+		Project   string                  `json:"project"`
+		TargetURL string                  `json:"target_url,omitempty"`
+		Budget    hive.SessionBudgetState `json:"budget"`
+	}{
+		Project:   slug,
+		TargetURL: targetURL,
+		Budget:    budget,
+	}
+	payload, err := json.Marshal(reqBody)
+	if err != nil {
+		d := apperr.New(apperr.CodeInvalidJSON, "failed to encode memory.finish payload", "Check copatel_finish_check arguments.", false)
+		return hive.FinishVerdict{}, &d
+	}
+	rpcCtx, cancel := s.meshRPCContext(ctx)
+	defer cancel()
+
+	resp, err := s.cfg.MeshClient.SyncRPC(rpcCtx, mesh.SyncRequest{
+		Op:      "memory.finish",
+		Project: slug,
+		Payload: payload,
+	})
+	if err != nil {
+		d := apperr.New(codeMeshSyncError, "mesh coordinator memory.finish sync failed: "+err.Error(), "Verify --coordinator reachability and cmn1 node token.", true)
+		return hive.FinishVerdict{}, &d
+	}
+	if !resp.OK {
+		d := mapMeshSyncError(resp, "Verify project identifier on the Mesh Coordinator.")
+		return hive.FinishVerdict{}, &d
+	}
+	var out hive.FinishVerdict
+	if err := json.Unmarshal(resp.Data, &out); err != nil {
+		d := apperr.New(codeMeshSyncError, "invalid coordinator memory.finish response", "Check coordinator version compatibility.", false)
+		return hive.FinishVerdict{}, &d
+	}
+	return out, nil
+}
+
+func (s *Server) syncMeshBrainstormOp(ctx context.Context, in hive.BrainstormInput) (hive.BarSession, *apperr.Detail) {
+	payload, err := json.Marshal(in)
+	if err != nil {
+		d := apperr.New(apperr.CodeInvalidJSON, "failed to encode brainstorm.op payload", "Check copatel_hive_brainstorm arguments.", false)
+		return hive.BarSession{}, &d
+	}
+	slug := hive.SlugifyTarget(in.TargetURL, in.Project)
+	rpcCtx, cancel := s.meshRPCContext(ctx)
+	defer cancel()
+
+	resp, err := s.cfg.MeshClient.SyncRPC(rpcCtx, mesh.SyncRequest{
+		Op:      "brainstorm.op",
+		Project: slug,
+		Payload: payload,
+	})
+	if err != nil {
+		d := apperr.New(codeMeshSyncError, "mesh coordinator brainstorm.op sync failed: "+err.Error(), "Verify --coordinator reachability and cmn1 node token.", true)
+		return hive.BarSession{}, &d
+	}
+	if !resp.OK {
+		d := mapMeshSyncError(resp, "Check brainstorm parameters on the Mesh Coordinator.")
+		return hive.BarSession{}, &d
+	}
+	var out hive.BarSession
+	if err := json.Unmarshal(resp.Data, &out); err != nil {
+		d := apperr.New(codeMeshSyncError, "invalid coordinator brainstorm.op response", "Check coordinator version compatibility.", false)
+		return hive.BarSession{}, &d
+	}
+	return out, nil
+}
+
+func (s *Server) syncMeshRCICycle(
+	ctx context.Context,
+	action, targetURL, project string,
+	snap *validator.SessionSnapshot,
+	autoBrainstorm, exportRCI2 bool,
+) (any, *rci.HarnessPolicy, *apperr.Detail) {
+	slug := hive.SlugifyTarget(targetURL, project)
+	reqBody := struct {
+		Action         string                     `json:"action"`
+		Project        string                     `json:"project"`
+		TargetURL      string                     `json:"target_url,omitempty"`
+		Session        *validator.SessionSnapshot `json:"session,omitempty"`
+		AutoBrainstorm bool                       `json:"auto_brainstorm,omitempty"`
+		ExportRCI2     bool                       `json:"export_rci2,omitempty"`
+	}{
+		Action:         action,
+		Project:        slug,
+		TargetURL:      targetURL,
+		Session:        snap,
+		AutoBrainstorm: autoBrainstorm,
+		ExportRCI2:     exportRCI2,
+	}
+	payload, err := json.Marshal(reqBody)
+	if err != nil {
+		d := apperr.New(apperr.CodeInvalidJSON, "failed to encode rci.cycle payload", "Check copatel_rci_cycle arguments.", false)
+		return nil, nil, &d
+	}
+	rpcCtx, cancel := s.meshRPCContext(ctx)
+	defer cancel()
+
+	resp, err := s.cfg.MeshClient.SyncRPC(rpcCtx, mesh.SyncRequest{
+		Op:      "rci.cycle",
+		Project: slug,
+		Payload: payload,
+	})
+	if err != nil {
+		d := apperr.New(codeMeshSyncError, "mesh coordinator rci.cycle sync failed: "+err.Error(), "Verify --coordinator reachability and cmn1 node token.", true)
+		return nil, nil, &d
+	}
+	if !resp.OK {
+		d := mapMeshSyncError(resp, "Check RCI state on the Mesh Coordinator.")
+		return nil, nil, &d
+	}
+	switch action {
+	case "status", "reset":
+		var st rci.ProjectState
+		if err := json.Unmarshal(resp.Data, &st); err != nil {
+			d := apperr.New(codeMeshSyncError, "invalid coordinator rci.cycle state response", "Check coordinator version compatibility.", false)
+			return nil, nil, &d
+		}
+		return st, nil, nil
+	case "diagnose":
+		var diag rci.Diagnostic
+		if err := json.Unmarshal(resp.Data, &diag); err != nil {
+			d := apperr.New(codeMeshSyncError, "invalid coordinator rci.cycle diagnostic response", "Check coordinator version compatibility.", false)
+			return nil, nil, &d
+		}
+		return diag, nil, nil
+	default:
+		var rep rci.CycleReport
+		if err := json.Unmarshal(resp.Data, &rep); err != nil {
+			d := apperr.New(codeMeshSyncError, "invalid coordinator rci.cycle report response", "Check coordinator version compatibility.", false)
+			return nil, nil, &d
+		}
+		pol := rep.Policy
+		return rep, &pol, nil
+	}
+}
+
+func (s *Server) syncMeshLessonOp(ctx context.Context, in hive.LessonInput) (map[string]any, *apperr.Detail) {
+	payload, err := json.Marshal(in)
+	if err != nil {
+		d := apperr.New(apperr.CodeInvalidJSON, "failed to encode lesson.op payload", "Check copatel_lesson_record arguments.", false)
+		return nil, &d
+	}
+	rpcCtx, cancel := s.meshRPCContext(ctx)
+	defer cancel()
+
+	resp, err := s.cfg.MeshClient.SyncRPC(rpcCtx, mesh.SyncRequest{
+		Op:      "lesson.op",
+		Payload: payload,
+	})
+	if err != nil {
+		d := apperr.New(codeMeshSyncError, "mesh coordinator lesson.op sync failed: "+err.Error(), "Verify --coordinator reachability and cmn1 node token.", true)
+		return nil, &d
+	}
+	if !resp.OK {
+		d := mapMeshSyncError(resp, "Check global lessons parameters on the Mesh Coordinator.")
+		return nil, &d
+	}
+	var out map[string]any
+	if err := json.Unmarshal(resp.Data, &out); err != nil {
+		d := apperr.New(codeMeshSyncError, "invalid coordinator lesson.op response", "Check coordinator version compatibility.", false)
+		return nil, &d
+	}
+	if out == nil {
+		out = map[string]any{}
+	}
+	if strings.EqualFold(in.Action, "list") {
+		if out["lessons"] == nil {
+			out["lessons"] = []hive.AgentLesson{}
+		}
+	}
+	if out["cheatsheet"] == nil {
+		out["cheatsheet"] = []string{}
+	}
+	return out, nil
+}
+
+// SyncMeshCRDTMerge synchronizes a local CRDTState with the Mesh Coordinator via crdt.merge RPC.
+func (s *Server) SyncMeshCRDTMerge(ctx context.Context, state mesh.CRDTState) (mesh.CRDTMergeResponse, *apperr.Detail) {
+	if s == nil || s.cfg.MeshClient == nil {
+		d := apperr.New(codeMeshSyncError, "mesh client is not configured", "Attach MeshClient before calling CRDT sync.", false)
+		return mesh.CRDTMergeResponse{}, &d
+	}
+	rpcCtx, cancel := s.meshRPCContext(ctx)
+	defer cancel()
+
+	merged, err := s.cfg.MeshClient.MergeCRDT(rpcCtx, state)
+	if err != nil {
+		d := apperr.New(codeMeshSyncError, "mesh coordinator crdt.merge failed: "+err.Error(), "Verify --coordinator reachability and cmn1 node token.", true)
+		return mesh.CRDTMergeResponse{}, &d
+	}
+	return merged, nil
+}
+
+func (s *Server) syncMeshCRDTBestEffort(ctx context.Context, slug string) (bool, bool) {
+	if s == nil || s.cfg.MeshClient == nil || strings.TrimSpace(slug) == "" {
+		return false, false
+	}
+	state := s.buildLocalCRDTState(slug)
+	rpcCtx, cancel := s.meshRPCContext(ctx)
+	defer cancel()
+	merged, err := s.cfg.MeshClient.MergeCRDT(rpcCtx, state)
+	if err != nil {
+		return false, false
+	}
+	return true, merged.Changed
+}
+
+func (s *Server) buildLocalCRDTState(slug string) mesh.CRDTState {
+	cleanSlug := hive.SlugifyTarget("", slug)
+	state := mesh.CRDTState{Project: cleanSlug}
+	if s == nil || s.cfg.Hive == nil || cleanSlug == "" {
+		return state
+	}
+	if board, err := s.cfg.Hive.SwarmBoardStatus("", cleanSlug); err == nil && len(board.Tasks) > 0 {
+		state.Tasks = make(map[string]mesh.CRDTTask, len(board.Tasks))
+		for _, t := range board.Tasks {
+			state.Tasks[t.ID] = mesh.CRDTTask{
+				ID:           t.ID,
+				Status:       t.Column,
+				OwnerAgentID: t.OwnerAgentID,
+				FenceEpoch:   t.FenceEpoch,
+				Payload:      t.Title,
+			}
+		}
+	}
+	if pm, err := s.cfg.Hive.LoadExisting("", cleanSlug); err == nil && len(pm.Findings) > 0 {
+		state.Findings = make(map[string]mesh.CRDTItem, len(pm.Findings))
+		for _, f := range pm.Findings {
+			state.Findings[f.ID] = mesh.CRDTItem{
+				ID:      f.ID,
+				Kind:    f.Severity,
+				Summary: f.Summary,
+			}
+		}
+	}
+	return state
+}
+
 func mapMeshSyncError(resp mesh.SyncResponse, defaultHint string) apperr.Detail {
 	code := strings.TrimSpace(resp.Code)
 	if code == "" {
@@ -288,6 +561,12 @@ func mapMeshSyncError(resp mesh.SyncResponse, defaultHint string) apperr.Detail 
 		hint = "Call copatel_swarm_board(action=\"claim\") without task_id to claim the next available task."
 	case apperr.CodeTaskNotFound:
 		hint = "Call copatel_swarm_board(action=\"sync\") or action=\"status\" to list active task IDs."
+	case apperr.CodeBrainstormNotFound:
+		hint = "Call copatel_hive_brainstorm with action=\"open\" first."
+	case apperr.CodeAlreadySpokeInRound:
+		hint = "Wait for other colony seats to speak or set advance_round=true to start the next round."
+	case apperr.CodeProjectNotFound:
+		hint = "Initialize project memory or pass an active session_id first."
 	}
 	return apperr.New(code, msg, hint, retryable)
 }

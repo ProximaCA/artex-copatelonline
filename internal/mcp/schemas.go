@@ -3,15 +3,71 @@ package mcp
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
+	"net/http"
 	"net/url"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/apperr"
 	"github.com/ProximaCA/artex-copatelonline/internal/bandit"
+	"github.com/ProximaCA/artex-copatelonline/internal/hive"
+	"github.com/ProximaCA/artex-copatelonline/internal/planner"
+	"github.com/ProximaCA/artex-copatelonline/internal/validator"
 )
+
+const sessionStartBudgetProbeUSD = 1e-6
+
+var (
+	enumLayers      = []string{"L1_WEB", "L2_BACKEND", "L3_INFRA", "L4_SUPPLY_ACCESS"}
+	enumMethods     = []string{"M1_KNOWN_SIG", "M2_CONFIG_ENUM", "M3_LOGIC_CHAIN"}
+	enumAssetTiers  = []string{"A1_LOW", "A2_MED", "A3_CRITICAL"}
+	enumTaskModes   = []string{"security", "improve"}
+	enumPolicyModes = []string{"thompson_whittle", "ucb_ev", "static_legacy"}
+	enumBudgetModes = []string{"usd", "tokens"}
+	enumRoles       = []string{"scout", "forager", "alchemist", "critic", "guard"}
+	enumProviders   = []string{"anthropic", "openai", "google", "deepseek", "xai", "local", "global"}
+	enumSeverities  = []string{"info", "low", "medium", "high", "critical"}
+
+	canonicalToolNames = []string{
+		"copatel_plan",
+		"copatel_validate",
+		"copatel_session_start",
+		"copatel_session_restore",
+		"copatel_session_authorize",
+		"copatel_session_status",
+		"copatel_profiles",
+		"copatel_project_context",
+		"copatel_memory_record",
+		"copatel_finish_check",
+		"copatel_hive_brainstorm",
+		"copatel_rci_propose",
+		"copatel_rci_cycle",
+		"copatel_lesson_record",
+		"copatel_swarm_board",
+		"copatel_agent_profile",
+	}
+
+	validHTTPMethods = []string{"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT"}
+)
+
+func readOnlyAnnotations() map[string]any {
+	return map[string]any{"readOnlyHint": true, "idempotentHint": true}
+}
+
+func statefulAnnotations() map[string]any {
+	return map[string]any{"readOnlyHint": false, "destructiveHint": false}
+}
 
 // ValidateTargetURL verifies that raw is a clean http or https URL with a non-empty host and no control characters.
 func ValidateTargetURL(raw string) (string, error) {
+	return ValidateTargetURLForMode(raw, "")
+}
+
+// ValidateTargetURLForMode validates target_url, allowing repo:// and local:// schemes when taskMode is improve.
+func ValidateTargetURLForMode(raw, taskMode string) (string, error) {
 	if strings.ContainsAny(raw, "\r\n") {
 		return "", errors.New("target_url must be a valid http or https URL")
 	}
@@ -28,14 +84,37 @@ func ValidateTargetURL(raw string) (string, error) {
 		}
 	}
 	parsed, err := url.Parse(trimmed)
-	if err != nil || parsed.Host == "" || parsed.Hostname() == "" {
+	if err != nil {
 		return "", errors.New("target_url must be a valid http or https URL")
 	}
 	scheme := strings.ToLower(parsed.Scheme)
-	if scheme != "http" && scheme != "https" {
+	switch scheme {
+	case "http", "https":
+		if parsed.Host == "" || parsed.Hostname() == "" {
+			return "", errors.New("target_url must be a valid http or https URL")
+		}
+		return trimmed, nil
+	case "repo", "local":
+		if !strings.EqualFold(strings.TrimSpace(taskMode), hive.ModeImprove) {
+			return "", errors.New("target_url must be a valid http or https URL")
+		}
+		targetRef := strings.Trim(parsed.Host+parsed.Path, "/")
+		if targetRef == "" || strings.Contains(targetRef, "\\") || hasPathTraversalSegment(targetRef) {
+			return "", errors.New("target_url repo:// or local:// path is invalid")
+		}
+		return trimmed, nil
+	default:
 		return "", errors.New("target_url must be a valid http or https URL")
 	}
-	return trimmed, nil
+}
+
+func hasPathTraversalSegment(ref string) bool {
+	for _, seg := range strings.Split(ref, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
 }
 
 // CanonicalToolName resolves shorthand and agent-preferred MCP tool aliases to their canonical copatel_* names.
@@ -62,7 +141,7 @@ func CanonicalToolName(name string) string {
 		return "copatel_memory_record"
 	case "copatel_finish_check", "finish_check", "can_stop", "session_finish_check", "completion_gate":
 		return "copatel_finish_check"
-	case "copatel_hive_brainstorm", "hive_brainstorm", "brainstorm", "task_bar", "bar_brainstorm":
+	case "copatel_hive_brainstorm", "copatel_brainstorm", "hive_brainstorm", "brainstorm", "task_bar", "bar_brainstorm":
 		return "copatel_hive_brainstorm"
 	case "copatel_rci_propose", "rci_propose", "propose_upgrade", "rci_bundle":
 		return "copatel_rci_propose"
@@ -78,6 +157,64 @@ func CanonicalToolName(name string) string {
 		return strings.TrimSpace(name)
 	}
 }
+
+func unknownToolHint(raw string) string {
+	if best := suggestClosestTool(raw); best != "" {
+		return fmt.Sprintf("Did you mean %q? Call tools/list for all 16 canonical tools.", best)
+	}
+	return "Call tools/list to inspect all 16 canonical copatel_* tools."
+}
+
+func suggestClosestTool(raw string) string {
+	norm := strings.ToLower(strings.TrimSpace(raw))
+	if norm == "" || len(norm) > 64 {
+		return ""
+	}
+	stripped := strings.TrimPrefix(norm, "copatel_")
+	bestName := ""
+	bestDist := 999
+	for _, cand := range canonicalToolNames {
+		candSuffix := strings.TrimPrefix(cand, "copatel_")
+		d := min(editDistance(norm, cand), editDistance(stripped, candSuffix))
+		if d < bestDist {
+			bestDist = d
+			bestName = cand
+		}
+	}
+	limit := max(3, min(6, len(stripped)/2))
+	if bestDist <= limit {
+		return bestName
+	}
+	return ""
+}
+
+func editDistance(a, b string) int {
+	ra, rb := []rune(a), []rune(b)
+	if len(ra) == 0 {
+		return len(rb)
+	}
+	if len(rb) == 0 {
+		return len(ra)
+	}
+	prev := make([]int, len(rb)+1)
+	curr := make([]int, len(rb)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(ra); i++ {
+		curr[0] = i
+		for j := 1; j <= len(rb); j++ {
+			cost := 1
+			if ra[i-1] == rb[j-1] {
+				cost = 0
+			}
+			curr[j] = min(prev[j]+1, min(curr[j-1]+1, prev[j-1]+cost))
+		}
+		prev, curr = curr, prev
+	}
+	return prev[len(rb)]
+}
+
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {
 		if trimmed := strings.TrimSpace(v); trimmed != "" {
@@ -86,6 +223,194 @@ func firstNonEmpty(vals ...string) string {
 	}
 	return ""
 }
+
+func extractSlugAlias(rawArgs json.RawMessage) string {
+	var aux struct {
+		Slug        string `json:"slug"`
+		ProjectSlug string `json:"project_slug"`
+	}
+	_ = json.Unmarshal(rawArgs, &aux)
+	return firstNonEmpty(aux.ProjectSlug, aux.Slug)
+}
+
+func normalizePlanRequestAliases(rawArgs json.RawMessage, req *planner.PlanRequest) string {
+	var aux struct {
+		Slug        string `json:"slug"`
+		ProjectSlug string `json:"project_slug"`
+		Mode        string `json:"mode"`
+		TaskMode    string `json:"task_mode"`
+		Provider    string `json:"provider"`
+	}
+	_ = json.Unmarshal(rawArgs, &aux)
+	if strings.TrimSpace(req.Project) == "" {
+		req.Project = firstNonEmpty(aux.ProjectSlug, aux.Slug)
+	}
+	if rawMode := strings.ToLower(strings.TrimSpace(aux.Mode)); rawMode != "" {
+		if isKnownPolicyMode(rawMode) {
+			if strings.TrimSpace(string(req.PolicyMode)) == "" {
+				req.PolicyMode = bandit.PolicyMode(rawMode)
+			}
+			if strings.TrimSpace(aux.TaskMode) == "" && strings.EqualFold(strings.TrimSpace(req.TaskMode), rawMode) {
+				req.TaskMode = ""
+			}
+		}
+	}
+	return strings.TrimSpace(aux.Provider)
+}
+
+func isKnownPolicyMode(mode string) bool {
+	switch bandit.PolicyMode(mode) {
+	case bandit.PolicyThompsonWhittle, bandit.PolicyUCBEV, bandit.PolicyStaticLegacy:
+		return true
+	default:
+		return false
+	}
+}
+
+func inferHTTPMethodFromRaw(requestRaw string) string {
+	trimmed := strings.TrimSpace(requestRaw)
+	if trimmed == "" {
+		return ""
+	}
+	firstLine, _, _ := strings.Cut(trimmed, "\n")
+	firstLine = strings.TrimSpace(strings.TrimSuffix(firstLine, "\r"))
+	verb, rest, ok := strings.Cut(firstLine, " ")
+	if !ok || strings.TrimSpace(rest) == "" {
+		return ""
+	}
+	upper := strings.ToUpper(strings.TrimSpace(verb))
+	if slices.Contains(validHTTPMethods, upper) {
+		return upper
+	}
+	return ""
+}
+
+func normalizeValidateBundle(bundle *validator.EvidenceBundle, secondControlAlias string) []string {
+	if strings.TrimSpace(bundle.HTTPMethod) == "" {
+		bundle.HTTPMethod = inferHTTPMethodFromRaw(bundle.RequestRaw)
+	}
+	if strings.TrimSpace(bundle.SecondControlBody) == "" && strings.TrimSpace(secondControlAlias) != "" {
+		bundle.SecondControlBody = secondControlAlias
+	}
+	var warnings []string
+	if normLayer, w := validator.NormalizeLayer(bundle.Layer); normLayer != "" {
+		bundle.Layer = normLayer
+		if w != "" {
+			warnings = append(warnings, w)
+		}
+	} else if w != "" {
+		warnings = append(warnings, w)
+	}
+	if normMethod, w := validator.NormalizeMethod(bundle.Method); normMethod != "" {
+		bundle.Method = normMethod
+		if w != "" {
+			warnings = append(warnings, w)
+		}
+	} else if w != "" {
+		warnings = append(warnings, w)
+	}
+	return warnings
+}
+
+func mergeUniqueWarnings(existing, extra []string) []string {
+	if len(extra) == 0 {
+		return existing
+	}
+	out := make([]string, 0, len(existing)+len(extra))
+	for _, w := range extra {
+		if w != "" && !slices.Contains(out, w) {
+			out = append(out, w)
+		}
+	}
+	for _, w := range existing {
+		if w != "" && !slices.Contains(out, w) {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+func (s *Server) applyRuntimeRoleModels(req *planner.PlanRequest, httpReq *http.Request) {
+	if s == nil || s.cfg.Hive == nil || req == nil || !s.canAccessProject(httpReq) {
+		return
+	}
+	cfg, err := s.cfg.Hive.GetRuntimeConfig()
+	if err != nil || len(cfg.RoleModels) == 0 {
+		return
+	}
+	explicitRoutine := strings.TrimSpace(req.RoutineProfileID) != "" && !strings.EqualFold(strings.TrimSpace(req.RoutineProfileID), "auto")
+	explicitFlagship := strings.TrimSpace(req.FlagshipProfileID) != "" && !strings.EqualFold(strings.TrimSpace(req.FlagshipProfileID), "auto")
+
+	merged := make(map[string]string, len(cfg.RoleModels)+len(req.RoleModels))
+	for k, v := range cfg.RoleModels {
+		nk := strings.ToLower(strings.TrimSpace(k))
+		nv := strings.TrimSpace(v)
+		if nk == "" || nv == "" {
+			continue
+		}
+		if explicitRoutine && (nk == "wave1" || nk == hive.RoleScout || nk == hive.RoleForager || nk == hive.RoleGuard) {
+			continue
+		}
+		if explicitFlagship && (nk == "wave2" || nk == hive.RoleAlchemist || nk == hive.RoleCritic) {
+			continue
+		}
+		if nk == "default" && (explicitRoutine || explicitFlagship) {
+			if !explicitRoutine && merged["wave1"] == "" {
+				merged["wave1"] = nv
+			}
+			if !explicitFlagship && merged["wave2"] == "" {
+				merged["wave2"] = nv
+			}
+			continue
+		}
+		merged[nk] = nv
+	}
+	maps.Copy(merged, req.RoleModels)
+	if len(merged) > 0 {
+		req.RoleModels = merged
+	}
+}
+
+func resolveBudgetProvider(provider string) string {
+	trimmed := strings.TrimSpace(provider)
+	if trimmed == "" {
+		return "global"
+	}
+	return hive.NormalizeProvider(trimmed)
+}
+
+func (s *Server) enforceProviderHourlyBudget(provider string, estCostUSD float64) *toolResult {
+	if s == nil || s.cfg.Hive == nil {
+		return nil
+	}
+	prov := resolveBudgetProvider(provider)
+	chk, err := s.cfg.Hive.CheckProviderBudgetErr(prov, estCostUSD, time.Now().UTC())
+	if err == nil {
+		return nil
+	}
+	switch {
+	case errors.Is(err, hive.ErrEmergencyStopActive):
+		res := errToolDetailWithMeta(
+			apperr.New("EMERGENCY_STOP_ACTIVE", "global emergency stop is active", "Disable emergency_stop via PUT /api/v1/swarm/config or /swarm UI before continuing.", false),
+			map[string]any{"provider_budget": chk},
+		)
+		return &res
+	case errors.Is(err, hive.ErrProviderHourlyBudgetExceeded):
+		msg := fmt.Sprintf("provider %s hourly budget exceeded (retry after %ds)", chk.Provider, chk.RetryAfterSec)
+		res := errToolDetailWithMeta(
+			apperr.New("PROVIDER_HOURLY_BUDGET_EXCEEDED", msg, "Wait retry_after_sec seconds, switch provider, or raise provider_hourly_caps.", true),
+			map[string]any{"retry_after_sec": chk.RetryAfterSec, "provider_budget": chk},
+		)
+		return &res
+	default:
+		res := errToolDetailWithMeta(
+			apperr.New("RUNTIME_CONFIG_STORAGE_ERROR", "runtime config or provider budget ledger is unreadable", "Repair _global/swarm_config.json or _global/provider_budget.json.", false),
+			map[string]any{"provider_budget": chk},
+		)
+		return &res
+	}
+}
+
 func okTool(v any) toolResult {
 	pretty, _ := json.MarshalIndent(v, "", "  ")
 	return toolResult{
@@ -95,7 +420,14 @@ func okTool(v any) toolResult {
 }
 
 func errToolDetail(d apperr.Detail) toolResult {
+	return errToolDetailWithMeta(d, nil)
+}
+
+func errToolDetailWithMeta(d apperr.Detail, extra map[string]any) toolResult {
 	env := map[string]any{"error": d}
+	for k, v := range extra {
+		env[k] = v
+	}
 	pretty, _ := json.MarshalIndent(env, "", "  ")
 	return toolResult{
 		Content:           []toolContent{{Type: "text", Text: string(pretty)}},
@@ -103,168 +435,132 @@ func errToolDetail(d apperr.Detail) toolResult {
 		IsError:           true,
 	}
 }
+
 func toolDefinitions() []map[string]any {
 	defs := []map[string]any{
 		{
 			"name":        "copatel_plan",
-			"description": "Compute a 3-regime Adaptive Swarm Matrix plan (scarcity / balanced / abundance), optimal worker count, Wave-1/Wave-2 USD caps, and bidirectional Token <-> USD conversion. Tool alias: plan.",
+			"description": "Compute a 3-regime Adaptive Swarm Matrix plan (scarcity/balanced/abundance), worker count, Wave-1/Wave-2 caps, and Token<->USD conversion.",
+			"annotations": readOnlyAnnotations(),
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"target_url":          map[string]any{"type": "string", "description": "Target site or API URL (aliases: target, url)"},
-					"target":              map[string]any{"type": "string", "description": "Alias for target_url"},
-					"url":                 map[string]any{"type": "string", "description": "Alias for target_url"},
-					"project":             map[string]any{"type": "string", "description": "Optional explicit project key (alias: project_id)"},
-					"project_id":          map[string]any{"type": "string", "description": "Alias for project"},
-					"task_mode":           map[string]any{"type": "string", "enum": []string{"security", "improve"}, "description": "Task domain: security (default) or improve (engineering/refactoring; alias: mode)"},
-					"mode":                map[string]any{"type": "string", "description": "Alias for task_mode"},
-					"description":         map[string]any{"type": "string", "description": "Optional assessment focus (aliases: objective, goal)"},
-					"objective":           map[string]any{"type": "string", "description": "Alias for description"},
-					"goal":                map[string]any{"type": "string", "description": "Alias for description"},
-					"layers":              map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Subset of L1_WEB, L2_BACKEND, L3_INFRA, L4_SUPPLY_ACCESS"},
-					"budget_mode":         map[string]any{"type": "string", "enum": []string{"usd", "tokens"}, "description": "Primary budget input mode"},
-					"budget_usd":          map[string]any{"type": "number", "description": "Total USD budget cap (alias: budget)"},
-					"budget":              map[string]any{"type": "number", "description": "Alias for budget_usd"},
-					"token_budget":        map[string]any{"type": "integer", "description": "Total token cap (alias: tokens)"},
-					"tokens":              map[string]any{"type": "integer", "description": "Alias for token_budget"},
-					"max_workers":         map[string]any{"type": "integer", "description": "Maximum worker ceiling 1..64 (alias: workers)"},
-					"workers":             map[string]any{"type": "integer", "description": "Alias for max_workers"},
-					"enable_chains":       map[string]any{"type": "boolean", "description": "Reserve Wave-2 budget for cross-layer M3 chains (default true)"},
-					"early_stop_ev":       map[string]any{"type": "boolean", "description": "Enable Marginal-EV Early Stop (default true)"},
-					"routine_profile_id":  map[string]any{"type": "string", "description": "Routine worker model ID or 'auto'"},
-					"flagship_profile_id": map[string]any{"type": "string", "description": "Flagship orchestrator model ID or 'auto'"},
-					"policy_mode":         map[string]any{"type": "string", "enum": []string{"thompson_whittle", "ucb_ev", "static_legacy"}, "description": "Optional v3 Bandit allocation policy (alias: allocation_mode)"},
-					"allocation_mode":     map[string]any{"type": "string", "description": "Alias for policy_mode"},
+					"target_url":          map[string]any{"type": "string", "description": "Target URL"},
+					"project":             map[string]any{"type": "string", "description": "Project slug"},
+					"task_mode":           map[string]any{"type": "string", "enum": enumTaskModes, "description": "Task domain"},
+					"description":         map[string]any{"type": "string", "description": "Assessment focus"},
+					"layers":              map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": enumLayers}},
+					"budget_mode":         map[string]any{"type": "string", "enum": enumBudgetModes},
+					"budget_usd":          map[string]any{"type": "number", "description": "Total USD budget"},
+					"token_budget":        map[string]any{"type": "integer", "description": "Total token cap"},
+					"max_workers":         map[string]any{"type": "integer", "description": "Worker cap (1..64)"},
+					"enable_chains":       map[string]any{"type": "boolean", "description": "Reserve Wave-2 chain budget"},
+					"early_stop_ev":       map[string]any{"type": "boolean", "description": "Enable marginal-EV stop"},
+					"routine_profile_id":  map[string]any{"type": "string", "description": "Routine model ID or auto"},
+					"flagship_profile_id": map[string]any{"type": "string", "description": "Flagship model ID or auto"},
+					"role_models":         map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "Per-role model overrides"},
+					"policy_mode":         map[string]any{"type": "string", "enum": enumPolicyModes, "description": "Bandit allocation policy"},
 				},
 			},
 		},
 		{
 			"name":        "copatel_validate",
-			"description": "Independently validate raw HTTP request/response evidence for concrete exploitation proof and calibrate Expected Value (EV) against 3-tier asset criticality (0% FP, Goodhart 1.00x). Automatically seals a cryptographic cpr1 ProofReceipt when a project or session is attached. Tool alias: validate.",
+			"description": "Validate raw HTTP request/response evidence for concrete exploitation proof, calibrate EV, and seal a cpr1 ProofReceipt.",
+			"annotations": statefulAnnotations(),
 			"inputSchema": map[string]any{
-				"type": "object",
+				"type":     "object",
+				"required": []string{"target_url", "status_code", "request_raw", "response_body"},
 				"properties": map[string]any{
-					"target_url":       map[string]any{"type": "string", "description": "Target URL (aliases: target, url)"},
-					"target":           map[string]any{"type": "string", "description": "Alias for target_url"},
-					"url":              map[string]any{"type": "string", "description": "Alias for target_url"},
-					"project_slug":     map[string]any{"type": "string", "description": "Optional project slug for per-project cpr1 ProofReceipt sealing (aliases: project, project_id)"},
-					"project":          map[string]any{"type": "string", "description": "Alias for project_slug"},
-					"project_id":       map[string]any{"type": "string", "description": "Alias for project_slug"},
-					"session_id":       map[string]any{"type": "string", "description": "Optional active session ID to seal ProofReceipt and update Bandit posteriors (alias: id)"},
-					"id":               map[string]any{"type": "string", "description": "Alias for session_id"},
-					"layer":            map[string]any{"type": "string", "description": "L1_WEB | L2_BACKEND | L3_INFRA | L4_SUPPLY_ACCESS"},
-					"method":           map[string]any{"type": "string", "description": "M1_KNOWN_SIG | M2_CONFIG_ENUM | M3_LOGIC_CHAIN"},
-					"asset_tier":       map[string]any{"type": "string", "description": "Optional explicit A1_LOW | A2_MED | A3_CRITICAL"},
-					"http_method":      map[string]any{"type": "string", "description": "HTTP verb, e.g. GET or POST (alias: verb)"},
-					"verb":             map[string]any{"type": "string", "description": "Alias for http_method"},
-					"status_code":      map[string]any{"type": "integer", "description": "HTTP status code (alias: status)"},
-					"status":           map[string]any{"type": "integer", "description": "Alias for status_code"},
-					"request_raw":      map[string]any{"type": "string", "description": "Raw HTTP request (alias: request)"},
-					"request":          map[string]any{"type": "string", "description": "Alias for request_raw"},
-					"response_body":    map[string]any{"type": "string", "description": "Raw HTTP response body (aliases: response, body)"},
-					"response":         map[string]any{"type": "string", "description": "Alias for response_body"},
-					"body":             map[string]any{"type": "string", "description": "Alias for response_body"},
-					"response_headers": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
-					"baseline": map[string]any{
-						"type":        "object",
-						"description": "Optional differential baseline sample (401/403 unauth or cross-principal 200) for BOLA/IDOR and state-mutation verification",
-						"properties": map[string]any{
-							"status_code":   map[string]any{"type": "integer"},
-							"response_body": map[string]any{"type": "string"},
-							"principal_id":  map[string]any{"type": "string"},
-						},
-					},
-					"claimed_loss_usd": map[string]any{"type": "number"},
-					"chain_depth":      map[string]any{"type": "integer"},
+					"target_url":          map[string]any{"type": "string"},
+					"project_slug":        map[string]any{"type": "string", "description": "Project slug for cpr1 receipt sealing"},
+					"session_id":          map[string]any{"type": "string", "description": "Active session ID"},
+					"layer":               map[string]any{"type": "string", "enum": enumLayers},
+					"method":              map[string]any{"type": "string", "enum": enumMethods},
+					"asset_tier":          map[string]any{"type": "string", "enum": enumAssetTiers},
+					"http_method":         map[string]any{"type": "string", "description": "HTTP verb (inferred from request_raw if omitted)"},
+					"status_code":         map[string]any{"type": "integer"},
+					"request_raw":         map[string]any{"type": "string"},
+					"response_body":       map[string]any{"type": "string"},
+					"response_headers":    map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
+					"baseline":            map[string]any{"type": "object", "properties": map[string]any{"status_code": map[string]any{"type": "integer"}, "response_body": map[string]any{"type": "string"}, "principal_id": map[string]any{"type": "string"}}},
+					"second_control_body": map[string]any{"type": "string", "description": "Second control body for dynamic-field differential masking"},
+					"claimed_loss_usd":    map[string]any{"type": "number"},
+					"chain_depth":         map[string]any{"type": "integer"},
 				},
 			},
 		},
 		{
 			"name":        "copatel_session_start",
-			"description": "Create a stateful Wave-1/Wave-2 & M3 Circuit Breaker guard session (and dispatch to ARTEX if bridged). Tool aliases: session_start, start_session. Accepts target_url (or target / url) and description (or objective / goal).",
+			"description": "Start a stateful Wave-1/Wave-2 guard session (hydrating project memory and checking provider $/hr caps; auto-resumes when restore_token is alive).",
+			"annotations": statefulAnnotations(),
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"target_url":          map[string]any{"type": "string", "description": "Required target URL (aliases: target, url)"},
-					"target":              map[string]any{"type": "string", "description": "Alias for target_url"},
-					"url":                 map[string]any{"type": "string", "description": "Alias for target_url"},
-					"project":             map[string]any{"type": "string", "description": "Optional explicit project key (alias: project_id)"},
-					"project_id":          map[string]any{"type": "string", "description": "Alias for project"},
-					"exploration_id":      map[string]any{"type": "string", "description": "Optional exploration ID bound to restore_token for warm session resumption (alias: exploration)"},
-					"exploration":         map[string]any{"type": "string", "description": "Alias for exploration_id"},
-					"restore_token":       map[string]any{"type": "string", "description": "Optional short-lived restore_token (crt1.*); when alive, resumes warm exploration context FIRST before starting fresh (alias: resume_token)"},
-					"resume_token":        map[string]any{"type": "string", "description": "Alias for restore_token"},
-					"task_mode":           map[string]any{"type": "string", "enum": []string{"security", "improve"}, "description": "Task domain: security (default) or improve (engineering/refactoring; alias: mode)"},
-					"mode":                map[string]any{"type": "string", "description": "Alias for task_mode"},
+					"target_url":          map[string]any{"type": "string", "description": "Target URL (http/https; repo:// or local:// in improve mode)"},
+					"project":             map[string]any{"type": "string"},
+					"exploration_id":      map[string]any{"type": "string"},
+					"restore_token":       map[string]any{"type": "string", "description": "Optional crt1.* token to resume warm context first"},
+					"task_mode":           map[string]any{"type": "string", "enum": enumTaskModes},
 					"name":                map[string]any{"type": "string"},
-					"description":         map[string]any{"type": "string", "description": "Task objective or focus (aliases: objective, goal)"},
-					"objective":           map[string]any{"type": "string", "description": "Alias for description"},
-					"goal":                map[string]any{"type": "string", "description": "Alias for description"},
-					"fallback_local":      map[string]any{"type": "boolean", "description": "When true, fall back to a local guard session if bridged ARTEX is unreachable"},
-					"budget_mode":         map[string]any{"type": "string", "enum": []string{"usd", "tokens"}},
-					"budget_usd":          map[string]any{"type": "number", "description": "Total USD budget (alias: budget)"},
-					"budget":              map[string]any{"type": "number", "description": "Alias for budget_usd"},
-					"token_budget":        map[string]any{"type": "integer", "description": "Total token cap (alias: tokens)"},
-					"tokens":              map[string]any{"type": "integer", "description": "Alias for token_budget"},
-					"max_workers":         map[string]any{"type": "integer", "description": "Max worker ceiling (alias: workers)"},
-					"workers":             map[string]any{"type": "integer", "description": "Alias for max_workers"},
-					"layers":              map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"description":         map[string]any{"type": "string"},
+					"fallback_local":      map[string]any{"type": "boolean"},
+					"budget_mode":         map[string]any{"type": "string", "enum": enumBudgetModes},
+					"budget_usd":          map[string]any{"type": "number"},
+					"token_budget":        map[string]any{"type": "integer"},
+					"max_workers":         map[string]any{"type": "integer"},
+					"layers":              map[string]any{"type": "array", "items": map[string]any{"type": "string", "enum": enumLayers}},
 					"enable_chains":       map[string]any{"type": "boolean"},
 					"early_stop_ev":       map[string]any{"type": "boolean"},
 					"routine_profile_id":  map[string]any{"type": "string"},
 					"flagship_profile_id": map[string]any{"type": "string"},
-					"policy_mode":         map[string]any{"type": "string", "enum": []string{"thompson_whittle", "ucb_ev", "static_legacy"}, "description": "Optional v3 Bandit allocation policy (alias: allocation_mode)"},
-					"allocation_mode":     map[string]any{"type": "string", "description": "Alias for policy_mode"},
+					"role_models":         map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
+					"policy_mode":         map[string]any{"type": "string", "enum": enumPolicyModes},
+					"provider":            map[string]any{"type": "string", "enum": enumProviders, "description": "Provider key for $/hr stop-cock check (default global)"},
 				},
 			},
 		},
 		{
 			"name":        "copatel_session_authorize",
-			"description": "Authorize a candidate worker probe against Wave-1/Wave-2 caps, Marginal-EV floor, and sticky M3 logic-chain circuit breaker. Tool aliases: session_authorize, authorize_probe.",
+			"description": "Authorize a worker probe against Wave-1/Wave-2 caps, marginal-EV floor, M3 circuit breaker, and provider $/hr stop-cock.",
+			"annotations": statefulAnnotations(),
 			"inputSchema": map[string]any{
-				"type": "object",
+				"type":     "object",
+				"required": []string{"session_id"},
 				"properties": map[string]any{
-					"session_id":       map[string]any{"type": "string", "description": "Required session ID (aliases: id, session)"},
-					"id":               map[string]any{"type": "string", "description": "Alias for session_id"},
-					"session":          map[string]any{"type": "string", "description": "Alias for session_id"},
-					"wave":             map[string]any{"type": "integer", "description": "1 (surface) or 2 (cross-layer chain)"},
-					"layer":            map[string]any{"type": "string", "description": "Optional target layer (L1_WEB | L2_BACKEND | L3_INFRA | L4_SUPPLY_ACCESS) for bandit arm routing"},
-					"method":           map[string]any{"type": "string"},
-					"asset_tier":       map[string]any{"type": "string"},
-					"chain_depth":      map[string]any{"type": "integer", "description": "Optional cross-layer exploit chain hop depth"},
-					"chain_delta_ev":   map[string]any{"type": "number", "description": "Optional incremental chain expected value in USD"},
-					"branch_key":       map[string]any{"type": "string", "description": "Logic-chain branch or CHAIN-xxx/LEAD-xxx identifier (aliases: branch, target_id)"},
-					"branch":           map[string]any{"type": "string", "description": "Alias for branch_key"},
-					"target_id":        map[string]any{"type": "string", "description": "Optional CHAIN-xxx or LEAD-xxx target identifier"},
-					"endpoint":         map[string]any{"type": "string", "description": "Optional candidate route path for memory/RCI modulation (aliases: route, path)"},
-					"route":            map[string]any{"type": "string", "description": "Alias for endpoint"},
-					"path":             map[string]any{"type": "string", "description": "Alias for endpoint"},
-					"cost_usd":         map[string]any{"type": "number", "description": "Estimated step USD cost (alias: cost)"},
-					"cost":             map[string]any{"type": "number", "description": "Alias for cost_usd"},
-					"estimated_ev_usd": map[string]any{"type": "number", "description": "Estimated Expected Value in USD (aliases: estimated_ev, ev)"},
-					"estimated_ev":     map[string]any{"type": "number", "description": "Alias for estimated_ev_usd"},
-					"ev":               map[string]any{"type": "number", "description": "Alias for estimated_ev_usd"},
+					"session_id":       map[string]any{"type": "string"},
+					"wave":             map[string]any{"type": "integer", "enum": []int{1, 2}},
+					"layer":            map[string]any{"type": "string", "enum": enumLayers},
+					"method":           map[string]any{"type": "string", "enum": enumMethods},
+					"asset_tier":       map[string]any{"type": "string", "enum": enumAssetTiers},
+					"chain_depth":      map[string]any{"type": "integer"},
+					"chain_delta_ev":   map[string]any{"type": "number"},
+					"branch_key":       map[string]any{"type": "string"},
+					"endpoint":         map[string]any{"type": "string"},
+					"cost_usd":         map[string]any{"type": "number"},
+					"estimated_ev_usd": map[string]any{"type": "number"},
 					"tokens":           map[string]any{"type": "integer"},
 					"made_progress":    map[string]any{"type": "boolean"},
 					"hypothesis":       map[string]any{"type": "string"},
+					"provider":         map[string]any{"type": "string", "enum": enumProviders, "description": "Provider key for $/hr spend tracking (default global)"},
 				},
 			},
 		},
 		{
 			"name":        "copatel_session_status",
-			"description": "Inspect live Wave-1/Wave-2 spend, remaining budget, active branches, HITL escalations, and non-blocking ARTEX bridge status for a guard session. Tool aliases: session_status, get_session_status.",
+			"description": "Inspect live Wave-1/Wave-2 spend, remaining budget, active branches, HITL tickets, and ARTEX bridge status.",
+			"annotations": readOnlyAnnotations(),
 			"inputSchema": map[string]any{
-				"type": "object",
+				"type":     "object",
+				"required": []string{"session_id"},
 				"properties": map[string]any{
-					"session_id": map[string]any{"type": "string", "description": "Required session ID (aliases: id, session)"},
-					"id":         map[string]any{"type": "string", "description": "Alias for session_id"},
-					"session":    map[string]any{"type": "string", "description": "Alias for session_id"},
+					"session_id": map[string]any{"type": "string"},
 				},
 			},
 		},
 		{
 			"name":        "copatel_profiles",
-			"description": "List available LLM profiles and blended per-1M token USD pricing. Tool alias: profiles.",
+			"description": "List available LLM profiles and blended per-1M token USD pricing.",
+			"annotations": readOnlyAnnotations(),
 			"inputSchema": map[string]any{
 				"type":       "object",
 				"properties": map[string]any{},
@@ -272,152 +568,128 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "copatel_project_context",
-			"description": "Load persistent per-target project memory (<projects_dir>/<slug>/) so newly spawned agents inherit known routes, low/medium findings, synthesized critical chain candidates, sibling leads, and bee/ant colony roles. Tool aliases: project_context, memory_load.",
+			"description": "Load persistent project memory, known routes, findings, synthesized chains, sibling leads, graph summary, and colony roles.",
+			"annotations": readOnlyAnnotations(),
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"target_url": map[string]any{"type": "string", "description": "Target URL (aliases: target, url)"},
-					"target":     map[string]any{"type": "string", "description": "Alias for target_url"},
-					"url":        map[string]any{"type": "string", "description": "Alias for target_url"},
-					"project":    map[string]any{"type": "string", "description": "Optional explicit project key (alias: project_id)"},
-					"project_id": map[string]any{"type": "string", "description": "Alias for project"},
-					"session_id": map[string]any{"type": "string", "description": "Optional active session ID (alias: id)"},
-					"id":         map[string]any{"type": "string", "description": "Alias for session_id"},
-					"task_mode":  map[string]any{"type": "string", "enum": []string{"security", "improve"}, "description": "Optional task mode (alias: mode)"},
-					"mode":       map[string]any{"type": "string", "description": "Alias for task_mode"},
-					"workers":    map[string]any{"type": "integer", "description": "Swarm worker count for colony role assignment (default 10)"},
+					"target_url": map[string]any{"type": "string"},
+					"project":    map[string]any{"type": "string"},
+					"session_id": map[string]any{"type": "string"},
+					"task_mode":  map[string]any{"type": "string", "enum": enumTaskModes},
+					"workers":    map[string]any{"type": "integer"},
 				},
 			},
 		},
 		{
 			"name":        "copatel_memory_record",
-			"description": "Record a discovered route or low/medium/high/critical finding into persistent project memory, automatically synthesizing medium->critical chain candidates and sibling endpoint leads (or resolve an investigated lead/chain via resolve_id). Tool aliases: memory_record, record_finding.",
+			"description": "Record a discovered route or finding into persistent project memory, synthesize chains/leads, or resolve a lead/chain via resolve_id.",
+			"annotations": statefulAnnotations(),
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"target_url": map[string]any{"type": "string", "description": "Target URL (aliases: target, url)"},
-					"target":     map[string]any{"type": "string", "description": "Alias for target_url"},
-					"url":        map[string]any{"type": "string", "description": "Alias for target_url"},
-					"project":    map[string]any{"type": "string", "description": "Optional project key (alias: project_id)"},
-					"project_id": map[string]any{"type": "string", "description": "Alias for project"},
-					"session_id": map[string]any{"type": "string", "description": "Optional active session ID (alias: id)"},
-					"id":         map[string]any{"type": "string", "description": "Alias for session_id"},
-					"task_mode":  map[string]any{"type": "string", "enum": []string{"security", "improve"}, "description": "Optional task mode (alias: mode)"},
-					"mode":       map[string]any{"type": "string", "description": "Alias for task_mode"},
-					"endpoint":   map[string]any{"type": "string", "description": "Discovered HTTP route or source-code path, e.g. /api/v1/users/export or /internal/hive/hive.go (aliases: route, path)"},
-					"route":      map[string]any{"type": "string", "description": "Alias for endpoint"},
-					"path":       map[string]any{"type": "string", "description": "Alias for endpoint"},
-					"severity":   map[string]any{"type": "string", "description": "info | low | medium | high | critical"},
-					"category":   map[string]any{"type": "string", "description": "Signal primitive (e.g. config_exposure, idor_read, auth_weakness, webhook_callback, ssrf_primitive, token_leak, state_mutation)"},
-					"layer":      map[string]any{"type": "string", "description": "L1_WEB | L2_BACKEND | L3_INFRA | L4_SUPPLY_ACCESS"},
-					"summary":    map[string]any{"type": "string", "description": "Concise factual observation (alias: title)"},
-					"title":      map[string]any{"type": "string", "description": "Alias for summary"},
-					"agent_id":   map[string]any{"type": "string", "description": "Contributing agent ID"},
-					"verified":   map[string]any{"type": "boolean", "description": "True if validated via copatel_validate"},
-					"resolve_id": map[string]any{"type": "string", "description": "CHAIN-xxx or LEAD-xxx ID to mark resolved after investigation"},
+					"target_url": map[string]any{"type": "string"},
+					"project":    map[string]any{"type": "string"},
+					"session_id": map[string]any{"type": "string"},
+					"task_mode":  map[string]any{"type": "string", "enum": enumTaskModes},
+					"endpoint":   map[string]any{"type": "string"},
+					"severity":   map[string]any{"type": "string", "enum": enumSeverities},
+					"category":   map[string]any{"type": "string"},
+					"layer":      map[string]any{"type": "string", "enum": enumLayers},
+					"summary":    map[string]any{"type": "string"},
+					"agent_id":   map[string]any{"type": "string"},
+					"verified":   map[string]any{"type": "boolean"},
+					"resolve_id": map[string]any{"type": "string"},
 					"resolution": map[string]any{"type": "string", "enum": []string{"verified", "ruled_out"}},
 				},
 			},
 		},
 		{
 			"name":        "copatel_finish_check",
-			"description": "Mandatory anti-premature-stop gate: verifies whether an agent/swarm can conclude or must continue expanding accumulated medium findings, synthesized critical chains, and sibling endpoint leads while budget remains. Tool aliases: finish_check, can_stop.",
+			"description": "Anti-premature-stop gate verifying whether the swarm can conclude or must expand pending chains, mediums, and sibling leads.",
+			"annotations": readOnlyAnnotations(),
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"session_id": map[string]any{"type": "string", "description": "Active guard session ID (alias: id)"},
-					"id":         map[string]any{"type": "string", "description": "Alias for session_id"},
-					"target_url": map[string]any{"type": "string", "description": "Target URL (aliases: target, url)"},
-					"target":     map[string]any{"type": "string", "description": "Alias for target_url"},
-					"url":        map[string]any{"type": "string", "description": "Alias for target_url"},
-					"project":    map[string]any{"type": "string", "description": "Optional project key (alias: project_id)"},
-					"project_id": map[string]any{"type": "string", "description": "Alias for project"},
+					"session_id": map[string]any{"type": "string"},
+					"target_url": map[string]any{"type": "string"},
+					"project":    map[string]any{"type": "string"},
 				},
 			},
 		},
 		{
 			"name":        "copatel_hive_brainstorm",
-			"description": "Turn-based multi-agent 'Bar Brainstorm' & Bee/Ant Colony board (scout, forager, alchemist, critic, guard). Agents propose hypotheses round-robin without interrupting, deposit pheromone votes/challenges, and converge on a shared swarm task plan. Tool aliases: hive_brainstorm, brainstorm, task_bar.",
+			"description": "Turn-based colony brainstorm board: open tables, propose hypotheses round-robin, vote/challenge, and converge into tasks.",
+			"annotations": statefulAnnotations(),
 			"inputSchema": map[string]any{
-				"type": "object",
+				"type":     "object",
+				"required": []string{"action"},
 				"properties": map[string]any{
-					"action":           map[string]any{"type": "string", "enum": []string{"open", "propose", "vote", "support", "endorse", "challenge", "converge", "status"}, "description": "Brainstorm operation"},
-					"target_url":       map[string]any{"type": "string", "description": "Target URL (aliases: target, url)"},
-					"target":           map[string]any{"type": "string", "description": "Alias for target_url"},
-					"url":              map[string]any{"type": "string", "description": "Alias for target_url"},
-					"project":          map[string]any{"type": "string", "description": "Optional project key (alias: project_id)"},
-					"project_id":       map[string]any{"type": "string", "description": "Alias for project"},
-					"session_id":       map[string]any{"type": "string", "description": "Optional guard session ID (alias: id)"},
-					"id":               map[string]any{"type": "string", "description": "Alias for session_id"},
-					"task_mode":        map[string]any{"type": "string", "enum": []string{"security", "improve"}, "description": "Optional task mode (alias: mode)"},
-					"mode":             map[string]any{"type": "string", "description": "Alias for task_mode"},
-					"bar_id":           map[string]any{"type": "string", "description": "Brainstorm session ID (defaults to latest active bar)"},
-					"topic":            map[string]any{"type": "string", "description": "Problem or objective for the swarm bar table (for action=open)"},
-					"shared_task":      map[string]any{"type": "boolean", "description": "True when the entire swarm collaborates on one unified task"},
-					"participants":     map[string]any{"type": "integer", "description": "Number of colony seats at the bar (default 10, max 64)"},
-					"advance_round":    map[string]any{"type": "boolean", "description": "Start a new speaking round"},
-					"agent_id":         map[string]any{"type": "string", "description": "Speaking or voting agent identifier"},
-					"role":             map[string]any{"type": "string", "description": "scout | forager | alchemist | critic | guard"},
-					"hypothesis":       map[string]any{"type": "string", "description": "Proposed chain or investigation plan (alias: proposal)"},
-					"proposal":         map[string]any{"type": "string", "description": "Alias for hypothesis"},
-					"finding_ids":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Supporting finding IDs (e.g. [\"F-001\", \"F-002\"])"},
-					"confidence":       map[string]any{"type": "number", "description": "0.1 .. 1.0"},
-					"estimated_ev_usd": map[string]any{"type": "number", "description": "Estimated Expected Value in USD (alias: ev)"},
-					"ev":               map[string]any{"type": "number", "description": "Alias for estimated_ev_usd"},
-					"proposal_id":      map[string]any{"type": "string", "description": "Target proposal ID for action=vote (e.g. P-01)"},
+					"action":           map[string]any{"type": "string", "enum": []string{"open", "propose", "vote", "support", "endorse", "challenge", "converge", "status"}},
+					"target_url":       map[string]any{"type": "string"},
+					"project":          map[string]any{"type": "string"},
+					"session_id":       map[string]any{"type": "string"},
+					"task_mode":        map[string]any{"type": "string", "enum": enumTaskModes},
+					"bar_id":           map[string]any{"type": "string"},
+					"topic":            map[string]any{"type": "string"},
+					"shared_task":      map[string]any{"type": "boolean"},
+					"participants":     map[string]any{"type": "integer"},
+					"advance_round":    map[string]any{"type": "boolean"},
+					"agent_id":         map[string]any{"type": "string"},
+					"role":             map[string]any{"type": "string", "enum": enumRoles},
+					"hypothesis":       map[string]any{"type": "string"},
+					"finding_ids":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"confidence":       map[string]any{"type": "number"},
+					"estimated_ev_usd": map[string]any{"type": "number"},
+					"proposal_id":      map[string]any{"type": "string"},
 					"verdict":          map[string]any{"type": "string", "enum": []string{"support", "challenge"}},
-					"note":             map[string]any{"type": "string", "description": "Brief rationale for vote or critic challenge"},
+					"note":             map[string]any{"type": "string"},
 				},
 			},
 		},
 		{
 			"name":        "copatel_rci_propose",
-			"description": "Export an anonymized, materiality-gated RCI² upstream upgrade bundle for ProximaCA/artex-copatelonline when high-leverage engineering improvements are synthesized. Always requires explicit human operator approval before publishing. Tool aliases: rci_propose, propose_upgrade.",
+			"description": "Export an anonymized, materiality-gated RCI2 upstream upgrade bundle requiring human approval before publishing.",
+			"annotations": readOnlyAnnotations(),
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"session_id": map[string]any{"type": "string", "description": "Active guard session ID (alias: id)"},
-					"id":         map[string]any{"type": "string", "description": "Alias for session_id"},
-					"target_url": map[string]any{"type": "string", "description": "Target or repository URL (aliases: target, url)"},
-					"target":     map[string]any{"type": "string", "description": "Alias for target_url"},
-					"url":        map[string]any{"type": "string", "description": "Alias for target_url"},
-					"project":    map[string]any{"type": "string", "description": "Optional project key (alias: project_id)"},
-					"project_id": map[string]any{"type": "string", "description": "Alias for project"},
+					"session_id": map[string]any{"type": "string"},
+					"target_url": map[string]any{"type": "string"},
+					"project":    map[string]any{"type": "string"},
 				},
 			},
 		},
 		{
 			"name":        "copatel_rci_cycle",
-			"description": "Closed-loop Recursive Criticism & Improvement (RCI) engine for the vulnerability-discovery harness. Diagnoses 6 harness bottlenecks (Wave-1 noise, chain backlog, sibling starvation, proof fidelity, M3 circuit friction, consensus drift), evolves adaptive HarnessPolicy EV/gate/M3 parameters, and feeds them directly into copatel_session_authorize. Tool aliases: rci_cycle, rci_harness, rci_diagnose.",
+			"description": "Closed-loop RCI engine diagnosing harness bottlenecks and evolving adaptive HarnessPolicy parameters.",
+			"annotations": statefulAnnotations(),
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"action":          map[string]any{"type": "string", "enum": []string{"cycle", "diagnose", "status", "reset"}, "description": "RCI operation (default: cycle)"},
-					"session_id":      map[string]any{"type": "string", "description": "Active guard session ID (alias: id)"},
-					"id":              map[string]any{"type": "string", "description": "Alias for session_id"},
-					"target_url":      map[string]any{"type": "string", "description": "Target URL (aliases: target, url)"},
-					"target":          map[string]any{"type": "string", "description": "Alias for target_url"},
-					"url":             map[string]any{"type": "string", "description": "Alias for target_url"},
-					"project":         map[string]any{"type": "string", "description": "Optional project key (alias: project_id)"},
-					"project_id":      map[string]any{"type": "string", "description": "Alias for project"},
-					"auto_brainstorm": map[string]any{"type": "boolean", "description": "When true, posts the RCI hypothesis to the colony brainstorm board"},
-					"export_rci2":     map[string]any{"type": "boolean", "description": "When true, attaches an anonymized RCI² bundle preview"},
+					"action":          map[string]any{"type": "string", "enum": []string{"cycle", "diagnose", "status", "reset"}},
+					"session_id":      map[string]any{"type": "string"},
+					"target_url":      map[string]any{"type": "string"},
+					"project":         map[string]any{"type": "string"},
+					"auto_brainstorm": map[string]any{"type": "boolean"},
+					"export_rci2":     map[string]any{"type": "boolean"},
 				},
 			},
 		},
 		{
 			"name":        "copatel_lesson_record",
-			"description": "Global self-healing agent cheat-sheet (_global/lessons.json + LESSONS.md). Record or list privacy-scrubbed tool-call, retry, auth, and network gotchas so every newly spawned agent succeeds on the first try without burning tokens. Tool aliases: lesson_record, record_lesson, cheatsheet, gotcha, agent_lessons, lessons.",
+			"description": "Record or list privacy-scrubbed global agent lessons (_global/lessons.json) so new agents avoid repeated tool-call mistakes.",
+			"annotations": statefulAnnotations(),
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"action":        map[string]any{"type": "string", "enum": []string{"record", "list"}, "description": "record (default when mistake/fix provided) or list"},
-					"scope":         map[string]any{"type": "string", "enum": []string{"tool_call", "network", "auth", "workflow", "harness"}, "description": "Lesson category (aliases: category, kind)"},
-					"tool":          map[string]any{"type": "string", "description": "Affected tool or CLI command name"},
-					"error_code":    map[string]any{"type": "string", "description": "Optional error code (alias: code)"},
-					"mistake":       map[string]any{"type": "string", "description": "What went wrong or triggered retries (aliases: error, problem, issue)"},
-					"correct_usage": map[string]any{"type": "string", "description": "Concise one-line fix for future agents (aliases: fix, hint, usage)"},
-					"agent_id":      map[string]any{"type": "string", "description": "Optional reporting agent identifier"},
+					"action":        map[string]any{"type": "string", "enum": []string{"record", "list"}},
+					"scope":         map[string]any{"type": "string", "enum": []string{"tool_call", "network", "auth", "workflow", "harness"}},
+					"tool":          map[string]any{"type": "string"},
+					"error_code":    map[string]any{"type": "string"},
+					"mistake":       map[string]any{"type": "string"},
+					"correct_usage": map[string]any{"type": "string"},
+					"agent_id":      map[string]any{"type": "string"},
 				},
 			},
 		},
@@ -450,6 +722,7 @@ type mcpAuthorizeArgs struct {
 	Tokens       int64    `json:"tokens"`
 	MadeProgress bool     `json:"made_progress"`
 	Hypothesis   string   `json:"hypothesis"`
+	Provider     string   `json:"provider"`
 }
 
 func (a mcpAuthorizeArgs) resolvedSessionID() string {
@@ -498,5 +771,30 @@ func isValidPolicyModeArg(mode bandit.PolicyMode) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+type mcpBrainstormResponse struct {
+	hive.BarSession
+	ProposalID string `json:"proposal_id,omitempty"`
+}
+
+func buildBrainstormResponse(bar hive.BarSession, in hive.BrainstormInput) mcpBrainstormResponse {
+	if bar.BarID == "" {
+		bar.BarID = bar.ID
+	}
+	if !strings.EqualFold(strings.TrimSpace(in.Action), "open") {
+		bar.Seats = nil
+	}
+	propID := firstNonEmpty(bar.LastProposalID, in.ProposalID)
+	if propID == "" && bar.Consensus != nil {
+		propID = bar.Consensus.WinningProposalID
+	}
+	if propID == "" && len(bar.Proposals) > 0 {
+		propID = bar.Proposals[len(bar.Proposals)-1].ID
+	}
+	return mcpBrainstormResponse{
+		BarSession: bar,
+		ProposalID: propID,
 	}
 }

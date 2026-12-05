@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>COPATEL SWARM HQ — v3.0 Cinema</title>
+  <title>COPATEL SWARM HQ — v4.0 Cinema</title>
   <link rel="stylesheet" href="/swarm/assets/swarm.css">
 </head>
 <body>
@@ -12,8 +12,12 @@
       <span class="brand-mark" aria-hidden="true"></span>
       <div>
         <h1 class="brand-title">COPATEL SWARM HQ</h1>
-        <div class="brand-sub">v3.0 CINEMA · BANDIT · HYPERGRAPH · cpr1 MERKLE VAULT</div>
+        <div class="brand-sub">v4.0 CINEMA · BANDIT · HYPERGRAPH · cpr2 WIRE VAULT · $/HR GUARD</div>
       </div>
+      <nav class="nav-links" aria-label="Copatel Surfaces">
+        <a href="/" class="nav-link">Matrix /</a>
+        <a href="/stats" class="nav-link">Stats</a>
+      </nav>
     </div>
 
     <div class="controls-group">
@@ -29,6 +33,7 @@
     </div>
 
     <div class="export-group">
+      <button id="btn-emergency-stop" type="button" class="btn btn-estop">E-STOP: OFF</button>
       <button id="btn-record-webm" type="button" class="btn btn-cinema">Record 15s WebM</button>
       <button id="btn-export-png" type="button" class="btn btn-emerald">Proof Card PNG</button>
     </div>
@@ -38,7 +43,7 @@
     <article class="hud-card">
       <div class="hud-label">ACTIVE REGIME</div>
       <div id="hud-regime" class="hud-value accent-cyan">thompson_whittle</div>
-      <div id="hud-regime-sub" class="hud-sub">Adaptive Discounted Bandit</div>
+      <div id="hud-regime-sub" class="hud-sub">Adaptive EB + Lookahead</div>
     </article>
     <article class="hud-card">
       <div class="hud-label">SPEND / CAP</div>
@@ -57,14 +62,24 @@
     </article>
     <article class="hud-card">
       <div class="hud-label">PROOFS SEALED</div>
-      <div id="hud-proofs" class="hud-value accent-emerald">3 cpr1</div>
+      <div id="hud-proofs" class="hud-value accent-emerald">3 cpr2</div>
       <div id="hud-proofs-sub" class="hud-sub">Ed25519 + RFC 6962</div>
     </article>
     <article class="hud-card">
       <div class="hud-label">MESH FLEET</div>
-      <div id="hud-mesh" class="hud-value">4 nodes</div>
+      <div id="hud-mesh" class="hud-value">5 nodes</div>
       <div id="hud-mesh-sub" class="hud-sub">0 SSE frames</div>
     </article>
+  </section>
+
+  <section class="panel sparkline-panel" aria-label="Live Cost vs Verified EV Sparkline">
+    <div class="sparkline-header">
+      <span class="sub-heading">LIVE COST-VS-EV TRAJECTORY &amp; SHADOW PRICE λ_t</span>
+      <span id="sparkline-meta" class="panel-meta">EV $19,500 vs Cost $2.40 · 0.0% FP</span>
+    </div>
+    <div class="canvas-wrap sparkline-wrap">
+      <canvas id="sparkline-canvas" width="1200" height="68"></canvas>
+    </div>
   </section>
 
   <main class="cinema-stage">
@@ -72,7 +87,7 @@
       <div class="panel-header">
         <div>
           <h2 class="panel-title">Pixel Swarm Colony</h2>
-          <span class="panel-meta">Recon → Bandit Router → Exploit Lab → Proof Vault</span>
+          <span class="panel-meta">Scout · Forager · Alchemist · Critic · Guard</span>
         </div>
         <div class="operator-bar">
           <label for="operator-name" class="sr-only">Operator Name</label>
@@ -84,11 +99,11 @@
         <canvas id="arena" width="680" height="400"></canvas>
       </div>
       <div class="zone-legend">
-        <span class="legend-item"><i class="dot dot-cyan"></i>Recon Bay</span>
-        <span class="legend-item"><i class="dot dot-amber"></i>Bandit Router</span>
-        <span class="legend-item"><i class="dot dot-crimson"></i>Exploit Lab</span>
-        <span class="legend-item"><i class="dot dot-emerald"></i>Proof Vault</span>
-        <span id="colony-event-ticker" class="ticker-text">Ready — click any node in the attack graph to trace lineage</span>
+        <span class="legend-item"><i class="dot dot-cyan"></i>Recon</span>
+        <span class="legend-item"><i class="dot dot-amber"></i>Bandit</span>
+        <span class="legend-item"><i class="dot dot-crimson"></i>Exploit</span>
+        <span class="legend-item"><i class="dot dot-emerald"></i>Vault</span>
+        <span id="colony-event-ticker" class="ticker-text">Ready — click any node or proof card to inspect VoI and evidence</span>
       </div>
     </section>
 
@@ -96,7 +111,7 @@
       <div class="panel-header">
         <div>
           <h2 class="panel-title">Causal Kill-Chain Hypergraph</h2>
-          <span class="panel-meta">Sugiyama-Lite DAG · Noisy-OR + Exact Cutset VoI</span>
+          <span class="panel-meta">Sugiyama-Lite DAG · Noisy-OR + Smith–Kadane Lookahead VoI</span>
         </div>
         <span id="graph-impact-pill" class="badge badge-amber">Max EV $15,000</span>
       </div>
@@ -104,11 +119,84 @@
         <canvas id="graph-canvas" width="580" height="400"></canvas>
       </div>
       <div class="lineage-bar">
-        <span id="graph-lineage-text" class="lineage-text">Click a node to inspect posterior P(Crit|E) and upstream prerequisites.</span>
+        <span id="graph-lineage-text" class="lineage-text">Click a node to open the VoI &amp; Proof Inspector Drawer.</span>
         <button id="btn-clear-lineage" type="button" class="btn btn-secondary btn-sm">Clear Focus</button>
       </div>
     </section>
   </main>
+
+  <section class="panel replay-panel" aria-label="Flight-Recorder Time-Travel Replay">
+    <div class="replay-row">
+      <div class="replay-controls">
+        <span class="badge badge-cyan">FLIGHT RECORDER</span>
+        <button id="btn-replay-load" type="button" class="btn btn-secondary btn-sm">Load Timeline</button>
+        <button id="btn-replay-prev" type="button" class="btn btn-secondary btn-sm" aria-label="Previous Frame">Prev</button>
+        <button id="btn-replay-play" type="button" class="btn btn-primary btn-sm">Play</button>
+        <button id="btn-replay-next" type="button" class="btn btn-secondary btn-sm" aria-label="Next Frame">Next</button>
+        <button id="btn-replay-speed" type="button" class="btn btn-secondary btn-sm">1x</button>
+        <button id="btn-replay-live" type="button" class="btn btn-emerald btn-sm">LIVE</button>
+      </div>
+      <span id="replay-cursor-meta" class="panel-meta">LIVE · click Load Timeline or Play to scrub recorded events</span>
+    </div>
+    <div class="scrubber-wrap">
+      <input id="replay-scrubber" type="range" class="replay-range" min="0" max="0" value="0" aria-label="Flight Recorder Scrubber">
+      <div id="replay-ticks" class="replay-ticks" aria-hidden="true"></div>
+    </div>
+  </section>
+
+  <section id="inspector-drawer" class="panel inspector-drawer hidden" aria-label="Proof and VoI Inspector">
+    <div class="panel-header">
+      <div>
+        <h2 id="inspector-title" class="panel-title">Node / Proof Inspector</h2>
+        <span id="inspector-subtitle" class="panel-meta">Select a hypergraph node or cpr2 receipt</span>
+      </div>
+      <div class="proof-actions">
+        <span id="inspector-badge" class="badge badge-emerald">VERIFIED</span>
+        <button id="btn-close-inspector" type="button" class="btn btn-secondary btn-sm">Close</button>
+      </div>
+    </div>
+    <div id="inspector-metrics" class="inspector-metrics"></div>
+    <pre id="inspector-evidence" class="inspector-pre"></pre>
+  </section>
+
+  <section class="control-grid" aria-label="Operator Runtime Controls">
+    <section class="panel config-panel">
+      <div class="panel-header">
+        <div>
+          <h2 class="panel-title">Per-Role Model Config</h2>
+          <span class="panel-meta">PUT /api/v1/swarm/config · zero SQL, atomic 0600 JSON</span>
+        </div>
+        <div class="proof-actions">
+          <button id="btn-refresh-config" type="button" class="btn btn-secondary btn-sm">Reload</button>
+          <button id="btn-save-config" type="button" class="btn btn-primary btn-sm">Save Config</button>
+        </div>
+      </div>
+      <div class="role-grid">
+        <label class="field-label"><span>scout</span><input id="role-scout" type="text" class="input-field input-full" placeholder="e.g. gemini-2.5-flash" maxlength="128"></label>
+        <label class="field-label"><span>forager</span><input id="role-forager" type="text" class="input-field input-full" placeholder="e.g. gpt-4o-mini" maxlength="128"></label>
+        <label class="field-label"><span>alchemist</span><input id="role-alchemist" type="text" class="input-field input-full" placeholder="e.g. claude-sonnet-4" maxlength="128"></label>
+        <label class="field-label"><span>critic</span><input id="role-critic" type="text" class="input-field input-full" placeholder="e.g. claude-opus-4" maxlength="128"></label>
+        <label class="field-label"><span>wave1</span><input id="role-wave1" type="text" class="input-field input-full" placeholder="Wave-1 routine default" maxlength="128"></label>
+        <label class="field-label"><span>wave2</span><input id="role-wave2" type="text" class="input-field input-full" placeholder="Wave-2 flagship default" maxlength="128"></label>
+        <label class="field-label field-wide"><span>default</span><input id="role-default" type="text" class="input-field input-full" placeholder="Fallback model across all roles" maxlength="128"></label>
+      </div>
+      <div id="config-save-status" class="panel-meta">Connect with Bearer token to manage live role models.</div>
+    </section>
+
+    <section class="panel stopcock-panel">
+      <div class="panel-header">
+        <div>
+          <h2 class="panel-title">Global Provider $/hour Stop-Cock</h2>
+          <span id="stopcock-global-meta" class="panel-meta">Rolling 60m spend · $0.00 / unlimited</span>
+        </div>
+        <div class="proof-actions">
+          <button id="btn-save-caps" type="button" class="btn btn-emerald btn-sm">Save Caps</button>
+          <button id="btn-emergency-toggle" type="button" class="btn btn-estop btn-sm">Engage E-STOP</button>
+        </div>
+      </div>
+      <div id="provider-gauges" class="provider-gauges"></div>
+    </section>
+  </section>
 
   <section class="deck-grid">
     <section class="panel kanban-panel">
@@ -155,8 +243,8 @@
     <section class="panel proof-panel">
       <div class="panel-header">
         <div>
-          <h2 class="panel-title">Proof Vault (cpr1)</h2>
-          <span id="proof-root-meta" class="panel-meta">Merkle Root: demo-verified</span>
+          <h2 class="panel-title">Proof Vault (cpr2)</h2>
+          <span id="proof-root-meta" class="panel-meta">Merkle Root: unsealed</span>
         </div>
         <div class="proof-actions">
           <button id="btn-refresh-proofs" type="button" class="btn btn-secondary btn-sm">Refresh</button>
@@ -169,12 +257,13 @@
   </section>
 
   <footer class="footer-bar">
-    <span id="export-status">Zero-CDN pure browser Cinema · Auth strictly via Authorization header (never URL query params).</span>
+    <span id="export-status">Zero-CDN pure browser Cinema · Strict script-src 'self' CSP · Auth strictly via Authorization header.</span>
     <span>copatel verify-bundle --bundle proofs.json</span>
   </footer>
 
   <script src="/swarm/assets/swarm-colony.js" defer></script>
   <script src="/swarm/assets/swarm-graph.js" defer></script>
+  <script src="/swarm/assets/swarm-controls.js" defer></script>
   <script src="/swarm/assets/swarm-export.js" defer></script>
 </body>
 </html>

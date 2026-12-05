@@ -9,6 +9,8 @@ import (
 
 	"github.com/ProximaCA/artex-copatelonline/internal/apperr"
 	"github.com/ProximaCA/artex-copatelonline/internal/hive"
+	"github.com/ProximaCA/artex-copatelonline/internal/rci"
+	"github.com/ProximaCA/artex-copatelonline/internal/validator"
 )
 
 func (s *Server) executeSwarmBoardTool(ctx context.Context, rawArgs json.RawMessage, httpReq *http.Request) toolResult {
@@ -17,7 +19,10 @@ func (s *Server) executeSwarmBoardTool(ctx context.Context, rawArgs json.RawMess
 	}
 	var in hive.BoardInput
 	if err := json.Unmarshal(rawArgs, &in); err != nil {
-		return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass action (status|sync|add|claim|complete|release|block|post|handoff) and target_url/project/session_id.", false))
+		return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass action (status|sync|add|claim|reclaim|resume|checkpoint|complete|release|block|post|handoff) and target_url/project/session_id.", false))
+	}
+	if strings.TrimSpace(in.Project) == "" {
+		in.Project = extractSlugAlias(rawArgs)
 	}
 	var sessMissed bool
 	in.TargetURL, in.Project, sessMissed = s.resolveProjectTarget(in.TargetURL, in.Project, in.SessionID)
@@ -25,14 +30,14 @@ func (s *Server) executeSwarmBoardTool(ctx context.Context, rawArgs json.RawMess
 		return errToolDetail(apperr.New(apperr.CodeSessionNotFound, "session not found: "+strings.TrimSpace(in.SessionID), "Start a new session with copatel_session_start or pass target_url/project explicitly.", false))
 	}
 	if in.TargetURL == "" && in.Project == "" {
-		return errToolDetail(apperr.New(apperr.CodeMissingTargetURL, "target_url, project, or session_id is required", "Provide target_url (or target/project/session_id) for the shared Kanban board.", false))
+		return errToolDetail(apperr.New(apperr.CodeMissingTargetURL, "target_url, project, or session_id is required", "Provide target_url (or target/project/slug/session_id) for the shared Kanban board.", false))
 	}
 	if s.cfg.MeshClient != nil {
 		res, meshErr := s.syncMeshBoardOp(ctx, in)
 		if meshErr != nil {
 			return errToolDetail(*meshErr)
 		}
-		if res.Action == "claim" || res.Action == "complete" || res.Action == "handoff" {
+		if shouldRefreshBoardCheckpoint(res.Action) {
 			res.SessionResume = s.refreshUsefulCheckpoint(ctx, httpReq, in.SessionID, in.TargetURL, res.ProjectSlug, "", "swarm board "+res.Action)
 		}
 		return okTool(res)
@@ -56,12 +61,21 @@ func (s *Server) executeSwarmBoardTool(ctx context.Context, rawArgs json.RawMess
 		if errors.Is(err, hive.ErrBoardStorage) {
 			return errToolDetail(apperr.New(apperr.CodeInternalError, err.Error(), "Check project board storage directory permissions.", false))
 		}
-		return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "Check action and required fields (title for add, agent_id for claim, task_id for complete/release/block, message for post/handoff).", false))
+		return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "Check action and required fields (title for add, agent_id for claim/reclaim/resume, task_id for checkpoint/complete/release/block, message for post/handoff).", false))
 	}
-	if res.Action == "claim" || res.Action == "complete" || res.Action == "handoff" {
+	if shouldRefreshBoardCheckpoint(res.Action) {
 		res.SessionResume = s.refreshUsefulCheckpoint(ctx, httpReq, in.SessionID, in.TargetURL, res.ProjectSlug, "", "swarm board "+res.Action)
 	}
 	return okTool(res)
+}
+
+func shouldRefreshBoardCheckpoint(action string) bool {
+	switch action {
+	case "claim", "reclaim", "resume", "checkpoint", "complete", "handoff":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *Server) executeAgentProfileTool(rawArgs json.RawMessage, httpReq *http.Request) toolResult {
@@ -77,6 +91,8 @@ func (s *Server) executeAgentProfileTool(rawArgs json.RawMessage, httpReq *http.
 		Name         string  `json:"name"`
 		Project      string  `json:"project"`
 		ProjectID    string  `json:"project_id"`
+		ProjectSlug  string  `json:"project_slug"`
+		Slug         string  `json:"slug"`
 		Status       string  `json:"status"`
 		TokensUsed   int     `json:"tokens_used"`
 		Tokens       int     `json:"tokens"`
@@ -95,7 +111,7 @@ func (s *Server) executeAgentProfileTool(rawArgs json.RawMessage, httpReq *http.
 		action = "profile"
 	}
 	agentID := firstNonEmpty(req.AgentID, req.Agent)
-	project := firstNonEmpty(req.Project, req.ProjectID)
+	project := firstNonEmpty(req.Project, req.ProjectID, req.ProjectSlug, req.Slug)
 	opName := firstNonEmpty(req.OperatorName, req.Name)
 
 	switch action {
@@ -181,55 +197,365 @@ func (s *Server) defaultAgentActor(httpReq *http.Request) string {
 	return "mcp-operator"
 }
 
+func (s *Server) executeHiveBrainstormTool(ctx context.Context, rawArgs json.RawMessage, httpReq *http.Request) toolResult {
+	if !s.canAccessProject(httpReq) {
+		return errToolDetail(apperr.New(apperr.CodeUnauthorized, "admin token required over HTTP", "Provide header Authorization: Bearer <COPATEL_ADMIN_TOKEN>.", false))
+	}
+	var in hive.BrainstormInput
+	if err := json.Unmarshal(rawArgs, &in); err != nil {
+		return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass action (open|propose|vote|converge|status) and target_url/project/session_id.", false))
+	}
+	if strings.TrimSpace(in.Project) == "" {
+		in.Project = extractSlugAlias(rawArgs)
+	}
+	var sessMissed bool
+	in.TargetURL, in.Project, sessMissed = s.resolveProjectTarget(in.TargetURL, in.Project, in.SessionID)
+	if sessMissed {
+		return errToolDetail(apperr.New(apperr.CodeSessionNotFound, "session not found: "+strings.TrimSpace(in.SessionID), "Start a new session with copatel_session_start or pass target_url/project explicitly.", false))
+	}
+	if in.TargetURL == "" && in.Project == "" {
+		return errToolDetail(apperr.New(apperr.CodeMissingTargetURL, "target_url, project, or session_id is required", "Provide target_url, project, or session_id for the brainstorm board.", false))
+	}
+	if s.cfg.MeshClient != nil {
+		bar, meshErr := s.syncMeshBrainstormOp(ctx, in)
+		if meshErr != nil {
+			return errToolDetail(*meshErr)
+		}
+		return okTool(buildBrainstormResponse(bar, in))
+	}
+	bar, err := s.cfg.Hive.Brainstorm(in)
+	if err != nil {
+		switch {
+		case errors.Is(err, hive.ErrBrainstormNotFound):
+			return errToolDetail(apperr.New(apperr.CodeBrainstormNotFound, err.Error(), "Call copatel_hive_brainstorm with action=\"open\" first.", false))
+		case errors.Is(err, hive.ErrAlreadySpokeInRound):
+			return errToolDetail(apperr.New(apperr.CodeAlreadySpokeInRound, err.Error(), "Wait for other colony seats to speak or set advance_round=true to start the next round.", false))
+		default:
+			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "Check brainstorm parameters.", false))
+		}
+	}
+	return okTool(buildBrainstormResponse(bar, in))
+}
+
+func (s *Server) executeRCIProposeTool(rawArgs json.RawMessage, httpReq *http.Request) toolResult {
+	if !s.canAccessProject(httpReq) {
+		return errToolDetail(apperr.New(apperr.CodeUnauthorized, "admin token required over HTTP", "Provide header Authorization: Bearer <COPATEL_ADMIN_TOKEN>.", false))
+	}
+	var req struct {
+		Project     string `json:"project"`
+		ProjectID   string `json:"project_id"`
+		ProjectSlug string `json:"project_slug"`
+		Slug        string `json:"slug"`
+		TargetURL   string `json:"target_url"`
+		Target      string `json:"target"`
+		URL         string `json:"url"`
+		SessionID   string `json:"session_id"`
+		ID          string `json:"id"`
+	}
+	if err := json.Unmarshal(rawArgs, &req); err != nil {
+		return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass session_id, project, or target_url.", false))
+	}
+	sid := firstNonEmpty(req.SessionID, req.ID)
+	targetURL, proj, sessMissed := s.resolveProjectTarget(firstNonEmpty(req.TargetURL, req.Target, req.URL), firstNonEmpty(req.Project, req.ProjectID, req.ProjectSlug, req.Slug), sid)
+	if sessMissed {
+		return errToolDetail(apperr.New(apperr.CodeSessionNotFound, "session not found: "+sid, "Start a new session with copatel_session_start or pass target_url/project explicitly.", false))
+	}
+	if targetURL == "" && proj == "" {
+		return errToolDetail(apperr.New(apperr.CodeMissingTargetURL, "session_id, target_url, or project is required", "Provide session_id, target_url, or project.", false))
+	}
+	bundle, err := s.cfg.Hive.ExportRCIBundle(targetURL, proj)
+	if err != nil {
+		if errors.Is(err, hive.ErrProjectNotFound) {
+			return errToolDetail(apperr.New(apperr.CodeProjectNotFound, err.Error(), "Record engineering improvement signals in task_mode=improve first.", false))
+		}
+		return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "Verify project identifier.", false))
+	}
+	return okTool(bundle)
+}
+
+func (s *Server) executeRCICycleTool(ctx context.Context, rawArgs json.RawMessage, httpReq *http.Request) toolResult {
+	if !s.canAccessProject(httpReq) {
+		return errToolDetail(apperr.New(apperr.CodeUnauthorized, "admin token required over HTTP", "Provide header Authorization: Bearer <COPATEL_ADMIN_TOKEN>.", false))
+	}
+	var req struct {
+		Action         string `json:"action"`
+		Project        string `json:"project"`
+		ProjectID      string `json:"project_id"`
+		ProjectSlug    string `json:"project_slug"`
+		Slug           string `json:"slug"`
+		TargetURL      string `json:"target_url"`
+		Target         string `json:"target"`
+		URL            string `json:"url"`
+		SessionID      string `json:"session_id"`
+		ID             string `json:"id"`
+		AutoBrainstorm bool   `json:"auto_brainstorm"`
+		ExportRCI2     bool   `json:"export_rci2"`
+	}
+	if err := json.Unmarshal(rawArgs, &req); err != nil {
+		return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass session_id, project, or target_url.", false))
+	}
+	sid := firstNonEmpty(req.SessionID, req.ID)
+	targetURL, proj, sessMissed := s.resolveProjectTarget(firstNonEmpty(req.TargetURL, req.Target, req.URL), firstNonEmpty(req.Project, req.ProjectID, req.ProjectSlug, req.Slug), sid)
+	if sessMissed {
+		return errToolDetail(apperr.New(apperr.CodeSessionNotFound, "session not found: "+sid, "Start a new session with copatel_session_start or pass target_url/project explicitly.", false))
+	}
+	if targetURL == "" && proj == "" {
+		return errToolDetail(apperr.New(apperr.CodeMissingTargetURL, "session_id, target_url, or project is required", "Provide session_id, target_url, or project.", false))
+	}
+	var (
+		activeSess *validator.Session
+		snapPtr    *validator.SessionSnapshot
+	)
+	if sid != "" {
+		if sess, ok := s.cfg.Registry.Get(sid); ok {
+			activeSess = sess
+			snap := sess.Snapshot()
+			snapPtr = &snap
+		}
+	}
+	action := strings.ToLower(strings.TrimSpace(req.Action))
+	if action == "" {
+		action = "cycle"
+	}
+	slug := hive.SlugifyTarget(targetURL, proj)
+	if s.cfg.MeshClient != nil && (action == "cycle" || action == "diagnose" || action == "status" || action == "reset") {
+		out, pol, meshErr := s.syncMeshRCICycle(ctx, action, targetURL, proj, snapPtr, req.AutoBrainstorm, req.ExportRCI2)
+		if meshErr != nil {
+			return errToolDetail(*meshErr)
+		}
+		if action == "reset" && activeSess != nil {
+			_ = activeSess.RebalanceWaveCaps(0)
+			_ = s.refreshUsefulCheckpoint(ctx, httpReq, sid, targetURL, slug, "", "reset RCI wave caps")
+		}
+		if action == "cycle" {
+			if pol != nil {
+				s.applyRCIPolicyToProjectSessions(slug, *pol)
+			}
+			s.recordMCPAgentActivity(httpReq, hive.AgentActivityInput{
+				Role:        hive.RoleAlchemist,
+				ProjectSlug: slug,
+				Status:      "working",
+				RCICycles:   1,
+			})
+			_ = s.refreshUsefulCheckpoint(ctx, httpReq, sid, targetURL, slug, "", "completed RCI cycle")
+		}
+		return okTool(out)
+	}
+	switch action {
+	case "status":
+		st, err := s.cfg.RCI.Status(slug)
+		if err != nil {
+			if errors.Is(err, rci.ErrStateNotFound) {
+				return errToolDetail(apperr.New(apperr.CodeProjectNotFound, err.Error(), "Run copatel_rci_cycle with action=\"cycle\" first.", false))
+			}
+			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
+		}
+		return okTool(st)
+	case "reset":
+		st, err := s.cfg.RCI.Reset(slug)
+		if err != nil {
+			if errors.Is(err, rci.ErrStateNotFound) {
+				return errToolDetail(apperr.New(apperr.CodeProjectNotFound, err.Error(), "Run copatel_rci_cycle with action=\"cycle\" first.", false))
+			}
+			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
+		}
+		if activeSess != nil {
+			_ = activeSess.RebalanceWaveCaps(0)
+			_ = s.refreshUsefulCheckpoint(ctx, httpReq, sid, targetURL, slug, "", "reset RCI wave caps")
+		}
+		return okTool(st)
+	case "diagnose":
+		pm, err := s.cfg.Hive.LoadExisting(targetURL, proj)
+		if err != nil {
+			if errors.Is(err, hive.ErrProjectNotFound) && snapPtr != nil {
+				pm = hive.ProjectMemory{ProjectSlug: slug, TargetURL: targetURL}
+			} else if errors.Is(err, hive.ErrProjectNotFound) {
+				return errToolDetail(apperr.New(apperr.CodeProjectNotFound, err.Error(), "Record findings or pass an active session_id.", false))
+			} else {
+				return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
+			}
+		}
+		return okTool(rci.Diagnose(pm, snapPtr))
+	case "cycle":
+		pm, err := s.cfg.Hive.LoadExisting(targetURL, proj)
+		if err != nil {
+			if errors.Is(err, hive.ErrProjectNotFound) && snapPtr != nil {
+				pm, err = s.cfg.Hive.LoadOrInitWithMode(targetURL, proj, "")
+			}
+			if err != nil {
+				if errors.Is(err, hive.ErrProjectNotFound) {
+					return errToolDetail(apperr.New(apperr.CodeProjectNotFound, err.Error(), "Record findings or pass an active session_id first.", false))
+				}
+				return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
+			}
+		}
+		rep, err := s.cfg.RCI.Cycle(rci.CycleInput{
+			Memory:     pm,
+			Session:    snapPtr,
+			ExportRCI2: req.ExportRCI2,
+		})
+		if err != nil {
+			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
+		}
+		if activeSess != nil {
+			updatedPlan := activeSess.RebalanceWaveCaps(pm.Stats.PendingChains)
+			if pm.Stats.PendingChains > 0 && updatedPlan.EnableChains {
+				rep.RebalancedPlan = &updatedPlan
+			}
+		}
+		s.applyRCIPolicyToProject(pm.ProjectSlug, rep.Policy)
+		if req.AutoBrainstorm {
+			rci.PostCycleBrainstorm(s.cfg.Hive, s.cfg.RCI, targetURL, proj, &rep)
+		}
+		s.recordMCPAgentActivity(httpReq, hive.AgentActivityInput{
+			Role:        hive.RoleAlchemist,
+			ProjectSlug: pm.ProjectSlug,
+			Status:      "working",
+			RCICycles:   1,
+		})
+		_ = s.refreshUsefulCheckpoint(ctx, httpReq, sid, targetURL, pm.ProjectSlug, pm.TaskMode, "completed RCI cycle")
+		return okTool(rep)
+	default:
+		return errToolDetail(apperr.New(apperr.CodeInvalidArgument, "invalid action: "+req.Action, "Expected cycle, diagnose, status, or reset.", false))
+	}
+}
+
+func (s *Server) executeLessonRecordTool(ctx context.Context, rawArgs json.RawMessage, httpReq *http.Request) toolResult {
+	if !s.canAccessProject(httpReq) {
+		return errToolDetail(apperr.New(apperr.CodeUnauthorized, "admin token required over HTTP", "Provide header Authorization: Bearer <COPATEL_ADMIN_TOKEN>.", false))
+	}
+	var in hive.LessonInput
+	if err := json.Unmarshal(rawArgs, &in); err != nil {
+		return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass action (list|record) or mistake/correct_usage fields.", false))
+	}
+	action := strings.ToLower(strings.TrimSpace(in.Action))
+	if action == "" {
+		if strings.TrimSpace(in.Mistake) == "" && strings.TrimSpace(in.CorrectUsage) == "" {
+			action = "list"
+		} else {
+			action = "record"
+		}
+	}
+	switch action {
+	case "list":
+		if s.cfg.MeshClient != nil {
+			in.Action = "list"
+			out, meshErr := s.syncMeshLessonOp(ctx, in)
+			if meshErr != nil {
+				return errToolDetail(*meshErr)
+			}
+			return okTool(out)
+		}
+		lessons, err := s.cfg.Hive.ListLessons()
+		if err != nil {
+			return errToolDetail(apperr.New(apperr.CodeInternalError, err.Error(), "Check global lessons storage.", false))
+		}
+		return okTool(map[string]any{
+			"lessons":    lessons,
+			"cheatsheet": s.cfg.Hive.TopCheatsheetLines(10),
+		})
+	case "record":
+		in.Action = "record"
+		in.AutoCaptured = false
+		if s.cfg.MeshClient != nil {
+			out, meshErr := s.syncMeshLessonOp(ctx, in)
+			if meshErr != nil {
+				return errToolDetail(*meshErr)
+			}
+			s.recordMCPAgentActivity(httpReq, hive.AgentActivityInput{
+				AgentID:            in.AgentID,
+				Role:               hive.RoleCritic,
+				Status:             "working",
+				LessonsContributed: 1,
+			})
+			return okTool(out)
+		}
+		saved, err := s.cfg.Hive.RecordLesson(in)
+		if err != nil {
+			if errors.Is(err, hive.ErrLessonStorage) {
+				return errToolDetail(apperr.New(apperr.CodeInternalError, err.Error(), "Check global lessons storage.", false))
+			}
+			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "Provide mistake (or error) and correct_usage (or fix/hint).", false))
+		}
+		s.recordMCPAgentActivity(httpReq, hive.AgentActivityInput{
+			AgentID:            in.AgentID,
+			Role:               hive.RoleCritic,
+			Status:             "working",
+			LessonsContributed: 1,
+		})
+		return okTool(map[string]any{
+			"lesson":     saved,
+			"cheatsheet": s.cfg.Hive.TopCheatsheetLines(10),
+		})
+	default:
+		return errToolDetail(apperr.New(apperr.CodeInvalidArgument, "invalid action: "+in.Action, "Expected list or record.", false))
+	}
+}
+
 func swarmToolDefinitions() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "copatel_swarm_board",
-			"description": "Shared 3-column Swarm Kanban Taskbar (todo / in_progress / done) with atomic lease-locked task claiming, auto-sync from CHAIN-*/LEAD-*/brainstorm consensus, and inter-agent relay/handoff comms. Prevents parallel agent collisions. Tool aliases: swarm_board, taskbar, kanban, todo, swarm_chat, claim_task.",
+			"description": "Shared 3-column Swarm Kanban board with lease-locked claims, structured task resume checkpoints (reclaim/resume/checkpoint), and relay comms.",
+			"annotations": statefulAnnotations(),
 			"inputSchema": map[string]any{
-				"type": "object",
+				"type":     "object",
+				"required": []string{"action"},
 				"properties": map[string]any{
-					"action":         map[string]any{"type": "string", "enum": []string{"status", "sync", "add", "claim", "heartbeat", "update", "complete", "release", "block", "post", "handoff"}, "description": "Kanban/relay action (default: status)"},
-					"target_url":     map[string]any{"type": "string", "description": "Target URL (aliases: target, url)"},
-					"project":        map[string]any{"type": "string", "description": "Project slug or key (alias: project_id)"},
-					"session_id":     map[string]any{"type": "string", "description": "Active guard session ID (alias: id)"},
-					"task_id":        map[string]any{"type": "string", "description": "Task ID (TASK-xxx; omit on claim to auto-assign highest-priority unclaimed task for your role)"},
-					"title":          map[string]any{"type": "string", "description": "Task title (required for add)"},
-					"description":    map[string]any{"type": "string", "description": "Optional task details"},
-					"priority":       map[string]any{"type": "string", "enum": []string{"P0", "P1", "P2", "P3"}, "description": "Task priority (default: P2)"},
-					"role":           map[string]any{"type": "string", "enum": []string{"scout", "forager", "alchemist", "critic", "guard"}, "description": "Colony role affinity"},
-					"agent_id":       map[string]any{"type": "string", "description": "Calling agent identifier (aliases: agent, from_agent)"},
-					"to_agent":       map[string]any{"type": "string", "description": "Recipient agent ID for post/handoff (or 'all')"},
-					"linked_item_id": map[string]any{"type": "string", "description": "Optional CHAIN-xxx or LEAD-xxx link (alias: source_id)"},
-					"message":        map[string]any{"type": "string", "description": "Relay message or completion/blocker note (aliases: body, note)"},
-					"kind":           map[string]any{"type": "string", "enum": []string{"note", "handoff", "blocker", "alert", "celebrate"}, "description": "Relay message kind"},
-					"blocked_reason": map[string]any{"type": "string", "description": "Reason why the task is blocked (alias: reason)"},
-					"lease_minutes":  map[string]any{"type": "integer", "description": "Optional task lease duration in minutes (1-180, default: 15)"},
-					"resolution":     map[string]any{"type": "string", "enum": []string{"verified", "ruled_out", "completed"}, "description": "Resolution when completing a task"},
-					"tokens_used":    map[string]any{"type": "integer", "description": "Tokens spent on this task (alias: tokens)"},
-					"cost_usd":       map[string]any{"type": "number", "description": "USD cost spent on this task (alias: cost)"},
-					"duration_sec":   map[string]any{"type": "number", "description": "Wall-clock seconds spent on this task (alias: duration)"},
-					"ev_usd":         map[string]any{"type": "number", "description": "Estimated expected value captured in USD (alias: ev)"},
-					"fence_epoch":    map[string]any{"type": "integer", "description": "Optional monotonic fencing epoch for split-brain safe updates/heartbeats/releases/completions (aliases: epoch, fencing_token)"},
+					"action":         map[string]any{"type": "string", "enum": []string{"status", "sync", "add", "claim", "reclaim", "resume", "checkpoint", "heartbeat", "update", "complete", "release", "block", "post", "handoff"}},
+					"target_url":     map[string]any{"type": "string"},
+					"project":        map[string]any{"type": "string"},
+					"session_id":     map[string]any{"type": "string"},
+					"task_id":        map[string]any{"type": "string"},
+					"title":          map[string]any{"type": "string"},
+					"description":    map[string]any{"type": "string"},
+					"priority":       map[string]any{"type": "string", "enum": []string{"P0", "P1", "P2", "P3"}},
+					"role":           map[string]any{"type": "string", "enum": enumRoles},
+					"agent_id":       map[string]any{"type": "string"},
+					"to_agent":       map[string]any{"type": "string"},
+					"linked_item_id": map[string]any{"type": "string"},
+					"message":        map[string]any{"type": "string"},
+					"kind":           map[string]any{"type": "string", "enum": []string{"note", "handoff", "blocker", "alert", "celebrate"}},
+					"blocked_reason": map[string]any{"type": "string"},
+					"lease_minutes":  map[string]any{"type": "integer"},
+					"resolution":     map[string]any{"type": "string", "enum": []string{"verified", "ruled_out", "completed"}},
+					"tokens_used":    map[string]any{"type": "integer"},
+					"cost_usd":       map[string]any{"type": "number"},
+					"duration_sec":   map[string]any{"type": "number"},
+					"ev_usd":         map[string]any{"type": "number"},
+					"fence_epoch":    map[string]any{"type": "integer"},
+					"resume_body": map[string]any{
+						"type":        "object",
+						"description": "Structured task progress snapshot for checkpoint/reclaim/resume",
+						"properties": map[string]any{
+							"facts":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+							"leads":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+							"dead_ends":     map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+							"scratchpad":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+							"last_step":     map[string]any{"type": "string"},
+							"last_endpoint": map[string]any{"type": "string"},
+						},
+					},
 				},
 			},
 		},
 		{
 			"name":        "copatel_agent_profile",
-			"description": "Swarm Gamification RPG Profiles, procedural pixel-art character sheets, XP/Levels, 8-node Achievement Tree Branch, and Business Analytics (agents launched, duration, tasks, tokens, USD cost, EV/ROI). Tool aliases: agent_profile, gamification, xp, achievements, swarm_stats, leaderboard.",
+			"description": "Swarm RPG profiles, XP/levels, achievement tree, and fleet business analytics (tokens, cost, EV/ROI).",
+			"annotations": statefulAnnotations(),
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"action":        map[string]any{"type": "string", "enum": []string{"profile", "overview", "record", "rename_operator"}, "description": "Operation (default: profile)"},
-					"agent_id":      map[string]any{"type": "string", "description": "Optional agent ID to inspect or update (alias: agent)"},
-					"role":          map[string]any{"type": "string", "enum": []string{"scout", "forager", "alchemist", "critic", "guard"}, "description": "Agent caste role"},
-					"operator_name": map[string]any{"type": "string", "description": "Custom display name for your home operator RPG character"},
-					"project":       map[string]any{"type": "string", "description": "Optional project slug for overview"},
-					"status":        map[string]any{"type": "string", "enum": []string{"working", "idle", "blocked"}, "description": "Agent live status"},
-					"tokens_used":   map[string]any{"type": "integer", "description": "Incremental tokens used"},
-					"cost_usd":      map[string]any{"type": "number", "description": "Incremental USD cost"},
-					"duration_sec":  map[string]any{"type": "number", "description": "Incremental duration in seconds"},
-					"ev_usd":        map[string]any{"type": "number", "description": "Incremental expected value captured in USD"},
+					"action":        map[string]any{"type": "string", "enum": []string{"profile", "overview", "record", "rename_operator"}},
+					"agent_id":      map[string]any{"type": "string"},
+					"role":          map[string]any{"type": "string", "enum": enumRoles},
+					"operator_name": map[string]any{"type": "string"},
+					"project":       map[string]any{"type": "string"},
+					"status":        map[string]any{"type": "string", "enum": []string{"working", "idle", "blocked"}},
+					"tokens_used":   map[string]any{"type": "integer"},
+					"cost_usd":      map[string]any{"type": "number"},
+					"duration_sec":  map[string]any{"type": "number"},
+					"ev_usd":        map[string]any{"type": "number"},
 				},
 			},
 		},

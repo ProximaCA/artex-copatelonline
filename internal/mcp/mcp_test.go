@@ -17,8 +17,10 @@ import (
 	"time"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/apperr"
+	"github.com/ProximaCA/artex-copatelonline/internal/bandit"
 	"github.com/ProximaCA/artex-copatelonline/internal/bridge"
 	"github.com/ProximaCA/artex-copatelonline/internal/hive"
+	"github.com/ProximaCA/artex-copatelonline/internal/planner"
 	"github.com/ProximaCA/artex-copatelonline/internal/telemetry"
 	"github.com/ProximaCA/artex-copatelonline/internal/validator"
 )
@@ -54,10 +56,14 @@ func TestStdioAndStreamableHTTPMCPFullLifecycle(t *testing.T) {
 	if !strings.Contains(lines[2], `"abundance"`) {
 		t.Fatalf("expected abundance plan in tool call response, got %s", lines[2])
 	}
-	for _, wantProp := range []string{`"project_id"`, `"route"`, `"path"`, `"title"`, `"proposal"`} {
-		if !strings.Contains(lines[1], wantProp) {
-			t.Fatalf("expected tools/list inputSchema to declare alias property %s, got %s", wantProp, lines[1])
-		}
+	if len(lines[1]) > 15500 {
+		t.Fatalf("expected v4 Schema Diet tools/list JSON <= 15500 B, got %d B", len(lines[1]))
+	}
+	if strings.Contains(lines[1], "Alias for") {
+		t.Fatalf("expected v4 Schema Diet tools/list to omit redundant 'Alias for' properties, got %s", lines[1])
+	}
+	if !strings.Contains(lines[1], `"readOnlyHint":true`) || !strings.Contains(lines[1], `"idempotentHint":true`) {
+		t.Fatalf("expected MCP 2025-03-26 readOnlyHint/idempotentHint annotations in tools/list, got %s", lines[1])
 	}
 
 	// 2. Test Content-Length LSP framing over stdio (both standard order and Content-Type preceding Content-Length).
@@ -648,5 +654,349 @@ func TestAutoCaptureSkipsLessonRecordErrorsAndCollapsesUnknownTools(t *testing.T
 	respStr := string(respBytes)
 	if !strings.Contains(respStr, apperr.CodeInternalError) || strings.Contains(respStr, corruptDir) {
 		t.Fatalf("expected INTERNAL_ERROR without host path %q, got %s", corruptDir, respStr)
+	}
+}
+
+func TestV4SchemaDietBudgetAndAnnotations(t *testing.T) {
+	defs := toolDefinitions()
+	if len(defs) != 16 {
+		t.Fatalf("expected strictly 16 canonical MCP tools, got %d", len(defs))
+	}
+	raw, err := json.Marshal(map[string]any{"tools": defs})
+	if err != nil {
+		t.Fatalf("marshal tools/list: %v", err)
+	}
+	t.Logf("tools/list serialized JSON size = %d B", len(raw))
+	if len(raw) > 15500 {
+		t.Fatalf("expected tools/list JSON <= 15500 B (target <= 15000 B), got %d B", len(raw))
+	}
+	if strings.Contains(string(raw), "Alias for") {
+		t.Fatalf("expected zero advertised 'Alias for' properties in tools/list")
+	}
+	readOnlyTools := map[string]bool{
+		"copatel_plan":            true,
+		"copatel_profiles":        true,
+		"copatel_session_status":  true,
+		"copatel_project_context": true,
+		"copatel_finish_check":    true,
+		"copatel_rci_propose":     true,
+	}
+	for _, tool := range defs {
+		name, _ := tool["name"].(string)
+		schema, _ := tool["inputSchema"].(map[string]any)
+		if schema["type"] != "object" {
+			t.Fatalf("tool %s inputSchema must be type=object, got %+v", name, schema["type"])
+		}
+		if _, hasAny := schema["anyOf"]; hasAny {
+			t.Fatalf("tool %s inputSchema must not have top-level anyOf", name)
+		}
+		if _, hasOne := schema["oneOf"]; hasOne {
+			t.Fatalf("tool %s inputSchema must not have top-level oneOf", name)
+		}
+		ann, ok := tool["annotations"].(map[string]any)
+		if !ok {
+			t.Fatalf("tool %s missing MCP 2025-03-26 annotations", name)
+		}
+		wantRO := readOnlyTools[name]
+		if gotRO, _ := ann["readOnlyHint"].(bool); gotRO != wantRO {
+			t.Fatalf("tool %s readOnlyHint=%v, want %v", name, gotRO, wantRO)
+		}
+		if wantRO {
+			if gotIdem, _ := ann["idempotentHint"].(bool); !gotIdem {
+				t.Fatalf("read-only tool %s must set idempotentHint=true", name)
+			}
+		}
+	}
+}
+
+func TestV4MetaRCIAndAntiHallucinationErgonomics(t *testing.T) {
+	baseDir := t.TempDir()
+	store, err := hive.NewStore(baseDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	srv := New(Config{Version: "v4.0.0", Hive: store})
+	invoke := func(name, args string) toolResult {
+		t.Helper()
+		rawReq := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":%q,"arguments":%s}}`, name, args)
+		respBytes, ok := srv.dispatchBytes(context.Background(), []byte(rawReq), nil)
+		if !ok {
+			t.Fatalf("expected reply for %s", name)
+		}
+		var env struct {
+			Result toolResult `json:"result"`
+		}
+		if err := json.Unmarshal(respBytes, &env); err != nil {
+			t.Fatalf("unmarshal %s: %v", name, err)
+		}
+		return env.Result
+	}
+
+	// 1. copatel_brainstorm alias + top-level bar_id/proposal_id + omitted seats[] after open.
+	if got := CanonicalToolName("copatel_brainstorm"); got != "copatel_hive_brainstorm" {
+		t.Fatalf("CanonicalToolName(copatel_brainstorm) = %q, want copatel_hive_brainstorm", got)
+	}
+	bOpen := invoke("copatel_brainstorm", `{"slug":"ergo-proj","action":"open","topic":"auth bypass","participants":6}`)
+	if bOpen.IsError {
+		t.Fatalf("copatel_brainstorm open failed: %+v", bOpen)
+	}
+	openRaw, _ := json.Marshal(bOpen.StructuredContent)
+	var openMap map[string]any
+	_ = json.Unmarshal(openRaw, &openMap)
+	if openMap["bar_id"] == "" || openMap["seats"] == nil {
+		t.Fatalf("expected bar_id and seats on open, got %s", string(openRaw))
+	}
+	bProp := invoke("copatel_brainstorm", `{"slug":"ergo-proj","action":"propose","agent_id":"bee-1","hypothesis":"Chain IDOR + CSRF","ev":50000}`)
+	if bProp.IsError {
+		t.Fatalf("copatel_brainstorm propose failed: %+v", bProp)
+	}
+	propRaw, _ := json.Marshal(bProp.StructuredContent)
+	var propMap map[string]any
+	_ = json.Unmarshal(propRaw, &propMap)
+	if propMap["bar_id"] == "" || propMap["proposal_id"] == "" {
+		t.Fatalf("expected explicit top-level bar_id and proposal_id on propose, got %s", string(propRaw))
+	}
+	if _, hasSeats := propMap["seats"]; hasSeats {
+		t.Fatalf("expected redundant seats[] omitted after open, got %s", string(propRaw))
+	}
+
+	// 2. UNKNOWN_TOOL Did-You-Mean closest-match hint without 320-char flat tool list dump.
+	typoRes := invoke("copatel_swarm_bord", `{}`)
+	if !typoRes.IsError {
+		t.Fatalf("expected error on unknown tool")
+	}
+	typoRaw, _ := json.Marshal(typoRes.StructuredContent)
+	var typoEnv struct {
+		Error apperr.Detail `json:"error"`
+	}
+	_ = json.Unmarshal(typoRaw, &typoEnv)
+	if typoEnv.Error.Code != apperr.CodeUnknownTool || !strings.Contains(typoEnv.Error.Hint, "copatel_swarm_board") || len(typoEnv.Error.Hint) > 140 {
+		t.Fatalf("expected concise Did-You-Mean hint for copatel_swarm_board, got %+v", typoEnv.Error)
+	}
+
+	// 3. repo:// and local:// allowed in copatel_session_start ONLY when task_mode == improve.
+	secRepo := invoke("copatel_session_start", `{"target_url":"repo://acme/service","task_mode":"security"}`)
+	if !secRepo.IsError {
+		t.Fatalf("expected repo:// rejected in security mode")
+	}
+	impRepo := invoke("copatel_session_start", `{"target_url":"repo://acme/service","task_mode":"improve","slug":"acme-repo"}`)
+	if impRepo.IsError {
+		t.Fatalf("expected repo:// allowed in improve mode, got %+v", impRepo)
+	}
+	impLocal := invoke("copatel_session_start", `{"target_url":"local://workspace/api","mode":"improve"}`)
+	if impLocal.IsError {
+		t.Fatalf("expected local:// allowed in improve mode, got %+v", impLocal)
+	}
+	travRepo := invoke("copatel_session_start", `{"target_url":"repo://acme/../escape","task_mode":"improve"}`)
+	if !travRepo.IsError {
+		t.Fatalf("expected traversal repo://../escape rejected even in improve mode")
+	}
+
+	// 4. mode alias for policy_mode on copatel_plan + slug alias everywhere.
+	planRes := invoke("copatel_plan", `{"slug":"plan-slug","mode":"ucb_ev","budget_usd":50}`)
+	if planRes.IsError {
+		t.Fatalf("copatel_plan with mode=ucb_ev failed: %+v", planRes)
+	}
+	var plan planner.SwarmPlan
+	planRaw, _ := json.Marshal(planRes.StructuredContent)
+	_ = json.Unmarshal(planRaw, &plan)
+	if plan.PolicyMode != bandit.PolicyUCBEV {
+		t.Fatalf("expected mode=ucb_ev -> policy_mode=ucb_ev, got %+v", plan.PolicyMode)
+	}
+	if ctxRes := invoke("copatel_project_context", `{"slug":"ergo-proj"}`); ctxRes.IsError {
+		t.Fatalf("copatel_project_context with slug failed: %+v", ctxRes)
+	}
+	if memRes := invoke("copatel_memory_record", `{"slug":"ergo-proj","endpoint":"/api/v1/x","severity":"low","category":"config_exposure","summary":"test slug"}`); memRes.IsError {
+		t.Fatalf("copatel_memory_record with slug failed: %+v", memRes)
+	}
+	if finRes := invoke("copatel_finish_check", `{"slug":"ergo-proj"}`); finRes.IsError {
+		t.Fatalf("copatel_finish_check with slug failed: %+v", finRes)
+	}
+	if rciRes := invoke("copatel_rci_cycle", `{"slug":"ergo-proj","action":"diagnose"}`); rciRes.IsError {
+		t.Fatalf("copatel_rci_cycle with slug failed: %+v", rciRes)
+	}
+
+	// 5. copatel_validate: infer http_method from request_raw, wire second_control_body, NormalizeLayer/NormalizeMethod warnings.
+	valRes := invoke("copatel_validate", `{
+		"slug": "ergo-proj",
+		"target_url": "https://ergo.example.com/api/v1/accounts/42",
+		"layer": "WEB",
+		"method": "IDOR",
+		"status_code": 200,
+		"request_raw": "GET /api/v1/accounts/42 HTTP/1.1\r\nHost: ergo.example.com\r\nAuthorization: Bearer user-a\r\n\r\n",
+		"response_body": "{\"account_id\":\"victim-42\",\"email\":\"victim@ergo.example\",\"role\":\"admin\",\"ts\":1700000003}",
+		"baseline": {"status_code": 200, "principal_id": "user-b", "response_body": "{\"account_id\":\"user-b\",\"email\":\"b@ergo.example\",\"role\":\"member\",\"ts\":1700000001}"},
+		"second_control_body": "{\"account_id\":\"user-b\",\"email\":\"b@ergo.example\",\"role\":\"member\",\"ts\":1700000002}"
+	}`)
+	if valRes.IsError {
+		t.Fatalf("copatel_validate failed: %+v", valRes)
+	}
+	var verdict validator.Verdict
+	valRaw, _ := json.Marshal(valRes.StructuredContent)
+	_ = json.Unmarshal(valRaw, &verdict)
+	if !verdict.Accepted {
+		t.Fatalf("expected inferred GET + WEB/IDOR + second_control_body accepted, got %+v", verdict)
+	}
+	if len(verdict.Warnings) != 2 {
+		t.Fatalf("expected 2 non-blocking normalization warnings for WEB/IDOR, got %+v", verdict.Warnings)
+	}
+}
+
+func TestV4RoleModelsAndProviderHourlyStopCock(t *testing.T) {
+	baseDir := t.TempDir()
+	store, err := hive.NewStore(baseDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	srv := New(Config{Version: "v4.0.0", Hive: store})
+	invoke := func(name, args string) toolResult {
+		t.Helper()
+		rawReq := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":%q,"arguments":%s}}`, name, args)
+		respBytes, ok := srv.dispatchBytes(context.Background(), []byte(rawReq), nil)
+		if !ok {
+			t.Fatalf("expected reply for %s", name)
+		}
+		var env struct {
+			Result toolResult `json:"result"`
+		}
+		_ = json.Unmarshal(respBytes, &env)
+		return env.Result
+	}
+
+	// 1. Clean read-only copatel_plan does NOT create _global/.
+	if res := invoke("copatel_plan", `{"budget_usd":50}`); res.IsError {
+		t.Fatalf("clean copatel_plan failed: %+v", res)
+	}
+	if _, statErr := os.Stat(filepath.Join(baseDir, "_global")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected clean copatel_plan not to create _global/, statErr=%v", statErr)
+	}
+
+	// 2. USER (b): Persisted RoleModels auto-applied in copatel_plan & copatel_session_start unless caller overrides.
+	if _, err := store.UpdateRuntimeConfig(hive.RuntimeConfig{
+		RoleModels: map[string]string{
+			"scout":     "gemini-2.5-flash",
+			"alchemist": "claude-opus-4",
+		},
+		ProviderHourlyCaps: map[string]float64{
+			"anthropic": 2.0,
+			"global":    5.0,
+		},
+	}); err != nil {
+		t.Fatalf("UpdateRuntimeConfig: %v", err)
+	}
+
+	var planDefault planner.SwarmPlan
+	rawPlan, _ := json.Marshal(invoke("copatel_plan", `{"budget_usd":100}`).StructuredContent)
+	_ = json.Unmarshal(rawPlan, &planDefault)
+	if planDefault.RoutineModel != "gemini-2.5-flash" || planDefault.FlagshipModel != "claude-opus-4" {
+		t.Fatalf("expected persisted RoleModels applied on copatel_plan, got routine=%s flagship=%s", planDefault.RoutineModel, planDefault.FlagshipModel)
+	}
+
+	var planOverride planner.SwarmPlan
+	rawOverride, _ := json.Marshal(invoke("copatel_plan", `{"budget_usd":100,"routine_profile_id":"haiku","flagship_profile_id":"sonnet"}`).StructuredContent)
+	_ = json.Unmarshal(rawOverride, &planOverride)
+	if planOverride.RoutineModel != "claude-haiku-3.5" || planOverride.FlagshipModel != "claude-sonnet-4" {
+		t.Fatalf("expected explicit caller profile overrides to win, got routine=%s flagship=%s", planOverride.RoutineModel, planOverride.FlagshipModel)
+	}
+
+	// 3. USER (c): Provider $/hour stop-cock on copatel_session_start & copatel_session_authorize + RecordProviderSpend.
+	startRes := invoke("copatel_session_start", `{"target_url":"https://stopcock.example.com","budget_usd":100,"provider":"anthropic"}`)
+	if startRes.IsError {
+		t.Fatalf("copatel_session_start failed: %+v", startRes)
+	}
+	var launched bridge.LaunchResult
+	startRaw, _ := json.Marshal(startRes.StructuredContent)
+	_ = json.Unmarshal(startRaw, &launched)
+	if launched.Plan.RoutineModel != "gemini-2.5-flash" || launched.Plan.FlagshipModel != "claude-opus-4" {
+		t.Fatalf("expected persisted RoleModels applied on copatel_session_start, got %+v", launched.Plan)
+	}
+
+	authOK := invoke("copatel_session_authorize", fmt.Sprintf(`{"session_id":%q,"wave":1,"method":"M1_KNOWN_SIG","cost_usd":1.5,"estimated_ev_usd":50000,"provider":"anthropic"}`, launched.SessionID))
+	if authOK.IsError {
+		t.Fatalf("first anthropic authorize should succeed: %+v", authOK)
+	}
+	if status := store.ProviderSpendStatus(time.Now().UTC()); status.GlobalSpentUSD < 1.49 {
+		t.Fatalf("expected RecordProviderSpend to record $1.50, got %+v", status)
+	}
+
+	// Second anthropic probe ($1.0 -> $2.50 > $2.00 cap) MUST be blocked with PROVIDER_HOURLY_BUDGET_EXCEEDED + retry_after_sec.
+	authDeny := invoke("copatel_session_authorize", fmt.Sprintf(`{"session_id":%q,"wave":1,"method":"M1_KNOWN_SIG","cost_usd":1.0,"estimated_ev_usd":50000,"provider":"anthropic"}`, launched.SessionID))
+	if !authDeny.IsError {
+		t.Fatalf("expected PROVIDER_HOURLY_BUDGET_EXCEEDED on anthropic cap breach")
+	}
+	denyRaw, _ := json.Marshal(authDeny.StructuredContent)
+	var denyEnv struct {
+		Error         apperr.Detail `json:"error"`
+		RetryAfterSec int           `json:"retry_after_sec"`
+	}
+	_ = json.Unmarshal(denyRaw, &denyEnv)
+	if denyEnv.Error.Code != "PROVIDER_HOURLY_BUDGET_EXCEEDED" || denyEnv.RetryAfterSec <= 0 {
+		t.Fatalf("expected PROVIDER_HOURLY_BUDGET_EXCEEDED with retry_after_sec > 0, got %+v (%s)", denyEnv, string(denyRaw))
+	}
+
+	// OpenAI still under global cap ($1.50 + $1.00 = $2.50 <= $5.00) -> allowed!
+	authOpenAI := invoke("copatel_session_authorize", fmt.Sprintf(`{"session_id":%q,"wave":1,"method":"M1_KNOWN_SIG","cost_usd":1.0,"estimated_ev_usd":50000,"provider":"openai"}`, launched.SessionID))
+	if authOpenAI.IsError {
+		t.Fatalf("expected openai probe under global cap to succeed, got %+v", authOpenAI)
+	}
+
+	// Engage emergency stop -> BOTH session_start and session_authorize fail closed with EMERGENCY_STOP_ACTIVE.
+	if _, err := store.UpdateRuntimeConfig(hive.RuntimeConfig{EmergencyStop: true}); err != nil {
+		t.Fatalf("enable emergency stop: %v", err)
+	}
+	for _, tc := range []struct {
+		tool string
+		args string
+	}{
+		{"copatel_session_start", `{"target_url":"https://stopcock.example.com","budget_usd":20}`},
+		{"copatel_session_authorize", fmt.Sprintf(`{"session_id":%q,"wave":1,"method":"M1_KNOWN_SIG","cost_usd":0.1,"estimated_ev_usd":50000}`, launched.SessionID)},
+	} {
+		stopRes := invoke(tc.tool, tc.args)
+		raw, _ := json.Marshal(stopRes.StructuredContent)
+		if !stopRes.IsError || !strings.Contains(string(raw), "EMERGENCY_STOP_ACTIVE") {
+			t.Fatalf("expected EMERGENCY_STOP_ACTIVE on %s, got %s", tc.tool, string(raw))
+		}
+	}
+
+	// Corrupt swarm_config.json on fresh store -> fail-closed RUNTIME_CONFIG_STORAGE_ERROR.
+	corruptDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(corruptDir, "_global"), 0o700)
+	_ = os.WriteFile(filepath.Join(corruptDir, "_global", "swarm_config.json"), []byte("{corrupt"), 0o600)
+	corruptStore, _ := hive.NewStore(corruptDir)
+	corruptSrv := New(Config{Version: "v4.0.0", Hive: corruptStore})
+	cRes := corruptSrv.executeTool(context.Background(), "copatel_session_start", json.RawMessage(`{"target_url":"https://failclosed.example.com","budget_usd":20}`), nil)
+	cRaw, _ := json.Marshal(cRes.StructuredContent)
+	if !cRes.IsError || !strings.Contains(string(cRaw), "RUNTIME_CONFIG_STORAGE_ERROR") {
+		t.Fatalf("expected fail-closed RUNTIME_CONFIG_STORAGE_ERROR on corrupt swarm_config.json, got %s", string(cRaw))
+	}
+
+	// Unauthenticated HTTP copatel_session_authorize MUST NOT write _global/provider_budget.json or exhaust caps.
+	unauthDir := t.TempDir()
+	unauthStore, err := hive.NewStore(unauthDir)
+	if err != nil {
+		t.Fatalf("NewStore unauth: %v", err)
+	}
+	unauthSrv := New(Config{
+		Version:     "v4.0.0",
+		Hive:        unauthStore,
+		ProjectAuth: func(*http.Request) bool { return false },
+	})
+	unauthStart := unauthSrv.executeTool(context.Background(), "copatel_session_start", json.RawMessage(`{"target_url":"https://unauth.example.com","budget_usd":50}`), httptest.NewRequest(http.MethodPost, "/mcp", nil))
+	if unauthStart.IsError {
+		t.Fatalf("unauth session_start failed: %+v", unauthStart)
+	}
+	var unauthLaunch bridge.LaunchResult
+	uRaw, _ := json.Marshal(unauthStart.StructuredContent)
+	_ = json.Unmarshal(uRaw, &unauthLaunch)
+
+	unauthAuth := unauthSrv.executeTool(context.Background(), "copatel_session_authorize", json.RawMessage(fmt.Sprintf(`{"session_id":%q,"wave":1,"method":"M1_KNOWN_SIG","cost_usd":1.5,"estimated_ev_usd":50000,"provider":"anthropic"}`, unauthLaunch.SessionID)), httptest.NewRequest(http.MethodPost, "/mcp", nil))
+	if unauthAuth.IsError {
+		t.Fatalf("unauth session_authorize failed: %+v", unauthAuth)
+	}
+	if _, statErr := os.Stat(filepath.Join(unauthDir, "_global", "provider_budget.json")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected unauthenticated HTTP session_authorize not to create _global/provider_budget.json, statErr=%v", statErr)
+	}
+	if st := unauthStore.ProviderSpendStatus(time.Now().UTC()); st.GlobalSpentUSD != 0 {
+		t.Fatalf("expected unauthenticated HTTP session_authorize not to mutate provider spend ledger, got %+v", st)
 	}
 }

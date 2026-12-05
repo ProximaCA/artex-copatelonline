@@ -38,6 +38,12 @@ type mcpSessionRestoreArgs struct {
 	URL           string  `json:"url"`
 	Project       string  `json:"project"`
 	ProjectID     string  `json:"project_id"`
+	ProjectSlug   string  `json:"project_slug"`
+	Slug          string  `json:"slug"`
+	TaskID        string  `json:"task_id"`
+	Task          string  `json:"task"`
+	TaskMode      string  `json:"task_mode"`
+	Mode          string  `json:"mode"`
 	BudgetUSD     float64 `json:"budget_usd"`
 	Budget        float64 `json:"budget"`
 	TokenBudget   int64   `json:"token_budget"`
@@ -47,6 +53,12 @@ type mcpSessionRestoreArgs struct {
 	AgentID       string  `json:"agent_id"`
 	Agent         string  `json:"agent"`
 	Role          string  `json:"role"`
+}
+
+type mcpRestoreResponse struct {
+	bridge.LaunchResult
+	TaskResume *hive.TaskResumeResult `json:"task_resume,omitempty"`
+	ResumeBody *hive.TaskResumeBody   `json:"resume_body,omitempty"`
 }
 
 func (a mcpSessionRestoreArgs) resolvedExplorationID() string {
@@ -62,7 +74,15 @@ func (a mcpSessionRestoreArgs) resolvedTargetURL() string {
 }
 
 func (a mcpSessionRestoreArgs) resolvedProject() string {
-	return firstNonEmpty(a.Project, a.ProjectID)
+	return firstNonEmpty(a.Project, a.ProjectID, a.ProjectSlug, a.Slug)
+}
+
+func (a mcpSessionRestoreArgs) resolvedTaskID() string {
+	return firstNonEmpty(a.TaskID, a.Task)
+}
+
+func (a mcpSessionRestoreArgs) resolvedTaskMode() string {
+	return firstNonEmpty(a.TaskMode, a.Mode)
 }
 
 func (a mcpSessionRestoreArgs) resolvedBudgetUSD() float64 {
@@ -99,7 +119,7 @@ func (s *Server) executeSessionRestoreTool(ctx context.Context, rawArgs json.Raw
 	}
 	targetURL := req.resolvedTargetURL()
 	if targetURL != "" {
-		cleanTarget, targetErr := ValidateTargetURL(targetURL)
+		cleanTarget, targetErr := ValidateTargetURLForMode(targetURL, req.resolvedTaskMode())
 		if targetErr != nil {
 			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, targetErr.Error(), "Provide an http:// or https:// target URL with a non-empty host.", false))
 		}
@@ -107,6 +127,24 @@ func (s *Server) executeSessionRestoreTool(ctx context.Context, rawArgs json.Raw
 	}
 	expID := req.resolvedExplorationID()
 	tok := req.resolvedRestoreToken()
+	taskID := req.resolvedTaskID()
+	if expID == "" && tok == "" && taskID != "" {
+		proj := firstNonEmpty(req.resolvedProject(), hive.SlugifyTarget(targetURL, ""))
+		if proj == "" {
+			return errToolDetail(apperr.New(apperr.CodeMissingTargetURL, "project or target_url is required with task_id", "Provide project/slug or target_url alongside task_id.", false))
+		}
+		if s.cfg.Hive == nil {
+			return errToolDetail(apperr.New(apperr.CodeInternalError, "hive store is not configured", "", false))
+		}
+		taskCtx, err := s.cfg.Hive.RestoreTaskContext(proj, taskID)
+		if err != nil {
+			if errors.Is(err, hive.ErrTaskNotFound) {
+				return errToolDetail(apperr.New(apperr.CodeTaskNotFound, err.Error(), "Check task_id via copatel_swarm_board(action=\"status\").", false))
+			}
+			return errToolDetail(apperr.New(apperr.CodeInternalError, err.Error(), "Check project board storage permissions.", false))
+		}
+		return okTool(taskCtx)
+	}
 	if expID == "" {
 		return errToolDetail(apperr.New(apperr.CodeInvalidArgument, "exploration_id is required", "Pass exploration_id alongside restore_token.", false))
 	}
@@ -126,7 +164,74 @@ func (s *Server) executeSessionRestoreTool(ctx context.Context, rawArgs json.Raw
 	if err != nil {
 		return errToolDetail(classifyRestoreError(err))
 	}
+	if taskID != "" && s.cfg.Hive != nil {
+		projSlug := req.resolvedProject()
+		if res.WarmContext != nil && res.WarmContext.ProjectSlug != "" {
+			projSlug = res.WarmContext.ProjectSlug
+		}
+		if projSlug == "" {
+			projSlug = hive.SlugifyTarget(targetURL, "")
+		}
+		taskCtx, tErr := s.cfg.Hive.RestoreTaskContext(projSlug, taskID)
+		if errors.Is(tErr, hive.ErrTaskNotFound) && res.WarmContext != nil {
+			for _, kt := range res.WarmContext.KanbanTasks {
+				if strings.EqualFold(kt.ID, taskID) {
+					taskCtx = hive.TaskResumeResult{
+						ProjectSlug: projSlug,
+						Task:        kt,
+						ResumeBody:  kt.ResumeBody,
+						WarmContext: *res.WarmContext,
+					}
+					tErr = nil
+					break
+				}
+			}
+		}
+		if tErr != nil {
+			if errors.Is(tErr, hive.ErrTaskNotFound) {
+				return errToolDetail(apperr.New(apperr.CodeTaskNotFound, tErr.Error(), "Check task_id via copatel_swarm_board(action=\"status\").", false))
+			}
+			return errToolDetail(apperr.New(apperr.CodeInternalError, tErr.Error(), "Check project board storage permissions.", false))
+		}
+		if res.TaskID == "" {
+			res.TaskID = taskCtx.Task.ID
+		}
+		mergeTaskResumeIntoWarmContext(res.WarmContext, taskCtx.ResumeBody)
+		return okTool(mcpRestoreResponse{
+			LaunchResult: res,
+			TaskResume:   &taskCtx,
+			ResumeBody:   taskCtx.ResumeBody,
+		})
+	}
 	return okTool(res)
+}
+
+func mergeTaskResumeIntoWarmContext(warm *hive.WarmContext, body *hive.TaskResumeBody) {
+	if warm == nil || body == nil {
+		return
+	}
+	for _, line := range body.Scratchpad {
+		if trimmed := strings.TrimSpace(line); trimmed != "" && !slices.Contains(warm.Scratchpad, trimmed) {
+			warm.Scratchpad = append(warm.Scratchpad, trimmed)
+		}
+	}
+	for _, ep := range []string{body.LastEndpoint} {
+		if trimmed := strings.TrimSpace(ep); trimmed != "" && !slices.Contains(warm.KnownRoutes, trimmed) {
+			warm.KnownRoutes = append(warm.KnownRoutes, trimmed)
+		}
+	}
+	for _, de := range body.DeadEnds {
+		dup := false
+		for _, existing := range warm.DeadEnds {
+			if existing.Endpoint == de.Endpoint && existing.Method == de.Method && existing.Reason == de.Reason {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			warm.DeadEnds = append(warm.DeadEnds, de)
+		}
+	}
 }
 
 // tryRestoreInSessionStart implements the session_start extension-point:
@@ -656,24 +761,23 @@ func restoreToolDefinitions() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "copatel_session_restore",
-			"description": "Session-Resumption Hook: validate a deterministic short-lived restore_token (24h default) bound to exploration_id and immediately restore warm campaign context (all accumulated routes, findings, open leads, chain candidates, Kanban tasks, M3 branch state, and Wave-1/Wave-2 spend) after worker restart or timeout without cold re-engineering. Also supported as an automatic fallback extension-point inside copatel_session_start. Tool aliases: session_restore, restore_session, resume_session, copatel_resume, restore.",
+			"description": "Validate a short-lived restore_token bound to exploration_id to restore warm campaign context, optionally hydrating a Kanban task's ResumeBody via task_id.",
+			"annotations": statefulAnnotations(),
 			"inputSchema": map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"exploration_id": map[string]any{"type": "string", "description": "Exploration identifier bound to restore_token (alias: exploration)"},
-					"exploration":    map[string]any{"type": "string", "description": "Alias for exploration_id"},
-					"restore_token":  map[string]any{"type": "string", "description": "Deterministic short-lived HMAC token (crt1.*) issued during session_start or useful activity (aliases: resume_token, token)"},
-					"resume_token":   map[string]any{"type": "string", "description": "Alias for restore_token"},
-					"token":          map[string]any{"type": "string", "description": "Alias for restore_token"},
-					"target_url":     map[string]any{"type": "string", "description": "Optional target URL hint (aliases: target, url)"},
-					"project":        map[string]any{"type": "string", "description": "Optional project slug hint (alias: project_id)"},
-					"budget_usd":     map[string]any{"type": "number", "description": "Optional fresh USD budget override for the resumed iteration (alias: budget)"},
-					"token_budget":   map[string]any{"type": "integer", "description": "Optional fresh token budget override (alias: tokens)"},
-					"max_workers":    map[string]any{"type": "integer", "description": "Optional worker ceiling (alias: workers)"},
-					"agent_id":       map[string]any{"type": "string", "description": "Optional resuming worker agent ID (alias: agent)"},
-					"role":           map[string]any{"type": "string", "enum": []string{"scout", "forager", "alchemist", "critic", "guard"}, "description": "Optional worker colony role"},
-				},
+				"type":     "object",
 				"required": []string{"exploration_id", "restore_token"},
+				"properties": map[string]any{
+					"exploration_id": map[string]any{"type": "string"},
+					"restore_token":  map[string]any{"type": "string", "description": "Short-lived HMAC crt1.* token"},
+					"task_id":        map[string]any{"type": "string", "description": "Optional Kanban TASK-xxx ID to hydrate structured ResumeBody (facts/leads/dead_ends/scratchpad)"},
+					"target_url":     map[string]any{"type": "string"},
+					"project":        map[string]any{"type": "string"},
+					"budget_usd":     map[string]any{"type": "number"},
+					"token_budget":   map[string]any{"type": "integer"},
+					"max_workers":    map[string]any{"type": "integer"},
+					"agent_id":       map[string]any{"type": "string"},
+					"role":           map[string]any{"type": "string", "enum": enumRoles},
+				},
 			},
 		},
 	}

@@ -207,6 +207,7 @@ type EvalOptions struct {
 	ProofVault           *proof.Vault
 	ProjectSlug          string
 	ExplorationID        string
+	WireWitness          *proof.WireWitness
 }
 
 // Evaluate verifies raw HTTP evidence and computes asset-calibrated Expected Value (EV).
@@ -258,6 +259,7 @@ func sealVerdictIfConfigured(ev EvidenceBundle, v Verdict, opts EvalOptions) Ver
 			GoodhartRatio:         v.GoodhartRatio,
 			SignalsMatched:        slices.Clone(v.SignalsMatched),
 		},
+		WireWitness: opts.WireWitness,
 	})
 	if err != nil {
 		v.Accepted = false

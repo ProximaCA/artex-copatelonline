@@ -15,6 +15,61 @@ type swarmOverviewEnvelope struct {
 	ActiveSessions []validator.SessionSnapshot `json:"active_sessions"`
 }
 
+type authorizeRequest struct {
+	Wave         int      `json:"wave"`
+	Layer        string   `json:"layer"`
+	Method       string   `json:"method"`
+	AssetTier    string   `json:"asset_tier"`
+	BranchKey    string   `json:"branch_key"`
+	Branch       string   `json:"branch"`
+	TargetID     string   `json:"target_id"`
+	Endpoint     string   `json:"endpoint"`
+	Route        string   `json:"route"`
+	Path         string   `json:"path"`
+	CostUSD      *float64 `json:"cost_usd"`
+	Cost         *float64 `json:"cost"`
+	EstimatedEV  *float64 `json:"estimated_ev_usd"`
+	EstimatedEV2 *float64 `json:"estimated_ev"`
+	EV           *float64 `json:"ev"`
+	Tokens       int64    `json:"tokens"`
+	MadeProgress bool     `json:"made_progress"`
+	Hypothesis   string   `json:"hypothesis"`
+	Provider     string   `json:"provider"`
+	ChainDepth   int      `json:"chain_depth"`
+	ChainDeltaEV float64  `json:"chain_delta_ev"`
+}
+
+func (a authorizeRequest) resolvedBranch() string {
+	return firstNonEmptyHTTP(a.BranchKey, a.Branch, a.TargetID)
+}
+
+func (a authorizeRequest) resolvedEndpoint() string {
+	return firstNonEmptyHTTP(a.Endpoint, a.Route, a.Path)
+}
+
+func (a authorizeRequest) resolvedCost() float64 {
+	if a.CostUSD != nil {
+		return *a.CostUSD
+	}
+	if a.Cost != nil {
+		return *a.Cost
+	}
+	return 0
+}
+
+func (a authorizeRequest) resolvedEV() float64 {
+	if a.EstimatedEV != nil {
+		return *a.EstimatedEV
+	}
+	if a.EstimatedEV2 != nil {
+		return *a.EstimatedEV2
+	}
+	if a.EV != nil {
+		return *a.EV
+	}
+	return 0
+}
+
 func (e *Engine) handleSwarmOverview(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	if !e.authorizedProjectAccess(r) {
@@ -112,7 +167,8 @@ func (e *Engine) handleProjectBoardPost(w http.ResponseWriter, r *http.Request) 
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
 		return
 	}
-	if res.Action == "claim" || res.Action == "complete" || res.Action == "handoff" {
+	if res.Action == "claim" || res.Action == "complete" || res.Action == "handoff" ||
+		res.Action == "checkpoint" || res.Action == "reclaim" || res.Action == "resume" {
 		res.SessionResume = e.refreshHTTPCheckpoint(in.SessionID, in.TargetURL, res.ProjectSlug, "", "swarm board "+res.Action)
 	}
 	e.publishSwarmEvent("board.delta", map[string]any{

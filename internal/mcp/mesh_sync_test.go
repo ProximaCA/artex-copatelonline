@@ -615,3 +615,255 @@ func TestMCPSessionAuthorizeExplicitLayerRoutingWR07(t *testing.T) {
 		t.Fatalf("expected BanditDecision.Arm.Layer=%s (not L1_WEB default), got %s", planner.LayerInfra, dec.BanditDecision.Arm.Layer)
 	}
 }
+
+func TestMCPMeshFederationAll9DomainsV4(t *testing.T) {
+	coordHive, err := hive.NewStore(filepath.Join(t.TempDir(), "coord-v4-projects"))
+	if err != nil {
+		t.Fatalf("coordHive: %v", err)
+	}
+	coordRCI := rci.NewEngine(coordHive.BaseDir())
+	crdtStore := mesh.CRDTState{Project: "fed9-proj"}
+
+	key := make([]byte, 32)
+	for i := range key {
+		key[i] = byte(i + 11)
+	}
+	joinSecret := "mcp-mesh-v4-9domains"
+	auth, err := mesh.NewNodeAuthWithSecret(key, joinSecret)
+	if err != nil {
+		t.Fatalf("NewNodeAuthWithSecret: %v", err)
+	}
+
+	var seenOps []string
+	coord := mesh.NewCoordinator(mesh.CoordinatorConfig{
+		Auth:       auth,
+		JoinSecret: joinSecret,
+		Broker:     mesh.NewBroker(mesh.BrokerConfig{}),
+	})
+	coord.SetFallbackHandlers(func(_ context.Context, req mesh.SyncRequest) (mesh.SyncResponse, error) {
+		op := strings.ToLower(strings.TrimSpace(req.Op))
+		seenOps = append(seenOps, op)
+		switch op {
+		case "memory.record":
+			var in hive.RecordInput
+			_ = json.Unmarshal(req.Payload, &in)
+			if in.Project == "" {
+				in.Project = req.Project
+			}
+			res, recErr := coordHive.Record(in)
+			if recErr != nil {
+				return mesh.SyncResponse{OK: false, Code: apperr.CodeInvalidArgument, Error: recErr.Error(), HTTPStatus: http.StatusBadRequest}, nil
+			}
+			raw, _ := json.Marshal(res)
+			return mesh.SyncResponse{OK: true, Data: raw, HTTPStatus: http.StatusOK}, nil
+
+		case "memory.finish":
+			var p struct {
+				Project   string                  `json:"project"`
+				TargetURL string                  `json:"target_url"`
+				Budget    hive.SessionBudgetState `json:"budget"`
+			}
+			_ = json.Unmarshal(req.Payload, &p)
+			v, finErr := coordHive.EvaluateFinishGate(p.TargetURL, firstNonEmpty(p.Project, req.Project), p.Budget)
+			if finErr != nil {
+				return mesh.SyncResponse{OK: false, Code: apperr.CodeInvalidArgument, Error: finErr.Error(), HTTPStatus: http.StatusBadRequest}, nil
+			}
+			raw, _ := json.Marshal(v)
+			return mesh.SyncResponse{OK: true, Data: raw, HTTPStatus: http.StatusOK}, nil
+
+		case "brainstorm.op":
+			var in hive.BrainstormInput
+			_ = json.Unmarshal(req.Payload, &in)
+			if in.Project == "" {
+				in.Project = req.Project
+			}
+			bar, bErr := coordHive.Brainstorm(in)
+			if bErr != nil {
+				code := apperr.CodeInvalidArgument
+				if errors.Is(bErr, hive.ErrBrainstormNotFound) {
+					code = apperr.CodeBrainstormNotFound
+				}
+				return mesh.SyncResponse{OK: false, Code: code, Error: bErr.Error(), HTTPStatus: http.StatusBadRequest}, nil
+			}
+			raw, _ := json.Marshal(bar)
+			return mesh.SyncResponse{OK: true, Data: raw, HTTPStatus: http.StatusOK}, nil
+
+		case "rci.cycle":
+			var p struct {
+				Action         string                     `json:"action"`
+				Project        string                     `json:"project"`
+				TargetURL      string                     `json:"target_url"`
+				Session        *validator.SessionSnapshot `json:"session"`
+				AutoBrainstorm bool                       `json:"auto_brainstorm"`
+				ExportRCI2     bool                       `json:"export_rci2"`
+			}
+			_ = json.Unmarshal(req.Payload, &p)
+			slug := firstNonEmpty(p.Project, req.Project)
+			switch p.Action {
+			case "status":
+				st, stErr := coordRCI.Status(slug)
+				if stErr != nil {
+					return mesh.SyncResponse{OK: false, Code: apperr.CodeProjectNotFound, Error: stErr.Error(), HTTPStatus: http.StatusNotFound}, nil
+				}
+				raw, _ := json.Marshal(st)
+				return mesh.SyncResponse{OK: true, Data: raw, HTTPStatus: http.StatusOK}, nil
+			case "diagnose":
+				pm, _ := coordHive.LoadExisting(p.TargetURL, slug)
+				raw, _ := json.Marshal(rci.Diagnose(pm, p.Session))
+				return mesh.SyncResponse{OK: true, Data: raw, HTTPStatus: http.StatusOK}, nil
+			default:
+				pm, _ := coordHive.LoadOrInitWithMode(p.TargetURL, slug, "")
+				rep, cErr := coordRCI.Cycle(rci.CycleInput{Memory: pm, Session: p.Session, ExportRCI2: p.ExportRCI2})
+				if cErr != nil {
+					return mesh.SyncResponse{OK: false, Code: apperr.CodeInvalidArgument, Error: cErr.Error(), HTTPStatus: http.StatusBadRequest}, nil
+				}
+				raw, _ := json.Marshal(rep)
+				return mesh.SyncResponse{OK: true, Data: raw, HTTPStatus: http.StatusOK}, nil
+			}
+
+		case "lesson.op":
+			var in hive.LessonInput
+			_ = json.Unmarshal(req.Payload, &in)
+			if strings.EqualFold(in.Action, "record") {
+				saved, lErr := coordHive.RecordLesson(in)
+				if lErr != nil {
+					return mesh.SyncResponse{OK: false, Code: apperr.CodeInvalidArgument, Error: lErr.Error(), HTTPStatus: http.StatusBadRequest}, nil
+				}
+				raw, _ := json.Marshal(map[string]any{"lesson": saved, "cheatsheet": coordHive.TopCheatsheetLines(10)})
+				return mesh.SyncResponse{OK: true, Data: raw, HTTPStatus: http.StatusOK}, nil
+			}
+			list, _ := coordHive.ListLessons()
+			raw, _ := json.Marshal(map[string]any{"lessons": list, "cheatsheet": coordHive.TopCheatsheetLines(10)})
+			return mesh.SyncResponse{OK: true, Data: raw, HTTPStatus: http.StatusOK}, nil
+
+		case "crdt.merge":
+			var incoming mesh.CRDTState
+			_ = json.Unmarshal(req.Payload, &incoming)
+			merged, changed := mesh.MergeCRDT(crdtStore, incoming)
+			crdtStore = merged
+			raw, _ := json.Marshal(mesh.CRDTMergeResponse{State: merged, Changed: changed})
+			return mesh.SyncResponse{OK: true, Data: raw, HTTPStatus: http.StatusOK}, nil
+
+		default:
+			return handleCoordinatorSyncForMCPTest(coordHive, req), nil
+		}
+	}, nil)
+
+	mux := http.NewServeMux()
+	coord.RegisterRoutes(mux)
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	httpSrv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	mesh.ConfigureServerProtocols(httpSrv, true)
+	go func() { _ = httpSrv.Serve(ln) }()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(ctx)
+	})
+
+	client, err := mesh.NewClient(mesh.ClientConfig{
+		CoordinatorURL: "http://" + ln.Addr().String(),
+		JoinSecret:     joinSecret,
+		NodeID:         "worker-v4",
+		Role:           "worker",
+		AllowH2C:       true,
+		Timeout:        5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if _, err := client.Join(context.Background()); err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+
+	workerHive, _ := hive.NewStore(filepath.Join(t.TempDir(), "worker-v4-projects"))
+	srv := New(Config{Hive: workerHive, MeshClient: client})
+
+	// 1. memory.record -> lands on coordHive, NOT workerHive.
+	if res := srv.executeTool(context.Background(), "copatel_memory_record", json.RawMessage(`{
+		"slug": "fed9-proj",
+		"target_url": "https://fed9.example.com",
+		"endpoint": "/api/v1/export",
+		"severity": "medium",
+		"category": "idor_read",
+		"summary": "Cross-tenant export leak"
+	}`), nil); res.IsError {
+		t.Fatalf("federated memory.record failed: %+v", res)
+	}
+	if pm, err := coordHive.LoadExisting("", "fed9-proj"); err != nil || len(pm.Findings) != 1 {
+		t.Fatalf("expected finding persisted on coordHive via memory.record, got %+v (err=%v)", pm, err)
+	}
+
+	// 2. memory.finish -> evaluates finish gate on coordHive.
+	finRes := srv.executeTool(context.Background(), "copatel_finish_check", json.RawMessage(`{"slug":"fed9-proj"}`), nil)
+	if finRes.IsError {
+		t.Fatalf("federated memory.finish failed: %+v", finRes)
+	}
+
+	// 3. brainstorm.op -> open + propose federated on coordHive with bar_id/proposal_id and omitted seats[].
+	if res := srv.executeTool(context.Background(), "copatel_hive_brainstorm", json.RawMessage(`{"slug":"fed9-proj","action":"open","topic":"fed9"}`), nil); res.IsError {
+		t.Fatalf("federated brainstorm open failed: %+v", res)
+	}
+	propRes := srv.executeTool(context.Background(), "copatel_hive_brainstorm", json.RawMessage(`{"slug":"fed9-proj","action":"propose","agent_id":"bee-1","hypothesis":"Chain export"}`), nil)
+	if propRes.IsError {
+		t.Fatalf("federated brainstorm propose failed: %+v", propRes)
+	}
+	propRaw, _ := json.Marshal(propRes.StructuredContent)
+	if !strings.Contains(string(propRaw), `"proposal_id"`) || strings.Contains(string(propRaw), `"seats"`) {
+		t.Fatalf("expected federated brainstorm propose with proposal_id and without seats, got %s", string(propRaw))
+	}
+
+	// 4. rci.cycle -> cycle + status federated on coordRCI.
+	if res := srv.executeTool(context.Background(), "copatel_rci_cycle", json.RawMessage(`{"slug":"fed9-proj","action":"cycle"}`), nil); res.IsError {
+		t.Fatalf("federated rci.cycle failed: %+v", res)
+	}
+	if res := srv.executeTool(context.Background(), "copatel_rci_cycle", json.RawMessage(`{"slug":"fed9-proj","action":"status"}`), nil); res.IsError {
+		t.Fatalf("federated rci.cycle status failed: %+v", res)
+	}
+
+	// 5. lesson.op -> record + list federated on coordHive.
+	if res := srv.executeTool(context.Background(), "copatel_lesson_record", json.RawMessage(`{"action":"record","scope":"tool_call","tool":"copatel_validate","mistake":"omitted baseline","correct_usage":"include baseline sample"}`), nil); res.IsError {
+		t.Fatalf("federated lesson.op record failed: %+v", res)
+	}
+	if res := srv.executeTool(context.Background(), "copatel_lesson_record", json.RawMessage(`{"action":"list"}`), nil); res.IsError {
+		t.Fatalf("federated lesson.op list failed: %+v", res)
+	}
+	if lessons, err := coordHive.ListLessons(); err != nil || len(lessons) != 1 {
+		t.Fatalf("expected lesson persisted on coordHive via lesson.op, got %+v (err=%v)", lessons, err)
+	}
+
+	// 6. crdt.merge -> direct SyncMeshCRDTMerge + best-effort hook inside copatel_project_context.
+	merged, mergeErr := srv.SyncMeshCRDTMerge(context.Background(), mesh.CRDTState{
+		Project: "fed9-proj",
+		Findings: map[string]mesh.CRDTItem{
+			"F-001": {ID: "F-001", Kind: "medium", Summary: "Cross-tenant export leak", HitCount: 1},
+		},
+	})
+	if mergeErr != nil || !merged.Changed || len(merged.State.Findings) != 1 {
+		t.Fatalf("expected crdt.merge to advance state, got merged=%+v err=%+v", merged, mergeErr)
+	}
+	ctxRes := srv.executeTool(context.Background(), "copatel_project_context", json.RawMessage(`{"slug":"fed9-proj"}`), nil)
+	if ctxRes.IsError {
+		t.Fatalf("federated project_context failed: %+v", ctxRes)
+	}
+	ctxRaw, _ := json.Marshal(ctxRes.StructuredContent)
+	if !strings.Contains(string(ctxRaw), `"crdt_synced":true`) {
+		t.Fatalf("expected crdt_synced=true in federated project_context, got %s", string(ctxRaw))
+	}
+
+	for _, wantOp := range []string{"memory.record", "memory.finish", "brainstorm.op", "rci.cycle", "lesson.op", "crdt.merge"} {
+		found := false
+		for _, op := range seenOps {
+			if op == wantOp {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected federated RPC op %q to be invoked, seen=%v", wantOp, seenOps)
+		}
+	}
+}

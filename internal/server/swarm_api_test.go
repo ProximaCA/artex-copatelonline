@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -117,5 +119,72 @@ func TestSwarmHQEndpointAuthAndBoardLifecycle(t *testing.T) {
 	}
 	if ov.Operator.OperatorName != "Chief Alchemist" || len(ov.Agents) != 1 || ov.ActiveBoard.Stats.InProgressCount != 1 {
 		t.Fatalf("unexpected overview payload: op=%q agents=%d in_progress=%d", ov.Operator.OperatorName, len(ov.Agents), ov.ActiveBoard.Stats.InProgressCount)
+	}
+}
+
+func TestSwarmAPIStorageErrorsAndSwarmHTMLHardening(t *testing.T) {
+	dir := t.TempDir()
+	store, err := hive.NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	eng := NewWithOptions(Options{
+		Version:    "2.8.0-test",
+		AdminToken: "secret-tok",
+		Hive:       store,
+	})
+	h := eng.Handler()
+
+	// WR-09 & IN-04: verify hardened JS invariants in embedded swarm.html.
+	reqUI := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/swarm", nil)
+	recUI := httptest.NewRecorder()
+	h.ServeHTTP(recUI, reqUI)
+	body := recUI.Body.String()
+	for _, needle := range []string{
+		`/(?:^#|[&#])key=([^&]+)/`,
+		`document.activeElement !== opNameEl`,
+		`refreshLive(false)`,
+		`task.owner_agent_id`,
+		`- lastCamX`,
+	} {
+		if !strings.Contains(body, needle) {
+			t.Fatalf("GET /swarm missing expected hardened JS snippet %q", needle)
+		}
+	}
+
+	// CR-04 & WR-11: corrupt memory.json sync and corrupt board.json overview return HTTP 500 without leaking host paths.
+	slug := hive.SlugifyTarget("", "corrupt-http")
+	projDir := filepath.Join(dir, slug)
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "memory.json"), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatalf("write corrupt memory.json: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "board.json"), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatalf("write corrupt board.json: %v", err)
+	}
+
+	reqSync := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/projects/board", bytes.NewBufferString(`{"project":"corrupt-http","action":"sync"}`))
+	reqSync.Header.Set("Content-Type", "application/json")
+	reqSync.Header.Set("Authorization", "Bearer secret-tok")
+	recSync := httptest.NewRecorder()
+	h.ServeHTTP(recSync, reqSync)
+	if recSync.Code != http.StatusInternalServerError {
+		t.Fatalf("POST /api/v1/projects/board sync corrupt memory = %d, want 500 (%s)", recSync.Code, recSync.Body.String())
+	}
+	if strings.Contains(recSync.Body.String(), dir) {
+		t.Fatalf("sync 500 leaked host path %q: %s", dir, recSync.Body.String())
+	}
+
+	reqOv := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/v1/swarm/overview?project=corrupt-http", nil)
+	reqOv.Header.Set("Authorization", "Bearer secret-tok")
+	recOv := httptest.NewRecorder()
+	h.ServeHTTP(recOv, reqOv)
+	if recOv.Code != http.StatusInternalServerError {
+		t.Fatalf("GET /api/v1/swarm/overview corrupt board = %d, want 500 (%s)", recOv.Code, recOv.Body.String())
+	}
+	if strings.Contains(recOv.Body.String(), dir) {
+		t.Fatalf("overview 500 leaked host path %q: %s", dir, recOv.Body.String())
 	}
 }

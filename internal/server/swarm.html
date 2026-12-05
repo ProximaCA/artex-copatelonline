@@ -323,11 +323,15 @@
   const STORAGE_KEY = 'copatel_admin_key';
 
   let adminKey = sessionStorage.getItem(STORAGE_KEY) || '';
-  if (location.hash && location.hash.includes('key=')) {
-    const m = location.hash.match(/key=([^&]+)/);
+  if (location.hash) {
+    const m = location.hash.match(/(?:^#|[&#])key=([^&]+)/);
     if (m && m[1]) {
-      adminKey = decodeURIComponent(m[1]);
-      sessionStorage.setItem(STORAGE_KEY, adminKey);
+      try {
+        adminKey = decodeURIComponent(m[1]);
+        sessionStorage.setItem(STORAGE_KEY, adminKey);
+      } catch (_) {
+        adminKey = '';
+      }
       history.replaceState(null, '', location.pathname + location.search);
     }
   }
@@ -337,6 +341,7 @@
   let liveMode = false;
   let paused = false;
   let cinemaMode = false;
+  let lastCamX = 0;
   let selectedAgentId = '';
   let state = makeDemoState();
   let sprites = [];
@@ -442,7 +447,7 @@
     }
     // Legs (animated step)
     const step = typingPhase % 2 === 0 ? 0 : 1;
-    px(4, 10, pal[0]); px(7, 10 + (step ? 0 : 0), pal[0]);
+    px(4, 10, pal[0]); px(7, 10, pal[0]);
     px(4, 11 - step, pal[1]); px(7, 10 + step, pal[1]);
 
     // Archetype ears / wings / cape accents
@@ -533,9 +538,9 @@
     ctx.fillRect(0, 0, W, H);
 
     // Subtle cinema camera pan offset
-    const camX = cinemaMode ? Math.round(Math.sin(frameTick * 0.015) * 18) : 0;
+    lastCamX = cinemaMode ? Math.round(Math.sin(frameTick * 0.015) * 18) : 0;
     ctx.save();
-    ctx.translate(camX, 0);
+    ctx.translate(lastCamX, 0);
 
     // Pixel honeycomb/grid floor
     const ts = 24;
@@ -676,8 +681,11 @@
       : `<option value="${esc(curVal)}">${esc(curVal || 'swarm-hq')}</option>`;
 
     // Operator RPG Sheet
-    document.getElementById('opLevelBadge').textContent = 'LV.' + (op.level || 1);
-    document.getElementById('opNameInput').value = op.operator_name || 'Hive Operator';
+    document.getElementById('opLevelBadge').textContent = 'LV.' + Number(op.level || 1);
+    const opNameEl = document.getElementById('opNameInput');
+    if (document.activeElement !== opNameEl) {
+      opNameEl.value = op.operator_name || 'Hive Operator';
+    }
     document.getElementById('opTitle').textContent = (op.title || 'Home Operator') + ' · ' + ((op.avatar && op.avatar.accessory) || 'visor');
     const prevFloor = Math.pow(Math.max(0, (op.level || 1) - 1), 2) * 100;
     const nextCap = op.next_level_xp || 100;
@@ -770,7 +778,7 @@
       return `<div class="branch-col"><div class="branch-title">${br.title}</div>${nodes.map(a => {
         const p = Math.min(100, Math.round((a.progress / Math.max(1, a.target)) * 100));
         return `<div class="ach-node${a.unlocked ? ' unlocked' : ''}">
-          <div class="ach-top"><span>${a.unlocked ? '&#9733; ' : '&#9675; '}${esc(a.name)}</span><span class="ach-xp">+${a.xp_reward} XP</span></div>
+          <div class="ach-top"><span>${a.unlocked ? '&#9733; ' : '&#9675; '}${esc(a.name)}</span><span class="ach-xp">+${fmtNum(a.xp_reward)} XP</span></div>
           <div class="sub">${esc(a.description)}</div>
           <div class="ach-prog"><div style="width:${p}%"></div></div>
           <div class="sub" style="margin-top:3px">${fmtNum(a.progress)} / ${fmtNum(a.target)} ${a.unlocked ? '· UNLOCKED' : ''}</div>
@@ -785,13 +793,13 @@
         <td><canvas id="av_${idx}" class="avatar-sm" width="32" height="32"></canvas> <strong style="margin-left:6px">${esc(a.agent_id)}</strong></td>
         <td><span class="role-tag">${esc(a.role)}</span> <span class="sub">${esc(a.title)}</span></td>
         <td><span class="dot dot-${esc(a.status)}"></span>${esc(a.status)}${a.current_task_id ? ' · ' + esc(a.current_task_id) : ''}</td>
-        <td><strong>Lv.${a.level || 1}</strong> <span class="sub">(${fmtNum(a.xp)} XP)</span></td>
+        <td><strong>Lv.${Number(a.level || 1)}</strong> <span class="sub">(${fmtNum(a.xp)} XP)</span></td>
         <td>${fmtNum(a.sessions_launched)}</td>
         <td>${fmtNum(a.tasks_completed)} / ${fmtNum(a.tasks_claimed)}</td>
         <td>${fmtDur(a.duration_sec)}</td>
         <td>${fmtNum(a.tokens_used)}</td>
         <td>$${Number(a.cost_usd || 0).toFixed(2)} / <strong style="color:var(--accent)">$${fmtNum(Math.round(a.ev_captured_usd || 0))}</strong></td>
-        <td>${a.verified_proofs || 0} / ${a.chains_verified || 0}</td>
+        <td>${fmtNum(a.verified_proofs)} / ${fmtNum(a.chains_verified)}</td>
       </tr>`).join('') || '<tr><td colspan="10" class="sub">No agent telemetry recorded yet.</td></tr>';
     agents.forEach((a, idx) => renderAvatarCanvas(document.getElementById('av_' + idx), a.avatar));
 
@@ -810,7 +818,7 @@
     const a = (state.agents || []).find(x => x.agent_id === id);
     const box = document.getElementById('inspectorBox');
     if (!a) return;
-    box.innerHTML = `<strong style="color:#fff">${esc(a.agent_id)}</strong> (${esc(a.title)}, Lv.${a.level} · ${fmtNum(a.xp)} XP) &middot; Seed <code>${esc(a.avatar && a.avatar.seed)}</code> (${esc(a.avatar && a.avatar.archetype)}/${esc(a.avatar && a.avatar.accessory)})<br>Active: <strong>${esc(a.current_task_title || a.status)}</strong> &middot; ${fmtNum(a.tokens_used)} tokens &middot; ${fmtDur(a.duration_sec)} &middot; EV $${fmtNum(Math.round(a.ev_captured_usd || 0))}`;
+    box.innerHTML = `<strong style="color:#fff">${esc(a.agent_id)}</strong> (${esc(a.title)}, Lv.${Number(a.level || 1)} · ${fmtNum(a.xp)} XP) &middot; Seed <code>${esc(a.avatar && a.avatar.seed)}</code> (${esc(a.avatar && a.avatar.archetype)}/${esc(a.avatar && a.avatar.accessory)})<br>Active: <strong>${esc(a.current_task_title || a.status)}</strong> &middot; ${fmtNum(a.tokens_used)} tokens &middot; ${fmtDur(a.duration_sec)} &middot; EV $${fmtNum(Math.round(a.ev_captured_usd || 0))}`;
     document.getElementById('selectedAgentHint').textContent = 'Inspecting: ' + a.agent_id;
   };
 
@@ -819,14 +827,19 @@
     if (adminKey) headers['Authorization'] = 'Bearer ' + adminKey;
     const res = await fetch(path, Object.assign({}, opts, { headers }));
     if (res.status === 401) throw new Error('UNAUTHORIZED');
-    const data = await res.json();
+    let data = {};
+    try {
+      data = await res.json();
+    } catch (_) {
+      data = {};
+    }
     if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
     return data;
   }
 
-  async function refreshLive() {
+  async function refreshLive(useSelectedProject = liveMode) {
     if (!adminKey) { liveMode = false; renderUI(); return; }
-    const proj = document.getElementById('projectSelect').value;
+    const proj = useSelectedProject ? document.getElementById('projectSelect').value : '';
     try {
       const qs = proj ? ('?project=' + encodeURIComponent(proj)) : '';
       state = await apiFetch('/api/v1/swarm/overview' + qs, { method: 'GET', headers: {} });
@@ -837,19 +850,25 @@
         liveMode = false;
         document.getElementById('arenaTicker').textContent = 'Invalid or missing Admin Key — running safe local Demo Sandbox.';
         renderUI();
+      } else {
+        document.getElementById('arenaTicker').textContent = 'Live sync error: ' + e.message;
       }
     }
   }
 
   window._boardAct = async (action, taskId) => {
     const slug = (state.active_board && state.active_board.project_slug) || state.active_project || 'swarm-hq';
-    const actor = (document.getElementById('msgAgent').value || 'operator').trim() || 'operator';
+    const tasks = (state.active_board && state.active_board.tasks) || [];
+    const task = tasks.find(x => x.id === taskId);
+    const inputActor = (document.getElementById('msgAgent').value || '').trim();
+    const actor = ((action === 'complete' || action === 'release') && task && task.owner_agent_id)
+      ? task.owner_agent_id
+      : (inputActor || 'operator');
     if (!liveMode) {
-      const t = (state.active_board.tasks || []).find(x => x.id === taskId);
-      if (t) {
-        if (action === 'claim') { t.column = 'in_progress'; t.owner_agent_id = actor; }
-        if (action === 'complete') { t.column = 'done'; t.resolution = 'verified'; state.operator.xp += 80; state.operator.total_tasks_completed++; spawnSparkles(380, 170, '#fbbf24', 18); }
-        if (action === 'release') { t.column = 'todo'; t.owner_agent_id = ''; }
+      if (task) {
+        if (action === 'claim') { task.column = 'in_progress'; task.owner_agent_id = actor; }
+        if (action === 'complete') { task.column = 'done'; task.resolution = 'verified'; state.operator.xp += 80; state.operator.total_tasks_completed++; spawnSparkles(380, 170, '#fbbf24', 18); }
+        if (action === 'release') { task.column = 'todo'; task.owner_agent_id = ''; }
       }
       renderUI();
       return;
@@ -860,7 +879,7 @@
         body: JSON.stringify({ project: slug, action, task_id: taskId, agent_id: actor, resolution: action === 'complete' ? 'verified' : '' })
       });
       spawnSparkles(380, 170, '#34d399', 16);
-      await refreshLive();
+      await refreshLive(true);
     } catch (err) {
       document.getElementById('arenaTicker').textContent = 'Board error: ' + err.message;
     }
@@ -868,61 +887,85 @@
 
   document.getElementById('addTaskForm').addEventListener('submit', async (ev) => {
     ev.preventDefault();
-    const title = document.getElementById('newTaskTitle').value.trim();
+    const titleEl = document.getElementById('newTaskTitle');
+    const title = titleEl.value.trim();
     if (!title) return;
     const prio = document.getElementById('newTaskPrio').value;
     const role = document.getElementById('newTaskRole').value;
     const slug = (state.active_board && state.active_board.project_slug) || state.active_project || 'swarm-hq';
-    document.getElementById('newTaskTitle').value = '';
     if (!liveMode) {
+      titleEl.value = '';
       state.active_board.tasks.push({ id: 'TASK-' + String(state.active_board.tasks.length + 10), title, column: 'todo', priority: prio, role });
       renderUI();
       return;
     }
-    await apiFetch('/api/v1/projects/board', { method: 'POST', body: JSON.stringify({ project: slug, action: 'add', title, priority: prio, role }) });
-    await refreshLive();
+    try {
+      await apiFetch('/api/v1/projects/board', { method: 'POST', body: JSON.stringify({ project: slug, action: 'add', title, priority: prio, role }) });
+      titleEl.value = '';
+      await refreshLive(true);
+    } catch (err) {
+      document.getElementById('arenaTicker').textContent = 'Add task error: ' + err.message;
+    }
   });
 
   document.getElementById('msgForm').addEventListener('submit', async (ev) => {
     ev.preventDefault();
-    const body = document.getElementById('msgBody').value.trim();
+    const bodyEl = document.getElementById('msgBody');
+    const body = bodyEl.value.trim();
     if (!body) return;
     const from = document.getElementById('msgAgent').value.trim() || 'operator';
     const kind = document.getElementById('msgKind').value;
     const slug = (state.active_board && state.active_board.project_slug) || state.active_project || 'swarm-hq';
-    document.getElementById('msgBody').value = '';
     if (!liveMode) {
+      bodyEl.value = '';
       state.active_board.messages.push({ id: 'MSG-DEMO', from_agent: from, to_agent: 'all', kind, body });
       renderUI();
       return;
     }
-    await apiFetch('/api/v1/projects/board', { method: 'POST', body: JSON.stringify({ project: slug, action: 'post', agent_id: from, kind, message: body }) });
-    await refreshLive();
+    try {
+      await apiFetch('/api/v1/projects/board', { method: 'POST', body: JSON.stringify({ project: slug, action: 'post', agent_id: from, kind, message: body }) });
+      bodyEl.value = '';
+      await refreshLive(true);
+    } catch (err) {
+      document.getElementById('arenaTicker').textContent = 'Relay message error: ' + err.message;
+    }
   });
 
   document.getElementById('syncBoardBtn').addEventListener('click', async () => {
     const slug = (state.active_board && state.active_board.project_slug) || state.active_project || 'swarm-hq';
     if (!liveMode) { spawnSparkles(260, 160, '#38bdf8', 14); return; }
-    await apiFetch('/api/v1/projects/board', { method: 'POST', body: JSON.stringify({ project: slug, action: 'sync' }) });
-    await refreshLive();
+    try {
+      await apiFetch('/api/v1/projects/board', { method: 'POST', body: JSON.stringify({ project: slug, action: 'sync' }) });
+      await refreshLive(true);
+    } catch (err) {
+      document.getElementById('arenaTicker').textContent = 'Sync board error: ' + err.message;
+    }
   });
 
   document.getElementById('saveOpBtn').addEventListener('click', async () => {
-    const name = document.getElementById('opNameInput').value.trim();
+    const opNameEl = document.getElementById('opNameInput');
+    const name = opNameEl.value.trim();
     if (!name) return;
     if (!liveMode) { state.operator.operator_name = name; renderUI(); return; }
-    await apiFetch('/api/v1/swarm/profile', { method: 'POST', body: JSON.stringify({ operator_name: name }) });
-    await refreshLive();
+    try {
+      await apiFetch('/api/v1/swarm/profile', { method: 'POST', body: JSON.stringify({ operator_name: name }) });
+      opNameEl.blur();
+      await refreshLive(true);
+    } catch (err) {
+      document.getElementById('arenaTicker').textContent = 'Save operator error: ' + err.message;
+    }
   });
 
   document.getElementById('connectBtn').addEventListener('click', () => {
     adminKey = keyInput.value.trim();
     if (adminKey) sessionStorage.setItem(STORAGE_KEY, adminKey);
     else sessionStorage.removeItem(STORAGE_KEY);
-    refreshLive();
+    refreshLive(false);
   });
-  document.getElementById('refreshBtn').addEventListener('click', refreshLive);
-  document.getElementById('projectSelect').addEventListener('change', refreshLive);
+  document.getElementById('refreshBtn').addEventListener('click', () => refreshLive(liveMode));
+  document.getElementById('projectSelect').addEventListener('change', () => {
+    if (liveMode) refreshLive(true);
+  });
   document.getElementById('themeSelect').addEventListener('change', (ev) => {
     document.body.className = ev.target.value === 'arcade' ? 'theme-arcade' : ev.target.value === 'guild' ? 'theme-guild' : '';
   });
@@ -937,7 +980,7 @@
 
   document.getElementById('arena').addEventListener('click', (ev) => {
     const rect = ev.target.getBoundingClientRect();
-    const cx = (ev.clientX - rect.left) * (ev.target.width / rect.width);
+    const cx = (ev.clientX - rect.left) * (ev.target.width / rect.width) - lastCamX;
     const cy = (ev.clientY - rect.top) * (ev.target.height / rect.height);
     for (const s of sprites) {
       if (cx >= s.x - 10 && cx <= s.x + 48 && cy >= s.y - 14 && cy <= s.y + 52) {
@@ -961,9 +1004,9 @@
   });
 
   renderUI();
-  if (adminKey) refreshLive();
+  if (adminKey) refreshLive(false);
   requestAnimationFrame(drawArena);
-  setInterval(() => { if (liveMode && !document.hidden) refreshLive(); }, 5000);
+  setInterval(() => { if (liveMode && !document.hidden) refreshLive(true); }, 5000);
 })();
 </script>
 </body>

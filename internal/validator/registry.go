@@ -117,5 +117,5 @@ func NewSessionID() string {
 func generateSessionID() string {
 	var buf [6]byte
 	_, _ = rand.Read(buf[:])
-	return "copatel-" + hex.EncodeToString(buf[:])
+	return "sess-" + hex.EncodeToString(buf[:])
 }

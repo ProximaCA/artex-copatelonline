@@ -369,29 +369,64 @@ func runValidate(args []string, stdin io.Reader, stdout, stderr io.Writer) error
 	fs := flag.NewFlagSet("validate", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	inputPath := fs.String("input", "-", "path to evidence JSON file ('-' for stdin)")
+	captureID := fs.String("capture-id", "", "optional wire proxy capture ID (cap-...) for wire-attested validation")
+	baselineCapID := fs.String("baseline-capture-id", "", "optional wire proxy baseline capture ID")
+	proxyURL := fs.String("proxy-url", "", "loopback wire proxy URL (defaults to COPATEL_PROXY_URL)")
+	proxyToken := fs.String("proxy-token", "", "bearer token for local wire proxy capture API (defaults to COPATEL_PROXY_TOKEN when COPATEL_PROXY_URL is set)")
+	layer := fs.String("layer", "", "optional layer override when using --capture-id")
+	method := fs.String("method", "", "optional method override when using --capture-id")
+	projectsDir := fs.String("projects-dir", os.Getenv("COPATEL_PROJECTS_DIR"), "optional projects directory to seal proof receipt")
+	projectSlug := fs.String("project", "", "optional project slug to seal proof receipt when --projects-dir is set")
 	_ = fs.Bool("json", true, "output validation verdict as JSON (always enabled)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	if stdin == nil {
-		stdin = os.Stdin
-	}
-	r := stdin
-	if *inputPath != "-" {
-		f, err := os.Open(*inputPath)
+	var (
+		bundle   validator.EvidenceBundle
+		evalOpts validator.EvalOptions
+	)
+	if cleanCap := strings.TrimSpace(*captureID); cleanCap != "" {
+		pURL, pTok, err := validator.ResolveWireProxyTarget(*proxyURL, *proxyToken, os.Getenv("COPATEL_PROXY_URL"), os.Getenv("COPATEL_PROXY_TOKEN"))
 		if err != nil {
 			return err
 		}
-		defer func() { _ = f.Close() }()
-		r = f
+		wireBundle, ww, err := validator.FetchWireEvidence(context.Background(), pURL, pTok, cleanCap, *baselineCapID, *layer, *method)
+		if err != nil {
+			return err
+		}
+		bundle = wireBundle
+		evalOpts.WireWitness = ww
+	} else {
+		if stdin == nil {
+			stdin = os.Stdin
+		}
+		r := stdin
+		if *inputPath != "-" {
+			f, err := os.Open(*inputPath)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = f.Close() }()
+			r = f
+		}
+		if err := json.NewDecoder(io.LimitReader(r, maxCLIValidateBytes)).Decode(&bundle); err != nil {
+			return fmt.Errorf("parse evidence JSON: %w", err)
+		}
 	}
-
-	var bundle validator.EvidenceBundle
-	if err := json.NewDecoder(io.LimitReader(r, maxCLIValidateBytes)).Decode(&bundle); err != nil {
-		return fmt.Errorf("parse evidence JSON: %w", err)
+	if strings.TrimSpace(*projectsDir) != "" && strings.TrimSpace(*projectSlug) != "" {
+		st, err := hive.NewStore(*projectsDir)
+		if err != nil {
+			return fmt.Errorf("open projects store: %w", err)
+		}
+		v, err := st.OpenProofVault(*projectSlug)
+		if err != nil {
+			return fmt.Errorf("open proof vault: %w", err)
+		}
+		evalOpts.ProofVault = v
+		evalOpts.ProjectSlug = hive.SlugifyTarget("", *projectSlug)
 	}
-	verdict := validator.Evaluate(bundle)
+	verdict := validator.EvaluateWithOptions(bundle, evalOpts)
 	enc := json.NewEncoder(stdout)
 	enc.SetIndent("", "  ")
 	if err := enc.Encode(verdict); err != nil {

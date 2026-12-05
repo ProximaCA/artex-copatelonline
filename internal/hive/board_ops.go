@@ -56,6 +56,8 @@ type BoardInput struct {
 	EVUSD         float64         `json:"ev_usd,omitempty"`
 	LeaseMinutes  int             `json:"lease_minutes,omitempty"`
 	FenceEpoch    uint64          `json:"fence_epoch,omitempty"`
+	RestoreToken  string          `json:"restore_token,omitempty"`
+	ExplorationID string          `json:"exploration_id,omitempty"`
 	ResumeBody    *TaskResumeBody `json:"resume_body,omitempty"`
 }
 
@@ -205,6 +207,11 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		s.mu.Unlock()
 	}
 
+	allowTakeover := false
+	if (action == "reclaim" || action == "resume") && strings.TrimSpace(in.RestoreToken) != "" {
+		allowTakeover = s.VerifyRestoreToken(slug, in.ExplorationID, in.RestoreToken)
+	}
+
 	s.boardMu.Lock()
 	board, existedBefore, rollback, err := s.beginBoardTxLocked(slug, in.TargetURL, syncPM != nil)
 	if err != nil {
@@ -304,7 +311,7 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		}
 		leaseUntil := now.Add(leaseTTL).Format(time.RFC3339)
 
-		idx, claimErr := selectTaskForClaim(board.Tasks, strings.TrimSpace(in.TaskID), agentID, role, now)
+		idx, claimErr := selectTaskForClaim(board.Tasks, strings.TrimSpace(in.TaskID), agentID, role, now, allowTakeover)
 		if claimErr != nil {
 			rollback()
 			s.boardMu.Unlock()

@@ -463,7 +463,9 @@ func (s *Store) Record(in RecordInput) (RecordResult, error) {
 
 	cleanSummary := sanitizeSingleLine(in.Summary, maxTextBytes)
 	cleanSev := normalizeSeverity(in.Severity)
-	if cleanSummary != "" || cleanSev != "" {
+	hasExplicitFinding := cleanSev != "" || strings.TrimSpace(in.Category) != ""
+	shouldRecordFinding := hasExplicitFinding || (cleanSummary != "" && strings.TrimSpace(in.ResolveID) == "" && !in.DeadEnd)
+	if shouldRecordFinding {
 		if cleanSev == "" {
 			cleanSev = "low"
 		}
@@ -520,12 +522,12 @@ func (s *Store) Record(in RecordInput) (RecordResult, error) {
 			res.FindingCreated = true
 			dirty = true
 
-			if cleanEndpoint != "" {
+			if cleanEndpoint != "" && cleanSev != "info" && !in.DeadEnd {
 				res.NewLeads = append(res.NewLeads, deriveSiblingLeads(pm, cleanEndpoint, sig.ID, nowUTC)...)
 			}
 			res.NewChains = append(res.NewChains, s.syncProjectHypergraphLocked(pm, nowUTC)...)
 		}
-	} else if cleanEndpoint != "" && dirty {
+	} else if cleanEndpoint != "" && dirty && !in.DeadEnd && strings.TrimSpace(in.ResolveID) == "" {
 		res.NewLeads = append(res.NewLeads, deriveSiblingLeads(pm, cleanEndpoint, "", nowUTC)...)
 	}
 

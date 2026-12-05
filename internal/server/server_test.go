@@ -105,7 +105,7 @@ func TestServerUIPlanMCPTelemetryAndAdminAuth(t *testing.T) {
 	_ = json.NewDecoder(mResp.Body).Decode(&mcpData)
 	_ = mResp.Body.Close()
 	sessID := mcpData.Result.Structured.SessionID
-	if !strings.HasPrefix(sessID, "copatel-") {
+	if !strings.HasPrefix(sessID, "sess-") {
 		t.Fatalf("unexpected MCP session id %q", sessID)
 	}
 

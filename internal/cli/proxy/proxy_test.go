@@ -68,7 +68,7 @@ func TestProxyHTTPWireCaptureToVerifiedProof(t *testing.T) {
 	_ = respBase.Body.Close()
 	baseCapID := respBase.Header.Get(captureHeaderName)
 	if !strings.HasPrefix(baseCapID, "cap-") {
-		t.Fatalf("expected X-Copatel-Capture-ID header on baseline, got %q", baseCapID)
+		t.Fatalf("expected %s header on baseline, got %q", captureHeaderName, baseCapID)
 	}
 
 	respExp, err := client.Get(upstream.URL + "/api/v1/users/202")

@@ -1,6 +1,6 @@
-# AGENTS.md — Lego Setup Guide for Autonomous AI Agents (Copatel v4.0.0)
+# AGENTS.md — Lego Setup Guide for Autonomous AI Agents (Copatel v3.1.0)
 
-This repository provides **`copatel`** (`artex-copatelonline` **v4.0.0**) — a zero-dependency pure Go 1.26 static binary and strictly 16-tool MCP server combining an **Empirical-Bayes Whittle/Thompson Bandit EV-Engine**, **Smith–Kadane Multi-Step Causal Kill-Chain Hypergraph**, **Wire-Attested `cpr2` Ed25519 + RFC 6962 Merkle Proof Vault**, **Task-Body Session Resumption**, **Per-Role Model Routing & Global Provider `$/hour` Stop-Cock**, **Zero-Dep HTTP/2 + SSE + CRDT Mesh**, and **`/swarm` v4 Cinema**. Empirical benchmarks and raw datasets live in **[ProximaCA/cyber-matrix-bench](https://github.com/ProximaCA/cyber-matrix-bench)**.
+This repository provides **`copatel`** (`artex-copatelonline` **v3.1.0**) — a zero-dependency pure Go 1.26 static binary and strictly 16-tool MCP server combining an **Empirical-Bayes Whittle/Thompson Bandit EV-Engine**, **Smith–Kadane Multi-Step Causal Kill-Chain Hypergraph**, **Wire-Attested Ed25519 + RFC 6962 Merkle Proof Vault**, **Task-Body Session Resumption**, **Per-Role Model Routing & Global Provider `$/hour` Stop-Cock**, **Zero-Dep HTTP/2 + SSE + CRDT Mesh**, and **`/swarm` v3.1 Cinema**. Empirical benchmarks and raw datasets live in **[ProximaCA/cyber-matrix-bench](https://github.com/ProximaCA/cyber-matrix-bench)**.
 
 ---
 
@@ -67,7 +67,7 @@ copatel skill --out ./skills/copatel-matrix-guard/SKILL.md
 
 ---
 
-## 2. MCP Tools Contract (Strictly 16 Canonical Tools — `-49%` Schema Diet in v4.0.0)
+## 2. MCP Tools Contract (Strictly 16 Canonical Tools — `-49%` Schema Diet in v3.1.0)
 
 Serialized `tools/list` dropped from `26,369 B` to **`13,433 B`** (`-49.1%` tokens saved on every turn) by removing 77 redundant advertised alias properties while retaining **100% runtime alias acceptance** (`copatel-protocol/1.0`, `2.0`, and `3.0`), crisp JSON Schema `enum` + flat `required` constraints, and MCP `2025-03-26` `annotations` (`readOnlyHint`/`idempotentHint`):
 

@@ -313,6 +313,69 @@ func (s *Store) VerifyAndRestoreCheckpoint(in RestoreInput) (RestoreResult, erro
 	}, nil
 }
 
+// VerifyRestoreToken reports whether rawToken is a valid, non-expired restore_token for the project's exploration checkpoint.
+func (s *Store) VerifyRestoreToken(projectSlug, explorationID, rawToken string) bool {
+	if s == nil {
+		return false
+	}
+	slug := SlugifyTarget("", projectSlug)
+	if slug == "" {
+		return false
+	}
+	tokenExpUnix, tokenMAC, ok := parseRestoreToken(rawToken)
+	if !ok {
+		return false
+	}
+	nowUnix := time.Now().UTC().Unix()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	key, err := s.loadRestoreKeyReadOnlyLocked(slug)
+	if err != nil || len(key) == 0 {
+		return false
+	}
+	var expCandidates []string
+	if cleanExp := sanitizeExplorationID(explorationID); cleanExp != "" {
+		expCandidates = append(expCandidates, cleanExp)
+	} else {
+		expCandidates = append(expCandidates, DefaultExplorationID(slug))
+		for _, cp := range s.checkpoints {
+			if cp != nil && cp.ProjectSlug == slug && cp.ExplorationID != "" && !slices.Contains(expCandidates, cp.ExplorationID) {
+				expCandidates = append(expCandidates, cp.ExplorationID)
+			}
+		}
+		if s.baseDir != "" {
+			cpDir := filepath.Join(s.baseDir, slug, checkpointsDirName)
+			if entries, rErr := os.ReadDir(cpDir); rErr == nil {
+				for _, ent := range entries {
+					if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
+						continue
+					}
+					raw, readErr := os.ReadFile(filepath.Join(cpDir, ent.Name()))
+					if readErr != nil {
+						continue
+					}
+					var hdr struct {
+						ExplorationID string `json:"exploration_id"`
+					}
+					if json.Unmarshal(raw, &hdr) == nil {
+						if id := sanitizeExplorationID(hdr.ExplorationID); id != "" && !slices.Contains(expCandidates, id) {
+							expCandidates = append(expCandidates, id)
+						}
+					}
+				}
+			}
+		}
+	}
+	for _, expID := range expCandidates {
+		if hmac.Equal(tokenMAC, computeRestoreMAC(key, expID, slug, tokenExpUnix)) {
+			return nowUnix < tokenExpUnix
+		}
+	}
+	return false
+}
+
 type restoreKeyProvision struct {
 	createdInMem bool
 	createdKey   bool

@@ -2,6 +2,7 @@
 package lessons
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,7 +23,8 @@ var (
 	rePEMBlock     = regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`)
 	rePEMHeader    = regexp.MustCompile(`(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:\s+(?:(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):\s*[^\s]+|[A-Za-z0-9+/=]{2,}))*`)
 	reAuthHeader   = regexp.MustCompile(`(?i)['"]?\bauthorization\b['"]?\s*[:=]\s*['"]?(?:(?:bearer|basic|token|digest|apikey|negotiate)\s+)?['"]?[^\s,;"'\])}]+['"]?`)
-	reAuthScheme   = regexp.MustCompile(`(?i)\b(?:bearer\s+['"]?[^\s,;"'\])}]+['"]?|basic\s+['"]?[A-Za-z0-9+/=_-]{6,}['"]?)`)
+	reAuthScheme   = regexp.MustCompile(`(?i)\bbearer\s+['"]?[^\s,;"'\])}]+['"]?`)
+	reBasicAuth    = regexp.MustCompile(`(?i)\bbasic\s+['"]?([A-Za-z0-9+/=_-]{6,})['"]?`)
 	reSecretKV     = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_])['"]?(?:[A-Za-z0-9_.-]*[_.-])?(?:x-api-key|api[_-]?key|auth[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|client[_-]?secret|vault[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?id|set-cookie|cookie|token|secret|password|passwd|pwd|apikey|credentials?)(?:[_.-][A-Za-z0-9_.-]*)?['"]?\s*[:=]\s*['"]?[^\s,;'")\]}]+['"]?`)
 	reTokenPrefix  = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{6,}|(?i:sk_live_|sk_test_|rk_live_|rk_test_)[^\s,;'")\]]+|gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|(?i:akia|asia)[0-9A-Za-z]{12,}|(?i:aiza)[0-9A-Za-z_-]{10,}|xox[baprs]-[A-Za-z0-9-]+|hvs\.[A-Za-z0-9_-]{4,}|eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}(?:\.[A-Za-z0-9_-]+)?|crt1\.[0-9]{1,12}\.[A-Fa-f0-9]{32}\b|cmn1\.[A-Za-z0-9_-]{1,64}\.[0-9]{1,12}\.[A-Fa-f0-9]{64}\b)`)
 	reEmail        = regexp.MustCompile(`(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}\b`)
@@ -240,6 +242,13 @@ func RedactSensitiveTextWithOptions(s string, maxBytes int, allowRelativeRoutes 
 	clean = rePEMHeader.ReplaceAllString(clean, "[redacted-secret]")
 	clean = reAuthHeader.ReplaceAllString(clean, "[redacted-secret]")
 	clean = reAuthScheme.ReplaceAllString(clean, "[redacted-secret]")
+	clean = reBasicAuth.ReplaceAllStringFunc(clean, func(m string) string {
+		parts := reBasicAuth.FindStringSubmatch(m)
+		if len(parts) == 2 && looksLikeBasicAuthCred(parts[1]) {
+			return "[redacted-secret]"
+		}
+		return m
+	})
 	clean = reSecretKV.ReplaceAllString(clean, "${1}[redacted-secret]")
 	clean = reTokenPrefix.ReplaceAllString(clean, "[redacted-secret]")
 	clean = reEmail.ReplaceAllString(clean, "[redacted-email]")
@@ -817,4 +826,55 @@ func LooksLikeObjectID(seg string) bool {
 		return hexCount == 32
 	}
 	return false
+}
+
+// looksLikeBasicAuthCred distinguishes Base64 HTTP Basic auth credentials (e.g. dXNlcjpwYXNz, dXNlcjpw, YTpi)
+// from plain lowercase English words following "basic " (e.g. "basic health", "basic counters").
+func looksLikeBasicAuthCred(tok string) bool {
+	if len(tok) < 6 {
+		return false
+	}
+	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.RawURLEncoding} {
+		decoded, err := enc.DecodeString(tok)
+		if err != nil || len(decoded) < 3 {
+			continue
+		}
+		hasColon := false
+		allPrintable := true
+		for _, b := range decoded {
+			if b == ':' {
+				hasColon = true
+			}
+			if b < 0x20 || b > 0x7e {
+				allPrintable = false
+				break
+			}
+		}
+		if hasColon && allPrintable {
+			return true
+		}
+	}
+	if len(tok) < 8 {
+		return false
+	}
+	var hasUpper, hasLower, hasDigit, hasB64Sym bool
+	for _, r := range tok {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			hasUpper = true
+		case r >= 'a' && r <= 'z':
+			hasLower = true
+		case r >= '0' && r <= '9':
+			hasDigit = true
+		case r == '+' || r == '/' || r == '=':
+			hasB64Sym = true
+		}
+	}
+	if hasB64Sym || (hasUpper && hasLower && hasDigit) {
+		return true
+	}
+	if hasUpper && (hasLower || hasDigit) && len(tok) >= 12 {
+		return true
+	}
+	return hasDigit && hasLower && len(tok) >= 12
 }

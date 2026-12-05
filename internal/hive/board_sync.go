@@ -323,7 +323,7 @@ func appendBoardMessage(board *SwarmBoard, msg SwarmMessage) SwarmMessage {
 	return msg
 }
 
-func selectTaskForClaim(tasks []SwarmTask, requestedID, agentID, preferredRole string, now time.Time) (int, error) {
+func selectTaskForClaim(tasks []SwarmTask, requestedID, agentID, preferredRole string, now time.Time, allowTakeover bool) (int, error) {
 	if requestedID != "" {
 		idx := findTaskIndex(tasks, requestedID)
 		if idx < 0 {
@@ -333,7 +333,7 @@ func selectTaskForClaim(tasks []SwarmTask, requestedID, agentID, preferredRole s
 		if t.Column == "done" {
 			return -1, fmt.Errorf("task %s is already completed", t.ID)
 		}
-		if t.Column == "in_progress" && t.OwnerAgentID != "" && !strings.EqualFold(t.OwnerAgentID, agentID) && !leaseExpired(t.LeaseUntilUTC, now) {
+		if t.Column == "in_progress" && t.OwnerAgentID != "" && !strings.EqualFold(t.OwnerAgentID, agentID) && !leaseExpired(t.LeaseUntilUTC, now) && !allowTakeover {
 			return -1, &TaskClaimConflictError{
 				TaskID:       t.ID,
 				OwnerAgentID: t.OwnerAgentID,
@@ -376,7 +376,7 @@ func isTaskClaimable(t SwarmTask, now time.Time) bool {
 }
 
 func bestClaimableTask(tasks []SwarmTask, preferredRole string, now time.Time) (SwarmTask, bool) {
-	idx, err := selectTaskForClaim(tasks, "", "", preferredRole, now)
+	idx, err := selectTaskForClaim(tasks, "", "", preferredRole, now, false)
 	if err != nil || idx < 0 {
 		return SwarmTask{}, false
 	}

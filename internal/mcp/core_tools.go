@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"math"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -45,18 +46,57 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass a valid JSON object matching copatel_validate inputSchema.", false))
 		}
 		var meta struct {
-			ProjectSlug   string `json:"project_slug"`
-			Project       string `json:"project"`
-			ProjectID     string `json:"project_id"`
-			Slug          string `json:"slug"`
-			SessionID     string `json:"session_id"`
-			ID            string `json:"id"`
-			SecondControl string `json:"second_control"`
+			ProjectSlug       string `json:"project_slug"`
+			Project           string `json:"project"`
+			ProjectID         string `json:"project_id"`
+			Slug              string `json:"slug"`
+			SessionID         string `json:"session_id"`
+			ID                string `json:"id"`
+			SecondControl     string `json:"second_control"`
+			CaptureID         string `json:"capture_id"`
+			WireCaptureID     string `json:"wire_capture_id"`
+			ProxyCaptureID    string `json:"proxy_capture_id"`
+			BaselineCaptureID string `json:"baseline_capture_id"`
+			ProxyURL          string `json:"proxy_url"`
+			ProxyToken        string `json:"proxy_token"`
 		}
 		_ = json.Unmarshal(rawArgs, &meta)
+		var evalOpts validator.EvalOptions
+		if capID := firstNonEmpty(meta.CaptureID, meta.WireCaptureID, meta.ProxyCaptureID); capID != "" {
+			if !s.canAccessProject(httpReq) {
+				return errToolDetail(apperr.New(apperr.CodeUnauthorized, "admin token required to resolve wire proxy captures over HTTP", "Provide header Authorization: Bearer <COPATEL_ADMIN_TOKEN>.", false))
+			}
+			if strings.TrimSpace(meta.BaselineCaptureID) == "" && bundle.Baseline != nil && (bundle.Baseline.StatusCode != 0 || strings.TrimSpace(bundle.Baseline.ResponseBody) != "") {
+				return errToolDetail(apperr.New(apperr.CodeInvalidArgument, "wire-attested validation requires baseline_capture_id instead of inline baseline status_code/response_body", "Capture the baseline exchange through copatel proxy and pass baseline_capture_id.", false))
+			}
+			pURL, pTok, rErr := validator.ResolveWireProxyTarget(meta.ProxyURL, meta.ProxyToken, os.Getenv("COPATEL_PROXY_URL"), os.Getenv("COPATEL_PROXY_TOKEN"))
+			if rErr != nil {
+				return errToolDetail(apperr.New(apperr.CodeInvalidArgument, rErr.Error(), "Configure COPATEL_PROXY_URL and COPATEL_PROXY_TOKEN (or pass loopback proxy_url + proxy_token when unpinned).", false))
+			}
+			wireBundle, ww, pErr := validator.FetchWireEvidence(ctx, pURL, pTok, capID, meta.BaselineCaptureID, bundle.Layer, bundle.Method)
+			if pErr != nil {
+				return errToolDetail(apperr.New(apperr.CodeInvalidArgument, pErr.Error(), "Ensure copatel proxy is running locally and COPATEL_PROXY_URL / COPATEL_PROXY_TOKEN (or proxy_url / proxy_token) are configured.", false))
+			}
+			if bundle.AssetTier != "" {
+				wireBundle.AssetTier = bundle.AssetTier
+			}
+			if bundle.ClaimedLossUSD > 0 {
+				wireBundle.ClaimedLossUSD = bundle.ClaimedLossUSD
+			}
+			if bundle.ChainDepth > 0 {
+				wireBundle.ChainDepth = bundle.ChainDepth
+			}
+			if bundle.SecondControlBody != "" {
+				wireBundle.SecondControlBody = bundle.SecondControlBody
+			}
+			if bundle.Baseline != nil && wireBundle.Baseline != nil && wireBundle.Baseline.PrincipalID == "" && bundle.Baseline.PrincipalID != "" {
+				wireBundle.Baseline.PrincipalID = bundle.Baseline.PrincipalID
+			}
+			bundle = wireBundle
+			evalOpts.WireWitness = ww
+		}
 		normWarnings := normalizeValidateBundle(&bundle, meta.SecondControl)
 		var (
-			evalOpts    validator.EvalOptions
 			sess        *validator.Session
 			projSlug    string
 			meshProofSl string
@@ -129,7 +169,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		}
 		verdict.Warnings = mergeUniqueWarnings(verdict.Warnings, normWarnings)
 		if s.cfg.MeshClient != nil && s.canAccessProject(httpReq) && meshProofSl != "" {
-			rec, meshErr := s.syncMeshProofAppend(ctx, meshProofSl, bundle, verdict)
+			rec, meshErr := s.syncMeshProofAppend(ctx, meshProofSl, bundle, verdict, evalOpts.WireWitness)
 			if meshErr != nil {
 				return errToolDetail(*meshErr)
 			}
@@ -309,9 +349,10 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 
 	case "copatel_session_status":
 		var req struct {
-			SessionID string `json:"session_id"`
-			ID        string `json:"id"`
-			Session   string `json:"session"`
+			SessionID   string `json:"session_id"`
+			ID          string `json:"id"`
+			Session     string `json:"session"`
+			IncludeArms bool   `json:"include_arms"`
 		}
 		if err := json.Unmarshal(rawArgs, &req); err != nil {
 			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass a valid JSON object with session_id (or id).", false))
@@ -348,6 +389,9 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			}
 		}
 		snap.ARTEXBridge = &bs
+		if !req.IncludeArms {
+			compactSessionBanditArms(&snap)
+		}
 		return okTool(snap)
 
 	case "copatel_profiles":

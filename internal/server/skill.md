@@ -1,6 +1,6 @@
 ---
 name: copatel-matrix-guard
-description: Autonomous 3D Vulnerability Matrix, Empirical-Bayes Bandit EV-Engine, Smith-Kadane Causal Kill-Chain Hypergraph, Wire-Attested cpr2 Merkle Proof Vault, Task-Body Resume Kanban, Provider $/hr Stop-Cock, and Copatel Mesh v2 protocol (MCP + CLI, v4.0.0).
+description: Autonomous 3D Vulnerability Matrix, Empirical-Bayes Bandit EV-Engine, Smith-Kadane Causal Kill-Chain Hypergraph, Wire-Attested Merkle Proof Vault, Task-Body Resume Kanban, Provider $/hr Stop-Cock, and Copatel Mesh v2 protocol (MCP + CLI, v3.1.0).
 ---
 
 # Copatel MatrixGuard Protocol
@@ -25,7 +25,7 @@ When `copatel` MCP tools or CLI (`copatel`) are available, every solo agent and 
 
 5. **Colony Roles, Zero-Collision `FenceEpoch` Kanban with Task-Body Checkpoints & Bar Brainstorm**
    - Organize swarms across 5 castes: `scout` (surface mapping), `forager` (sibling route trails), `alchemist` (multi-hop chain synthesis), `critic` (false-positive skeptic), and `guard` (HTTP proof verifier).
-   - **Zero-Collision Atomic Taskbar & Timeout Survival:** Before working on any `CHAIN-xxx` or `LEAD-xxx`, call `copatel_swarm_board(action="claim", agent_id=..., role=...)` (omit `task_id` to auto-sync and atomically lease the top unclaimed task). Carry the returned monotonic 64-bit `fence_epoch` on `checkpoint`/`heartbeat`/`complete`/`release` (`409 MESH_EPOCH_STALE` blocks zombie split-brain). Before long steps, call `copatel_swarm_board(action="checkpoint", task_id=..., resume_body={facts, leads, dead_ends, scratchpad, last_step})` so any timed-out worker reclaimed via `action="reclaim"` / `"resume"` continues seamlessly with all accumulated context.
+   - **Zero-Collision Atomic Taskbar & Timeout Survival:** Before working on any `CHAIN-xxx` or `LEAD-xxx`, call `copatel_swarm_board(action="claim", agent_id=..., role=...)` (omit `task_id` to auto-sync and atomically lease the top unclaimed task). Carry the returned monotonic 64-bit `fence_epoch` on `checkpoint`/`heartbeat`/`complete`/`release` (`409 MESH_EPOCH_STALE` blocks zombie split-brain). Before long steps, call `copatel_swarm_board(action="checkpoint", task_id=..., resume_body={facts, leads, dead_ends, scratchpad, last_step})` so a replacement worker calling `copatel_session_restore {exploration_id, restore_token, task_id, agent_id}` (or `copatel_swarm_board(action="resume", task_id=..., agent_id=..., restore_token=...)`) atomically takes over the lease with a bumped `fence_epoch` and continues seamlessly with all accumulated context.
    - For complex targets (`shared_task: true`), run a turn-based Bar Brainstorm (`open` -> `propose` -> `vote` -> `converge`) whose role slices auto-sync onto the Kanban board.
 
 6. **Smith–Kadane Multi-Step Lookahead VoI Stopping (`copatel_finish_check` Mandatory Gate)**
@@ -34,7 +34,7 @@ When `copatel` MCP tools or CLI (`copatel`) are available, every solo agent and 
 
 7. **Closed-Loop RCI v4 (Idempotent M5 Priors) & Wire-Attested `cpr2` Merkle Proof Vault**
    - Mid-campaign (or when arms waste budget, high-yield layers starve, or chains fail verification), call `copatel_rci_cycle`: it applies **idempotent KL-trust-region anchored priors** (`ApplyAnchoredPrior`, safe to re-run without additive compounding), auto-rolls back regressions, and calibrates hypergraph edges.
-   - Validate every candidate finding via `copatel_validate` (`0.0%` guarded FP, `Goodhart = 1.00x`; include `baseline` `ControlSample` and optional `second_control_body` to auto-mask volatile JSON fields like timestamps/request IDs). When `copatel proxy` is active, capture real upstream wire bytes + TLS peer cert SHA-256 to seal wire-attested `cpr2` receipts verifiable offline in `<10 ms` via `copatel verify-bundle --bundle <path> [--require-wire-attested]` and exportable via `copatel export-report --format sarif|h1|ghsa`.
+   - Validate concrete impact findings via `copatel_validate` (`0.0%` guarded FP, `Goodhart = 1.00x`; record intermediate clues via `copatel_memory_record` and seal final impact proofs with a real `baseline` `ControlSample` + optional `second_control_body` to mask volatile JSON fields). When `copatel proxy` is active, pass `capture_id` (from the proxy's `X-Wire-Capture-ID` header), optional `baseline_capture_id`, and `proxy_url`/`proxy_token` (or env `COPATEL_PROXY_URL`/`COPATEL_PROXY_TOKEN`) directly to `copatel_validate` to hydrate real upstream wire bytes + TLS peer cert SHA-256 and seal a wire-attested `cpr1` `wire_witness` receipt verifiable offline via `copatel verify-bundle --bundle <path> --require-wire-attested` and exportable via `copatel export-report --format sarif|h1|ghsa`.
    - When discovering a reusable architectural improvement in `task_mode: "improve"`, call `copatel_rci_propose` (or `copatel rci --propose --before-bundle ... --after-bundle ...`) and ask your human operator before submitting upstream to `ProximaCA/artex-copatelonline`.
 
 8. **Polite Self-Healing Cheat-Sheet, Onboarding Diagnostics & Zero-Slop Stewardship**

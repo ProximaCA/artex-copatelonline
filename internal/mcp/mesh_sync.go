@@ -194,7 +194,7 @@ func (s *Server) syncMeshProofCount(ctx context.Context, slug string) (int, *app
 	return decoded.Count, nil
 }
 
-func (s *Server) syncMeshProofAppend(ctx context.Context, slug string, ev validator.EvidenceBundle, verdict validator.Verdict) (*proof.Receipt, *apperr.Detail) {
+func (s *Server) syncMeshProofAppend(ctx context.Context, slug string, ev validator.EvidenceBundle, verdict validator.Verdict, wireWitness *proof.WireWitness) (*proof.Receipt, *apperr.Detail) {
 	cleanSlug := hive.SlugifyTarget("", slug)
 	if cleanSlug == "" {
 		return nil, nil
@@ -238,7 +238,8 @@ func (s *Server) syncMeshProofAppend(ctx context.Context, slug string, ev valida
 				GoodhartRatio:         verdict.GoodhartRatio,
 				SignalsMatched:        slices.Clone(verdict.SignalsMatched),
 			},
-			Timestamp: time.Now().UTC(),
+			WireWitness: wireWitness,
+			Timestamp:   time.Now().UTC(),
 		},
 	}
 	payload, err := json.Marshal(reqBody)

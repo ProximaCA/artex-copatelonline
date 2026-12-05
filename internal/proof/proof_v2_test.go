@@ -392,7 +392,7 @@ func TestExportSARIFHackerOneAndGHSAX07(t *testing.T) {
 
 	// 2. HackerOne Markdown export.
 	h1 := ExportHackerOneMarkdown(bundle)
-	for _, want := range []string{bundle.ChainMerkleRoot, bundle.SignerPubKey, "copatel verify-bundle", "proxy_wire", "[REDACTED"} {
+	for _, want := range []string{bundle.ChainMerkleRoot, bundle.SignerPubKey, "verify-bundle", "proxy_wire", "[REDACTED"} {
 		if !strings.Contains(h1, want) {
 			t.Fatalf("HackerOne report missing %q", want)
 		}
@@ -403,7 +403,7 @@ func TestExportSARIFHackerOneAndGHSAX07(t *testing.T) {
 
 	// 3. GHSA Markdown export.
 	ghsa := ExportGHSAMarkdown(bundle)
-	for _, want := range []string{"## Summary", bundle.ChainMerkleRoot, bundle.SignerPubKey, "copatel verify-bundle"} {
+	for _, want := range []string{"## Summary", bundle.ChainMerkleRoot, bundle.SignerPubKey, "verify-bundle"} {
 		if !strings.Contains(ghsa, want) {
 			t.Fatalf("GHSA report missing %q", want)
 		}

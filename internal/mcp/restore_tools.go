@@ -55,10 +55,15 @@ type mcpSessionRestoreArgs struct {
 	Role          string  `json:"role"`
 }
 
+type mcpTaskResumeSlim struct {
+	ProjectSlug string         `json:"project_slug"`
+	Task        hive.SwarmTask `json:"task"`
+}
+
 type mcpRestoreResponse struct {
 	bridge.LaunchResult
-	TaskResume *hive.TaskResumeResult `json:"task_resume,omitempty"`
-	ResumeBody *hive.TaskResumeBody   `json:"resume_body,omitempty"`
+	TaskResume *mcpTaskResumeSlim   `json:"task_resume,omitempty"`
+	ResumeBody *hive.TaskResumeBody `json:"resume_body,omitempty"`
 }
 
 func (a mcpSessionRestoreArgs) resolvedExplorationID() string {
@@ -165,7 +170,7 @@ func (s *Server) executeSessionRestoreTool(ctx context.Context, rawArgs json.Raw
 	if err != nil {
 		return errToolDetail(classifyRestoreError(err))
 	}
-	if taskID != "" && s.cfg.Hive != nil {
+	if taskID != "" && (s.cfg.MeshClient != nil || s.cfg.Hive != nil) {
 		projSlug := req.resolvedProject()
 		if res.WarmContext != nil && res.WarmContext.ProjectSlug != "" {
 			projSlug = res.WarmContext.ProjectSlug
@@ -173,7 +178,15 @@ func (s *Server) executeSessionRestoreTool(ctx context.Context, rawArgs json.Raw
 		if projSlug == "" {
 			projSlug = hive.SlugifyTarget(targetURL, "")
 		}
-		taskCtx, tErr := s.cfg.Hive.RestoreTaskContext(projSlug, taskID)
+		var (
+			taskCtx hive.TaskResumeResult
+			tErr    error
+		)
+		if s.cfg.MeshClient == nil && s.cfg.Hive != nil {
+			taskCtx, tErr = s.cfg.Hive.RestoreTaskContext(projSlug, taskID)
+		} else {
+			tErr = hive.ErrTaskNotFound
+		}
 		if errors.Is(tErr, hive.ErrTaskNotFound) && res.WarmContext != nil {
 			for _, kt := range res.WarmContext.KanbanTasks {
 				if strings.EqualFold(kt.ID, taskID) {
@@ -197,14 +210,86 @@ func (s *Server) executeSessionRestoreTool(ctx context.Context, rawArgs json.Raw
 		if res.TaskID == "" {
 			res.TaskID = taskCtx.Task.ID
 		}
+		if agID := firstNonEmpty(req.AgentID, req.Agent); agID != "" {
+			boardIn := hive.BoardInput{
+				Action:        "resume",
+				Project:       projSlug,
+				TargetURL:     targetURL,
+				TaskID:        taskCtx.Task.ID,
+				AgentID:       agID,
+				Role:          req.Role,
+				RestoreToken:  firstNonEmpty(res.RestoreToken, tok),
+				ExplorationID: expID,
+			}
+			var resumed hive.BoardResult
+			if s.cfg.MeshClient != nil {
+				var meshErr *apperr.Detail
+				resumed, meshErr = s.syncMeshBoardOp(ctx, boardIn)
+				if meshErr != nil {
+					return errToolDetail(*meshErr)
+				}
+			} else if s.cfg.Hive != nil {
+				var bErr error
+				resumed, bErr = s.cfg.Hive.SwarmBoardOp(boardIn)
+				if bErr != nil {
+					var conflict *hive.TaskClaimConflictError
+					if errors.As(bErr, &conflict) {
+						return errToolDetail(apperr.New(apperr.CodeTaskAlreadyClaimed, bErr.Error(), "Verify restore_token or claim another task.", true))
+					}
+					return errToolDetail(apperr.New(apperr.CodeInvalidArgument, bErr.Error(), "Failed to take over task lease during session restore.", false))
+				}
+			}
+			if resumed.Task != nil {
+				taskCtx.Task = *resumed.Task
+				taskCtx.ResumeBody = resumed.Task.ResumeBody
+				if res.WarmContext != nil {
+					for i := range res.WarmContext.KanbanTasks {
+						if strings.EqualFold(res.WarmContext.KanbanTasks[i].ID, taskCtx.Task.ID) {
+							res.WarmContext.KanbanTasks[i] = taskCtx.Task
+							break
+						}
+					}
+				}
+			}
+		}
 		mergeTaskResumeIntoWarmContext(res.WarmContext, taskCtx.ResumeBody)
+		stripDuplicateKanbanResumeBodies(res.WarmContext)
+		slimTask := taskCtx.Task
+		slimTask.ResumeBody = nil
 		return okTool(mcpRestoreResponse{
 			LaunchResult: res,
-			TaskResume:   &taskCtx,
-			ResumeBody:   taskCtx.ResumeBody,
+			TaskResume: &mcpTaskResumeSlim{
+				ProjectSlug: taskCtx.ProjectSlug,
+				Task:        slimTask,
+			},
+			ResumeBody: taskCtx.ResumeBody,
 		})
 	}
 	return okTool(res)
+}
+
+func compactSessionBanditArms(snap *validator.SessionSnapshot) {
+	if snap == nil || snap.BanditSnapshot == nil || len(snap.BanditSnapshot.Arms) == 0 {
+		return
+	}
+	cp := *snap.BanditSnapshot
+	active := make([]bandit.ArmState, 0)
+	for _, a := range cp.Arms {
+		if a.Pulls > 0 {
+			active = append(active, a)
+		}
+	}
+	cp.Arms = active
+	snap.BanditSnapshot = &cp
+}
+
+func stripDuplicateKanbanResumeBodies(warm *hive.WarmContext) {
+	if warm == nil {
+		return
+	}
+	for i := range warm.KanbanTasks {
+		warm.KanbanTasks[i].ResumeBody = nil
+	}
 }
 
 func mergeTaskResumeIntoWarmContext(warm *hive.WarmContext, body *hive.TaskResumeBody) {

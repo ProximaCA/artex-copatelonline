@@ -540,7 +540,7 @@ type conformanceV3Suite struct {
 }
 
 func TestConformanceV3(t *testing.T) {
-	// 1. Verify v4.0.0 release metadata & copatel-protocol/3.0 manifest.
+	// 1. Verify v3.1.0 release metadata & copatel-protocol/3.0 manifest.
 	protoRaw, err := os.ReadFile("spec/copatel-protocol.v3.json")
 	if err != nil {
 		t.Fatalf("read spec/copatel-protocol.v3.json: %v", err)

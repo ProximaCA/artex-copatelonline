@@ -46,9 +46,9 @@ func (s *Server) executeSwarmBoardTool(ctx context.Context, rawArgs json.RawMess
 	if err != nil {
 		var conflict *hive.TaskClaimConflictError
 		if errors.As(err, &conflict) {
-			hint := "Call copatel_swarm_board(action=\"claim\") without task_id to auto-assign the next unclaimed task."
+			hint := "Call copatel_swarm_board(action=\"claim\") without task_id for the next unclaimed task, or pass restore_token with action=\"resume\" to take over a timed-out worker's lease."
 			if conflict.NextTaskID != "" {
-				hint = "Claim next available task " + conflict.NextTaskID + " or call copatel_swarm_board(action=\"claim\") without task_id."
+				hint = "Claim next available task " + conflict.NextTaskID + ", or pass restore_token with action=\"resume\" to take over a timed-out worker's lease."
 			}
 			return errToolDetail(apperr.New(apperr.CodeTaskAlreadyClaimed, err.Error(), hint, true))
 		}
@@ -524,13 +524,26 @@ func swarmToolDefinitions() []map[string]any {
 					"duration_sec":   map[string]any{"type": "number"},
 					"ev_usd":         map[string]any{"type": "number"},
 					"fence_epoch":    map[string]any{"type": "integer"},
+					"restore_token":  map[string]any{"type": "string", "description": "Valid crt1.* token authorizing immediate crash-recovery takeover on action=resume|reclaim"},
+					"exploration_id": map[string]any{"type": "string"},
 					"resume_body": map[string]any{
 						"type":        "object",
 						"description": "Structured task progress snapshot for checkpoint/reclaim/resume",
 						"properties": map[string]any{
-							"facts":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-							"leads":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-							"dead_ends":     map[string]any{"type": "array", "items": map[string]any{"type": "object"}},
+							"facts": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+							"leads": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+							"dead_ends": map[string]any{
+								"type": "array",
+								"items": map[string]any{
+									"type": "object",
+									"properties": map[string]any{
+										"endpoint":    map[string]any{"type": "string"},
+										"method":      map[string]any{"type": "string"},
+										"reason":      map[string]any{"type": "string"},
+										"status_code": map[string]any{"type": "integer"},
+									},
+								},
+							},
 							"scratchpad":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 							"last_step":     map[string]any{"type": "string"},
 							"last_endpoint": map[string]any{"type": "string"},

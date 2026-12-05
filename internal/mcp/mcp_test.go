@@ -109,7 +109,7 @@ func TestStdioAndStreamableHTTPMCPFullLifecycle(t *testing.T) {
 	}
 	_ = json.NewDecoder(resp.Body).Decode(&rpcOut)
 	_ = resp.Body.Close()
-	if !strings.HasPrefix(rpcOut.Result.Structured.SessionID, "copatel-") {
+	if !strings.HasPrefix(rpcOut.Result.Structured.SessionID, "sess-") {
 		t.Fatalf("expected valid session_id, got %+v", rpcOut)
 	}
 
@@ -246,7 +246,7 @@ func TestAliasesStandardizedErrorsAndDegradedSessionStatus(t *testing.T) {
 	startBody, _ := json.Marshal(startRes.StructuredContent)
 	var launched bridge.LaunchResult
 	_ = json.Unmarshal(startBody, &launched)
-	if !strings.HasPrefix(launched.SessionID, "copatel-") || launched.Plan.Regime != "scarcity" || launched.Plan.MaxWorkersCap != 4 {
+	if !strings.HasPrefix(launched.SessionID, "sess-") || launched.Plan.Regime != "scarcity" || launched.Plan.MaxWorkersCap != 4 {
 		t.Fatalf("unexpected launched session via aliases: %+v", launched)
 	}
 

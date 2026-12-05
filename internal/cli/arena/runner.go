@@ -24,8 +24,6 @@ import (
 const (
 	// PackCore selects the default 4 loopback benchmark services.
 	PackCore = "core"
-	// PackFull selects the extended deterministic multi-regime benchmark pack.
-	PackFull = "full"
 
 	// ArenaSpecVersion identifies the deterministic arena report schema version.
 	ArenaSpecVersion = "copatel-arena/2.0"

@@ -137,7 +137,7 @@ func runVerifyBundle(args []string, stdin io.Reader, stdout, stderr io.Writer) e
 func runArena(args []string, version string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("arena", flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	_ = fs.Bool("compare", true, "run 3-way side-by-side comparison (unquoted vs v2.9 vs v4.0)")
+	_ = fs.Bool("compare", true, "run 3-way side-by-side comparison (unquoted vs v2.9 vs v3.1)")
 	seed := fs.Uint64("seed", arena.DefaultSeed, "deterministic RNG seed")
 	budget := fs.Float64("budget", arena.DefaultBudgetUSD, "campaign USD budget cap")
 	pack := fs.String("pack", arena.PackCore, "arena benchmark pack: core (4 loopback targets)")

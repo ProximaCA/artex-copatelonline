@@ -377,7 +377,7 @@
     c.strokeRect(12, 12, 1176, 651);
     c.fillStyle = '#38bdf8';
     c.font = 'bold 26px ui-monospace, Menlo, monospace';
-    c.fillText('COPATEL v4.0 · CRYPTOGRAPHIC PROOF CARD', 36, 56);
+    c.fillText('COPATEL v3.1 · CRYPTOGRAPHIC PROOF CARD', 36, 56);
 
     if (ps.wireCount > 0) {
       c.fillStyle = 'rgba(34, 197, 94, 0.22)';
@@ -441,7 +441,7 @@
       c.fillRect(0, 0, 1280, 720);
       c.fillStyle = '#38bdf8';
       c.font = 'bold 22px ui-monospace, Menlo, monospace';
-      c.fillText('COPATEL v4.0 SWARM CINEMA · ' + String(snap.regime || 'thompson_whittle').toUpperCase(), 24, 40);
+      c.fillText('COPATEL v3.1 SWARM CINEMA · ' + String(snap.regime || 'thompson_whittle').toUpperCase(), 24, 40);
       c.fillStyle = '#22c55e';
       c.font = 'bold 16px ui-monospace, Menlo, monospace';
       c.fillText('EV $' + Math.round(snap.verifiedEV || 0).toLocaleString('en-US') + ' · Cost $' + (Number(snap.costUSD) || 0).toFixed(2) + ' · ' + String((snap.proofs || []).length) + ' Proofs', 760, 40);

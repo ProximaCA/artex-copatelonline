@@ -162,7 +162,7 @@ func generateEphemeralCA(now time.Time) (*x509.Certificate, *ecdsa.PrivateKey, [
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber:          serial,
-		Subject:               pkix.Name{CommonName: "Copatel Local Wire Witness CA"},
+		Subject:               pkix.Name{CommonName: "Local Wire Witness CA"},
 		NotBefore:             now.UTC().Add(-5 * time.Minute),
 		NotAfter:              now.UTC().Add(48 * time.Hour),
 		IsCA:                  true,

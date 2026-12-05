@@ -630,6 +630,9 @@ func deriveSiblingLeads(pm *ProjectMemory, endpoint, sourceFindingID, nowUTC str
 		addLead("module_sibling", pkgScope, modHint, fmt.Sprintf("File %s modified or flagged; inspect sibling declarations and callers across %s.", trimmed, pkgScope), 0.82)
 		return added
 	}
+	if isBenignMetaRoute(segments) || strings.ContainsAny(trimmed, " \t") {
+		return nil
+	}
 	for i, seg := range segments {
 		switch strings.ToLower(seg) {
 		case "v1":
@@ -654,12 +657,36 @@ func deriveSiblingLeads(pm *ProjectMemory, endpoint, sourceFindingID, nowUTC str
 		prefixSegs = segments[:len(segments)-1]
 	}
 	scope := "/" + strings.Join(prefixSegs, "/")
+	hasBOLA := false
 	if len(segments) >= 2 && isLikelyOpaqueID(segments[len(segments)-1]) {
 		bolaCand := scope + "/{cross_tenant_id}"
 		addLead("bola_object_twin", scope, bolaCand, fmt.Sprintf("Object-ID route %s responded; verify cross-principal BOLA/IDOR isolation on %s with baseline comparison.", trimmed, bolaCand), 0.92)
+		hasBOLA = true
 	}
-	addLead("sibling_surface", scope, scope+"/{settings|admin|export|status}", fmt.Sprintf("Endpoint %s yielded behavioral signal; inspect neighboring handlers under %s for consistent access controls.", trimmed, scope), 0.78)
+	if !hasBOLA && len(prefixSegs) >= 3 && !isNoisySiblingScope(prefixSegs[len(prefixSegs)-1]) {
+		addLead("sibling_surface", scope, scope+"/{settings|admin|export|status}", fmt.Sprintf("Endpoint %s yielded behavioral signal; inspect neighboring handlers under %s for consistent access controls.", trimmed, scope), 0.78)
+	}
 	return added
+}
+
+func isNoisySiblingScope(seg string) bool {
+	switch strings.ToLower(strings.TrimSpace(seg)) {
+	case "status", "health", "metrics", "docs", "export", "tokens", "admin", "announcements":
+		return true
+	}
+	return false
+}
+
+func isBenignMetaRoute(segments []string) bool {
+	if len(segments) == 0 {
+		return true
+	}
+	last := strings.ToLower(segments[len(segments)-1])
+	switch last {
+	case "health", "healthz", "ready", "readyz", "live", "livez", "metrics", "docs", "openapi", "swagger", "announcements", "favicon.ico", "robots.txt":
+		return true
+	}
+	return false
 }
 
 func markMatchingLeadsVisited(pm *ProjectMemory, endpoint string) bool {
@@ -673,6 +700,15 @@ func markMatchingLeadsVisited(pm *ProjectMemory, endpoint string) bool {
 			markSourceFindingExpanded(pm, pm.OpenLeads[i].SourceFinding)
 			changed = true
 			continue
+		}
+		if pm.OpenLeads[i].Kind == "bola_object_twin" && inLeadResourceScope(endpoint, pm.OpenLeads[i].ResourceScope) {
+			sourceEP := findingEndpointByID(pm, pm.OpenLeads[i].SourceFinding)
+			if sourceEP != "" && !strings.EqualFold(sourceEP, endpoint) {
+				pm.OpenLeads[i].Status = "verified"
+				markSourceFindingExpanded(pm, pm.OpenLeads[i].SourceFinding)
+				changed = true
+				continue
+			}
 		}
 		if (pm.OpenLeads[i].Kind == "sibling_surface" || pm.OpenLeads[i].Kind == "module_sibling" || pm.OpenLeads[i].Kind == "bola_object_twin") && inLeadResourceScope(endpoint, pm.OpenLeads[i].ResourceScope) {
 			countInScope := 0
@@ -710,6 +746,18 @@ func markSourceFindingExpanded(pm *ProjectMemory, sourceID string) {
 			pm.Findings[i].Expanded = true
 		}
 	}
+}
+
+func findingEndpointByID(pm *ProjectMemory, id string) string {
+	if id == "" {
+		return ""
+	}
+	for i := range pm.Findings {
+		if strings.EqualFold(pm.Findings[i].ID, id) {
+			return pm.Findings[i].Endpoint
+		}
+	}
+	return ""
 }
 
 func markPriorMediumsExpandedIfRelated(pm *ProjectMemory, newest FindingSignal) {

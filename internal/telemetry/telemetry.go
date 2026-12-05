@@ -470,7 +470,7 @@ func SendBeacon(ctx context.Context, beaconURL, clientName, version string) {
 	if err != nil {
 		return
 	}
-	req.Header.Set("User-Agent", "copatel-mcp/"+sanitizeToken(version, 24))
+	req.Header.Set("User-Agent", "mcp-client/"+sanitizeToken(version, 24))
 	tr := &http.Transport{DisableKeepAlives: true}
 	defer tr.CloseIdleConnections()
 	resp, err := (&http.Client{Timeout: 1500 * time.Millisecond, Transport: tr}).Do(req)

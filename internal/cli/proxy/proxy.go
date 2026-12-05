@@ -32,12 +32,13 @@ import (
 )
 
 const (
-	defaultListenAddr    = "127.0.0.1:0"
-	defaultMaxCaptures   = 512
-	defaultMaxBodyBytes  = 2 << 20 // 2 MiB
-	defaultCertCacheSize = 128
-	capturePathPrefix    = "/__copatel/captures/"
-	captureHeaderName    = "X-Copatel-Capture-ID"
+	defaultListenAddr       = "127.0.0.1:0"
+	defaultMaxCaptures      = 512
+	defaultMaxBodyBytes     = 2 << 20 // 2 MiB
+	defaultCertCacheSize    = 128
+	capturePathPrefix       = "/__wire/captures/"
+	legacyCapturePathPrefix = "/__copatel/captures/"
+	captureHeaderName       = "X-Wire-Capture-ID"
 )
 
 var (
@@ -280,7 +281,7 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		p.handleConnect(w, r)
 		return
 	}
-	if r.URL.Host == "" && strings.HasPrefix(r.URL.Path, capturePathPrefix) {
+	if r.URL.Host == "" && (strings.HasPrefix(r.URL.Path, capturePathPrefix) || strings.HasPrefix(r.URL.Path, legacyCapturePathPrefix)) {
 		p.handleCaptureInspect(w, r)
 		return
 	}
@@ -304,7 +305,11 @@ func (p *Proxy) handleCaptureInspect(w http.ResponseWriter, r *http.Request) {
 		writeProxyError(w, http.StatusUnauthorized, apperr.CodeUnauthorized, "valid Authorization: Bearer token required")
 		return
 	}
-	id := strings.TrimSpace(strings.TrimPrefix(r.URL.Path, capturePathPrefix))
+	rawID := strings.TrimPrefix(r.URL.Path, capturePathPrefix)
+	if rawID == r.URL.Path {
+		rawID = strings.TrimPrefix(r.URL.Path, legacyCapturePathPrefix)
+	}
+	id := strings.TrimSpace(rawID)
 	if id == "" || strings.Contains(id, "/") {
 		writeProxyError(w, http.StatusBadRequest, apperr.CodeInvalidArgument, "capture_id is required")
 		return
@@ -438,7 +443,8 @@ func readBoundedBody(rc io.ReadCloser, limit int64) ([]byte, error) {
 
 func copyRequestHeaders(dst, src http.Header) {
 	for k, vals := range src {
-		if strings.EqualFold(k, "Proxy-Connection") || strings.EqualFold(k, "Proxy-Authorization") {
+		lower := strings.ToLower(k)
+		if lower == "proxy-connection" || lower == "proxy-authorization" || strings.HasPrefix(lower, "x-copatel-") || lower == "x-wire-capture-id" {
 			continue
 		}
 		for _, v := range vals {

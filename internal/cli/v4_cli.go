@@ -64,7 +64,7 @@ func runProxy(args []string, stdout, stderr io.Writer) error {
 	defer func() { _ = p.Close() }()
 
 	_, _ = fmt.Fprintf(stdout, "copatel proxy listening on http://%s\n", addr)
-	_, _ = fmt.Fprintf(stderr, "copatel proxy capture API: http://%s/__copatel/captures/{id}\nAuthorization: Bearer %s\n", addr, token)
+	_, _ = fmt.Fprintf(stderr, "wire proxy capture API: http://%s/__wire/captures/{id}\nAuthorization: Bearer %s\n", addr, token)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -79,7 +79,7 @@ func buildProxyFromArgs(args []string, stderr io.Writer) (*proxy.Proxy, string, 
 	allowHosts := fs.String("allow-hosts", os.Getenv("COPATEL_PROXY_ALLOW_HOSTS"), "optional comma-separated allowed target hosts (supports *.domain)")
 	allowLoopback := fs.Bool("allow-loopback", false, "allow proxying to loopback targets (disabled by default for SSRF defense)")
 	rps := fs.Float64("rps", defaultProxyRPS, "maximum sliding-window requests per second (0 disables)")
-	token := fs.String("token", apperr.FirstNonEmpty(os.Getenv("COPATEL_PROXY_TOKEN"), os.Getenv("COPATEL_ADMIN_TOKEN")), "bearer token protecting /__copatel/captures/{id} (auto-generated if empty)")
+	token := fs.String("token", apperr.FirstNonEmpty(os.Getenv("COPATEL_PROXY_TOKEN"), os.Getenv("COPATEL_ADMIN_TOKEN")), "bearer token protecting /__wire/captures/{id} (auto-generated if empty)")
 	dataDir := fs.String("data-dir", os.Getenv("COPATEL_PROJECTS_DIR"), "optional Copatel projects/data directory for Provider $/hour Stop-Cock enforcement")
 	provider := fs.String("provider", "global", "provider key for rolling $/hour budget stop-cock")
 	estCost := fs.Float64("est-cost", 0, "estimated per-request USD cost for provider stop-cock")

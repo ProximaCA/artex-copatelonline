@@ -245,7 +245,7 @@ func TestArenaScorecardSignatureTamperAndBYOA(t *testing.T) {
 	}
 
 	// WR-10: unsupported --pack names must fail closed instead of signing unexecuted coverage.
-	for _, badPack := range []string{PackFull, "extended", "unknown"} {
+	for _, badPack := range []string{"full", "extended", "unknown"} {
 		if _, perr := RunArena(context.Background(), Options{Seed: 42, Pack: badPack, BudgetUSD: 6.0}); perr == nil {
 			t.Fatalf("WR-10: expected RunArena with unsupported pack %q to fail closed", badPack)
 		}

@@ -25,7 +25,7 @@ const (
 )
 
 var (
-	reDynamicIDs = regexp.MustCompile(`\b(?:exp-[A-Za-z0-9_-]{2,}|copatel-[0-9a-fA-F]{4,}|TASK-\d+|FIND-\d+|LEAD-\d+|CHAIN-\d+|LSN-\d+|RCI-\d+|bar-\d+|P-\d+)\b`)
+	reDynamicIDs = regexp.MustCompile(`\b(?:exp-[A-Za-z0-9_-]{2,}|(?:copatel|sess)-[0-9a-fA-F]{4,}|TASK-\d+|FIND-\d+|LEAD-\d+|CHAIN-\d+|LSN-\d+|RCI-\d+|bar-\d+|P-\d+)\b`)
 	reQuotedVal  = regexp.MustCompile(`"[^"\r\n]{1,64}"`)
 )
 
@@ -394,7 +394,7 @@ func FingerprintAutoMistake(raw string) string {
 		switch {
 		case strings.HasPrefix(tok, "exp-"):
 			return "<exploration_id>"
-		case strings.HasPrefix(tok, "copatel-"):
+		case strings.HasPrefix(tok, "copatel-"), strings.HasPrefix(tok, "sess-"):
 			return "<session_id>"
 		case strings.HasPrefix(tok, "TASK-"):
 			return "<task_id>"

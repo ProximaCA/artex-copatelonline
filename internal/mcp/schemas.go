@@ -420,9 +420,9 @@ func (s *Server) enforceProviderHourlyBudget(provider string, estCostUSD float64
 }
 
 func okTool(v any) toolResult {
-	pretty, _ := json.MarshalIndent(v, "", "  ")
+	compact, _ := json.Marshal(v)
 	return toolResult{
-		Content:           []toolContent{{Type: "text", Text: string(pretty)}},
+		Content:           []toolContent{{Type: "text", Text: string(compact)}},
 		StructuredContent: v,
 	}
 }
@@ -473,15 +473,18 @@ func toolDefinitions() []map[string]any {
 		},
 		{
 			"name":        "copatel_validate",
-			"description": "Validate raw HTTP request/response evidence for concrete exploitation proof, calibrate EV, and seal a cpr1 ProofReceipt.",
+			"description": "Validate HTTP evidence (or proxy wire capture_id), calibrate EV, and seal a cpr1/wire-attested ProofReceipt.",
 			"annotations": statefulAnnotations(),
 			"inputSchema": map[string]any{
-				"type":     "object",
-				"required": []string{"target_url", "status_code", "request_raw", "response_body"},
+				"type": "object",
 				"properties": map[string]any{
 					"target_url":          map[string]any{"type": "string"},
-					"project_slug":        map[string]any{"type": "string", "description": "Project slug for cpr1 receipt sealing"},
+					"project_slug":        map[string]any{"type": "string", "description": "Project slug for receipt sealing"},
 					"session_id":          map[string]any{"type": "string", "description": "Active session ID"},
+					"capture_id":          map[string]any{"type": "string", "description": "Wire proxy capture ID (cap-...) for cryptographic wire_witness sealing"},
+					"baseline_capture_id": map[string]any{"type": "string", "description": "Optional wire proxy baseline capture ID"},
+					"proxy_url":           map[string]any{"type": "string", "description": "Loopback proxy URL (defaults to COPATEL_PROXY_URL)"},
+					"proxy_token":         map[string]any{"type": "string", "description": "Proxy bearer token (defaults to COPATEL_PROXY_TOKEN)"},
 					"layer":               map[string]any{"type": "string", "enum": enumLayers},
 					"method":              map[string]any{"type": "string", "enum": enumMethods},
 					"asset_tier":          map[string]any{"type": "string", "enum": enumAssetTiers},
@@ -561,7 +564,8 @@ func toolDefinitions() []map[string]any {
 				"type":     "object",
 				"required": []string{"session_id"},
 				"properties": map[string]any{
-					"session_id": map[string]any{"type": "string"},
+					"session_id":   map[string]any{"type": "string"},
+					"include_arms": map[string]any{"type": "boolean", "description": "Include full 36-arm bandit table (default false)"},
 				},
 			},
 		},

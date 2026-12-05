@@ -204,7 +204,11 @@ func (s *Store) EvaluateFinishGate(targetURL, explicitProject string, budget Ses
 		}
 		if !g.CanStop(cands, shadowPrice, bandit.DefaultFlagshipCost) {
 			if ranked := g.RankProbes(cands, shadowPrice); len(ranked) > 0 && ranked[0].ShouldProbe {
-				voiHints = append(voiHints, fmt.Sprintf("[Hypergraph VoI] Prioritize probe %s -> %s (VoI=$%.0f at lambda=%.0f).", ranked[0].NodeID, ranked[0].TargetNodeID, ranked[0].VoIRiskUSD, shadowPrice))
+				if ranked[0].TargetNodeID != "" && ranked[0].TargetNodeID != ranked[0].NodeID {
+					voiHints = append(voiHints, fmt.Sprintf("[Hypergraph VoI] Prioritize probe %s -> %s (VoI=$%.0f at lambda=%.0f).", ranked[0].NodeID, ranked[0].TargetNodeID, ranked[0].VoIRiskUSD, shadowPrice))
+				} else {
+					voiHints = append(voiHints, fmt.Sprintf("[Hypergraph VoI] Prioritize probe %s (VoI=$%.0f at lambda=%.0f).", ranked[0].NodeID, ranked[0].VoIRiskUSD, shadowPrice))
+				}
 			}
 		}
 	}
@@ -397,7 +401,7 @@ func recomputeStats(pm *ProjectMemory) {
 	st.TotalRoutes = len(pm.KnownRoutes)
 	for _, f := range pm.Findings {
 		switch f.Severity {
-		case "low", "info":
+		case "low":
 			st.LowCount++
 		case "medium":
 			st.MediumCount++
@@ -491,7 +495,7 @@ func buildProjectHypergraph(pm *ProjectMemory) *graph.Hypergraph {
 	findingNode := make(map[string]string, len(pm.Findings))
 
 	for _, f := range pm.Findings {
-		if isLowStaticNoise(f) {
+		if f.Severity == "info" || isLowStaticNoise(f) {
 			continue
 		}
 		if nodeID, _, err := g.IngestLegacyFinding(f.Endpoint, f.Category, f.Layer, f.Severity, f.Verified, f.ID, 0); err == nil && nodeID != "" {

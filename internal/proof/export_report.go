@@ -9,8 +9,8 @@ import (
 const (
 	sarifSchemaURI = "https://json.schemastore.org/sarif-2.1.0.json"
 	sarifVersion   = "2.1.0"
-	toolInfoURI    = "https://github.com/ProximaCA/artex-copatelonline"
-	toolVersion    = "4.0.0"
+	toolDriverName = "Security Validator"
+	toolVersion    = "1.0"
 )
 
 type sarifLog struct {
@@ -32,7 +32,7 @@ type sarifTool struct {
 type sarifDriver struct {
 	Name           string      `json:"name"`
 	Version        string      `json:"version"`
-	InformationURI string      `json:"informationUri"`
+	InformationURI string      `json:"informationUri,omitempty"`
 	Rules          []sarifRule `json:"rules"`
 }
 
@@ -107,7 +107,7 @@ func extractReceiptSummaryMeta(rec Receipt) receiptSummaryMeta {
 		}
 	}
 	if out.TargetURL == "" {
-		out.TargetURL = "copatel://" + rec.ProjectSlug
+		out.TargetURL = "target://" + rec.ProjectSlug
 	}
 	return out
 }
@@ -161,9 +161,9 @@ func sarifRuleID(layer, reason string) string {
 	cleanReason = strings.ReplaceAll(cleanReason, " ", "_")
 	cleanLayer := strings.ToLower(strings.TrimSpace(layer))
 	if cleanLayer != "" {
-		return "copatel/" + cleanLayer + "/" + cleanReason
+		return "sec/" + cleanLayer + "/" + cleanReason
 	}
-	return "copatel/" + cleanReason
+	return "sec/" + cleanReason
 }
 
 // ExportSARIF renders verified accepted findings from bundle as a spec-compliant SARIF 2.1.0 JSON document
@@ -187,10 +187,10 @@ func ExportSARIF(bundle Bundle) ([]byte, error) {
 			seenRules[ruleID] = struct{}{}
 			rules = append(rules, sarifRule{
 				ID:               ruleID,
-				ShortDescription: sarifMessage{Text: fmt.Sprintf("Copatel verified finding (%s)", rec.Verdict.Reason)},
+				ShortDescription: sarifMessage{Text: fmt.Sprintf("Verified security finding (%s)", rec.Verdict.Reason)},
 				DefaultConfig:    sarifRuleConfig{Level: level},
 				Properties: map[string]any{
-					"tags": []string{"security", "copatel", "cpr1"},
+					"tags": []string{"security", "verified"},
 				},
 			})
 		}
@@ -254,24 +254,23 @@ func ExportSARIF(bundle Bundle) ([]byte, error) {
 			{
 				Tool: sarifTool{
 					Driver: sarifDriver{
-						Name:           "Copatel",
-						Version:        toolVersion,
-						InformationURI: toolInfoURI,
-						Rules:          rules,
+						Name:    toolDriverName,
+						Version: toolVersion,
+						Rules:   rules,
 					},
 				},
 				Results: results,
 				Properties: map[string]any{
-					"bundle_spec_version": bundle.SpecVersion,
-					"project_slug":        bundle.ProjectSlug,
-					"exploration_id":      bundle.ExplorationID,
-					"chain_merkle_root":   bundle.ChainMerkleRoot,
-					"signer_pubkey":       bundle.SignerPubKey,
-					"exported_utc":        bundle.ExportedUTC,
-					"redacted":            bundle.Redacted,
-					"receipt_count":       len(bundle.Receipts),
-					"accepted_count":      accepted,
-					"witness_count":       len(bundle.WitnessSigs),
+					"proof_format":      ReceiptVersion,
+					"project_slug":      bundle.ProjectSlug,
+					"exploration_id":    bundle.ExplorationID,
+					"chain_merkle_root": bundle.ChainMerkleRoot,
+					"signer_pubkey":     bundle.SignerPubKey,
+					"exported_utc":      bundle.ExportedUTC,
+					"redacted":          bundle.Redacted,
+					"receipt_count":     len(bundle.Receipts),
+					"accepted_count":    accepted,
+					"witness_count":     len(bundle.WitnessSigs),
 				},
 			},
 		},
@@ -292,7 +291,7 @@ func ExportHackerOneMarkdown(bundle Bundle) string {
 	fmt.Fprintf(&b, "- **Wire-Attested Receipts:** %d\n", wireCount)
 	fmt.Fprintf(&b, "- **Chain Merkle Root:** `%s`\n", bundle.ChainMerkleRoot)
 	fmt.Fprintf(&b, "- **Signer Ed25519 PubKey:** `%s`\n", bundle.SignerPubKey)
-	fmt.Fprintf(&b, "- **Offline Verification:** `copatel verify-bundle --bundle proof-bundle.json --pubkey %s`\n\n", bundle.SignerPubKey)
+	fmt.Fprintf(&b, "- **Offline Verification:** `verify-bundle --bundle proof-bundle.json --pubkey %s`\n\n", bundle.SignerPubKey)
 
 	if accepted == 0 {
 		b.WriteString("_No accepted verified findings in this bundle._\n")
@@ -369,7 +368,7 @@ func ExportGHSAMarkdown(bundle Bundle) string {
 	b.WriteString("## Cryptographic Verification (`cpr1`)\n\n")
 	fmt.Fprintf(&b, "- **Chain Merkle Root:** `%s`\n", bundle.ChainMerkleRoot)
 	fmt.Fprintf(&b, "- **Signer Public Key (Ed25519):** `%s`\n", bundle.SignerPubKey)
-	fmt.Fprintf(&b, "- **Verify Offline:**\n```bash\ncopatel verify-bundle --bundle proof-bundle.json --pubkey %s\n```\n", bundle.SignerPubKey)
+	fmt.Fprintf(&b, "- **Verify Offline:**\n```bash\nverify-bundle --bundle proof-bundle.json --pubkey %s\n```\n", bundle.SignerPubKey)
 	return b.String()
 }
 

@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -372,13 +373,33 @@ func (c *Client) DispatchTask(ctx context.Context, name string, req planner.Plan
 	host := parsedTarget.Host
 	name = singleLineText(name)
 	if name == "" {
-		name = "Copatel · " + host
+		name = host
 	}
 	cleanDesc := strings.TrimSpace(req.Description)
 	cleanFocus := singleLineText(cleanDesc)
 
+	routingLine := fmt.Sprintf("routine=%s | flagship=%s", plan.RoutineModel, plan.FlagshipModel)
+	if len(plan.RoleModels) > 0 {
+		roleKeys := make([]string, 0, len(plan.RoleModels))
+		for k := range plan.RoleModels {
+			roleKeys = append(roleKeys, k)
+		}
+		slices.Sort(roleKeys)
+		parts := make([]string, 0, len(roleKeys))
+		for _, k := range roleKeys {
+			ck := singleLineText(k)
+			cv := singleLineText(plan.RoleModels[k])
+			if ck != "" && cv != "" {
+				parts = append(parts, ck+"="+cv)
+			}
+		}
+		if len(parts) > 0 {
+			routingLine += " | roles(" + strings.Join(parts, ", ") + ")"
+		}
+	}
+
 	goalContract := fmt.Sprintf(
-		"[Copatel Matrix Contract]\nTarget: %s\nRegime: %s | Workers: %d/%d | Budget: $%.2f (%d tokens)\nWave1 Cap: $%.2f (gate <= $%.2f) | Wave2 Reserve: $%.2f | Layers: %s\nRouting: routine=%s | flagship=%s\nFocus: %s",
+		"[Execution Matrix Contract]\nTarget: %s\nRegime: %s | Workers: %d/%d | Budget: $%.2f (%d tokens)\nWave1 Cap: $%.2f (gate <= $%.2f) | Wave2 Reserve: $%.2f | Layers: %s\nRouting: %s\nFocus: %s",
 		parsedTarget.String(),
 		plan.Regime,
 		plan.RecommendedWorkers,
@@ -389,8 +410,7 @@ func (c *Client) DispatchTask(ctx context.Context, name string, req planner.Plan
 		plan.Wave1MaxItemCostUSD,
 		plan.Wave2ReserveUSD,
 		strings.Join(plan.ActiveLayers, ", "),
-		plan.RoutineModel,
-		plan.FlagshipModel,
+		routingLine,
 		cleanFocus,
 	)
 
@@ -400,6 +420,9 @@ func (c *Client) DispatchTask(ctx context.Context, name string, req planner.Plan
 		"goal":              goalContract,
 		"seed_first_intent": true,
 		"coverage_enabled":  true,
+	}
+	if len(plan.RoleModels) > 0 {
+		payload["role_models"] = plan.RoleModels
 	}
 
 	raw, err := json.Marshal(payload)

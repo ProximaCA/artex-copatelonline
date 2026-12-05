@@ -63,6 +63,15 @@ const CodeTaskAlreadyClaimed = "TASK_ALREADY_CLAIMED"
 // CodeTaskNotFound indicates that the requested swarm Kanban task ID does not exist on the project board.
 const CodeTaskNotFound = "TASK_NOT_FOUND"
 
+// CodeInvalidRestoreToken indicates that a session resumption token failed format or HMAC verification.
+const CodeInvalidRestoreToken = "INVALID_RESTORE_TOKEN"
+
+// CodeRestoreTokenExpired indicates that a valid session resumption token exceeded its short-lived TTL.
+const CodeRestoreTokenExpired = "RESTORE_TOKEN_EXPIRED"
+
+// CodeExplorationNotFound indicates that no saved exploration checkpoint exists for the given exploration_id.
+const CodeExplorationNotFound = "EXPLORATION_NOT_FOUND"
+
 // CodeInternalError indicates an internal server-side storage or runtime failure.
 const CodeInternalError = "INTERNAL_ERROR"
 

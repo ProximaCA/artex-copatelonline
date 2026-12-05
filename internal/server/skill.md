@@ -7,9 +7,9 @@ description: Autonomous 3D Vulnerability Matrix, Persistent Project Memory, Medi
 
 When `copatel` MCP tools or CLI (`copatel`) are available, every solo agent and multi-agent swarm MUST follow these 8 operational rules:
 
-1. **Hydrate Persistent Project Memory & Global Cheat-Sheets Before Acting (Never Start Blind)**
-   - Call `copatel_project_context` (or `copatel_session_start`, which auto-attaches `project_brief` + `global_cheatsheet`) at the start of every task and whenever a new subagent spawns.
-   - Inherit `known_routes`, prior `low`/`medium` findings, pending `chain_candidates`, `open_leads`, `<projects_dir>/<slug>/CONTEXT.md`, and `_global/LESSONS.md` instead of re-scanning or repeating prior tool-call mistakes.
+1. **Hydrate Persistent Project Memory, Session-Resumption Hook & Global Cheat-Sheets Before Acting (Never Start Blind)**
+   - Call `copatel_project_context` or `copatel_session_start` (which auto-attaches `project_brief`, `global_cheatsheet`, and a deterministic 24h `restore_token` bound to `exploration_id`).
+   - After a worker restart, timeout, or iteration handoff, call `copatel_session_restore {exploration_id, restore_token}` — or pass `restore_token` directly to `copatel_session_start` (extension-point takes live restore FIRST, falling back cleanly to fresh start if expired) — to immediately inherit all accumulated routes, findings, leads, chains, Kanban tasks, and M3 branch state without cold re-engineering.
 
 2. **Plan & Gate Wave-1 / Wave-2 Budgets**
    - Compute the regime via `copatel_plan` (`scarcity <= $15`, `balanced <= $100`, `abundance > $100`), route `M1/M2` surface checks to fast routine models, reserve Wave-2 flagship budget for `M3_LOGIC_CHAIN`, and authorize probes via `copatel_session_authorize`.

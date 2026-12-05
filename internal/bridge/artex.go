@@ -331,12 +331,21 @@ func (c *Client) ProbeSessionBridge(ctx context.Context, dispatched bool, taskID
 
 // LaunchResult summarizes a task created either locally as a session or remotely in ARTEX.
 type LaunchResult struct {
-	DispatchedToARTEX bool                    `json:"dispatched_to_artex"`
-	TaskID            string                  `json:"task_id"`
-	SessionID         string                  `json:"session_id"`
-	Plan              planner.SwarmPlan       `json:"plan"`
-	ARTEXBridge       *validator.BridgeStatus `json:"artex_bridge,omitempty"`
-	ProjectBrief      *hive.ProjectBrief      `json:"project_brief,omitempty"`
+	DispatchedToARTEX     bool                         `json:"dispatched_to_artex"`
+	TaskID                string                       `json:"task_id"`
+	SessionID             string                       `json:"session_id"`
+	ExplorationID         string                       `json:"exploration_id,omitempty"`
+	RestoreToken          string                       `json:"restore_token,omitempty"`
+	RestoreExpiresUTC     string                       `json:"restore_expires_utc,omitempty"`
+	Restored              bool                         `json:"restored,omitempty"`
+	ResumedFromSessionID  string                       `json:"resumed_from_session_id,omitempty"`
+	RestoreFallbackReason string                       `json:"restore_fallback_reason,omitempty"`
+	Iteration             int                          `json:"iteration,omitempty"`
+	Plan                  planner.SwarmPlan            `json:"plan"`
+	ARTEXBridge           *validator.BridgeStatus      `json:"artex_bridge,omitempty"`
+	ProjectBrief          *hive.ProjectBrief           `json:"project_brief,omitempty"`
+	WarmContext           *hive.WarmContext            `json:"warm_context,omitempty"`
+	ContextSavings        *hive.ContextSavingsEstimate `json:"context_savings,omitempty"`
 }
 
 // DispatchTask submits a task using upstream ARTEX public POST /api/tasks fields.

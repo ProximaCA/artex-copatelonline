@@ -790,6 +790,8 @@ func CanonicalToolName(name string) string {
 		return "copatel_validate"
 	case "copatel_session_start", "session_start", "start_session", "copatel_start_session", "session_create", "copatel_session_create":
 		return "copatel_session_start"
+	case "copatel_session_restore", "session_restore", "restore_session", "resume_session", "copatel_resume", "restore":
+		return "copatel_session_restore"
 	case "copatel_session_authorize", "session_authorize", "authorize", "authorize_probe", "copatel_authorize", "copatel_authorize_probe":
 		return "copatel_session_authorize"
 	case "copatel_session_status", "session_status", "status", "get_session_status", "copatel_status", "copatel_get_session":
@@ -929,6 +931,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 					Status:         "working",
 					VerifiedProofs: 1,
 				})
+				_ = s.refreshUsefulCheckpoint(httpReq, "", bundle.TargetURL, "", "", "verified HTTP proof")
 			}
 		}
 		return okTool(verdict)
@@ -936,7 +939,15 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 	case "copatel_session_start":
 		var req planner.PlanRequest
 		if err := json.Unmarshal(rawArgs, &req); err != nil {
-			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass a valid JSON object with target_url (or alias target/url).", false))
+			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass a valid JSON object with target_url (or alias target/url) or restore_token.", false))
+		}
+		if req.BudgetUSD < 0 || req.TokenBudget < 0 || req.MaxWorkers < 0 {
+			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, "budget_usd, token_budget, and max_workers must be non-negative", "Provide non-negative numeric values.", false))
+		}
+		// Extension-point: if restore_token is provided and alive, resume warm context FIRST.
+		restoredRes, handled, fallbackReason := s.tryRestoreInSessionStart(ctx, req, httpReq)
+		if handled {
+			return restoredRes
 		}
 		if strings.TrimSpace(req.TargetURL) == "" {
 			return errToolDetail(apperr.New(apperr.CodeMissingTargetURL, "target_url is required", "Provide target_url (aliases target or url are also accepted).", false))
@@ -946,9 +957,6 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, targetErr.Error(), "Provide an http:// or https:// target URL with a non-empty host.", false))
 		}
 		req.TargetURL = cleanTarget
-		if req.BudgetUSD < 0 || req.TokenBudget < 0 || req.MaxWorkers < 0 {
-			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, "budget_usd, token_budget, and max_workers must be non-negative", "Provide non-negative numeric values.", false))
-		}
 		var (
 			pool []planner.ModelProfile
 			res  bridge.LaunchResult
@@ -966,18 +974,9 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 				}
 				plan := planner.Compute(req, planner.DefaultCatalog())
 				sess := s.cfg.Registry.Create(plan)
-				brief := s.attachProjectBrief(sess, req, plan, httpReq)
 				bs := s.cfg.Bridge.ProbeSessionBridge(ctx, false, "")
-				res.SessionID = sess.ID
-				res.Plan = plan
 				res.ARTEXBridge = &bs
-				res.ProjectBrief = brief
-				s.recordMCPAgentActivity(httpReq, hive.AgentActivityInput{
-					Role:             hive.RoleScout,
-					ProjectSlug:      hive.SlugifyTarget(req.TargetURL, req.Project),
-					Status:           "working",
-					SessionsLaunched: 1,
-				})
+				s.finalizeLaunchedSession(sess, req, plan, &res, fallbackReason, httpReq)
 				return okTool(res)
 			}
 			plan := planner.Compute(req, pool)
@@ -988,29 +987,16 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 					return errToolDetail(d)
 				}
 				sess := s.cfg.Registry.Create(plan)
-				brief := s.attachProjectBrief(sess, req, plan, httpReq)
 				bs := s.cfg.Bridge.ProbeSessionBridge(ctx, false, "")
-				res.SessionID = sess.ID
-				res.Plan = plan
 				res.ARTEXBridge = &bs
-				res.ProjectBrief = brief
-				s.recordMCPAgentActivity(httpReq, hive.AgentActivityInput{
-					Role:             hive.RoleScout,
-					ProjectSlug:      hive.SlugifyTarget(req.TargetURL, req.Project),
-					Status:           "working",
-					SessionsLaunched: 1,
-				})
+				s.finalizeLaunchedSession(sess, req, plan, &res, fallbackReason, httpReq)
 				return okTool(res)
 			}
 			sess := s.cfg.Registry.Create(plan)
 			sess.SetARTEXTask(taskID)
-			brief := s.attachProjectBrief(sess, req, plan, httpReq)
 			nowUTC := time.Now().UTC().Format(time.RFC3339)
 			res.DispatchedToARTEX = true
 			res.TaskID = taskID
-			res.SessionID = sess.ID
-			res.Plan = plan
-			res.ProjectBrief = brief
 			res.ARTEXBridge = &validator.BridgeStatus{
 				Configured:   true,
 				Connected:    true,
@@ -1020,26 +1006,16 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 				TaskState:    "dispatched",
 				CheckedAtUTC: nowUTC,
 			}
-			s.recordMCPAgentActivity(httpReq, hive.AgentActivityInput{
-				Role:             hive.RoleScout,
-				ProjectSlug:      hive.SlugifyTarget(req.TargetURL, req.Project),
-				Status:           "working",
-				SessionsLaunched: 1,
-			})
+			s.finalizeLaunchedSession(sess, req, plan, &res, fallbackReason, httpReq)
 			return okTool(res)
 		}
 		plan := planner.Compute(req, planner.DefaultCatalog())
 		sess := s.cfg.Registry.Create(plan)
-		res.SessionID = sess.ID
-		res.Plan = plan
-		res.ProjectBrief = s.attachProjectBrief(sess, req, plan, httpReq)
-		s.recordMCPAgentActivity(httpReq, hive.AgentActivityInput{
-			Role:             hive.RoleScout,
-			ProjectSlug:      hive.SlugifyTarget(req.TargetURL, req.Project),
-			Status:           "working",
-			SessionsLaunched: 1,
-		})
+		s.finalizeLaunchedSession(sess, req, plan, &res, fallbackReason, httpReq)
 		return okTool(res)
+
+	case "copatel_session_restore":
+		return s.executeSessionRestoreTool(ctx, rawArgs, httpReq)
 
 	case "copatel_session_authorize":
 		var req mcpAuthorizeArgs
@@ -1070,6 +1046,9 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 					TokensUsed:  toks,
 					CostUSD:     req.resolvedCost(),
 				})
+				if req.MadeProgress {
+					_ = s.refreshUsefulCheckpoint(httpReq, sid, targetURL, projSlug, "", "authorized probe progress")
+				}
 			}
 			return okTool(dec)
 		}
@@ -1230,6 +1209,9 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 				ChainsVerified: chainsVerified,
 				XPDelta:        xpDelta,
 			})
+		}
+		if recRes.RecordedFinding != nil || recRes.ResolvedItemID != "" || len(recRes.NewLeads) > 0 || len(recRes.NewChains) > 0 {
+			recRes.SessionResume = s.refreshUsefulCheckpoint(httpReq, in.SessionID, in.TargetURL, recRes.ProjectSlug, in.TaskMode, "recorded findings/leads")
 		}
 		return okTool(recRes)
 
@@ -1451,6 +1433,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 				Status:      "working",
 				RCICycles:   1,
 			})
+			_ = s.refreshUsefulCheckpoint(httpReq, sid, targetURL, pm.ProjectSlug, pm.TaskMode, "completed RCI cycle")
 			return okTool(rep)
 		default:
 			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, "invalid action: "+req.Action, "Expected cycle, diagnose, status, or reset.", false))
@@ -1512,7 +1495,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		return s.executeAgentProfileTool(rawArgs, httpReq)
 
 	default:
-		return errToolDetail(apperr.New(apperr.CodeUnknownTool, "unknown tool: "+name, "Available tools: copatel_plan, copatel_session_start, copatel_session_authorize, copatel_session_status, copatel_validate, copatel_profiles, copatel_project_context, copatel_memory_record, copatel_finish_check, copatel_hive_brainstorm, copatel_rci_propose, copatel_rci_cycle, copatel_lesson_record, copatel_swarm_board, copatel_agent_profile.", false))
+		return errToolDetail(apperr.New(apperr.CodeUnknownTool, "unknown tool: "+name, "Available tools: copatel_plan, copatel_session_start, copatel_session_restore, copatel_session_authorize, copatel_session_status, copatel_validate, copatel_profiles, copatel_project_context, copatel_memory_record, copatel_finish_check, copatel_hive_brainstorm, copatel_rci_propose, copatel_rci_cycle, copatel_lesson_record, copatel_swarm_board, copatel_agent_profile.", false))
 	}
 }
 
@@ -1715,6 +1698,10 @@ func toolDefinitions() []map[string]any {
 					"url":                 map[string]any{"type": "string", "description": "Alias for target_url"},
 					"project":             map[string]any{"type": "string", "description": "Optional explicit project key (alias: project_id)"},
 					"project_id":          map[string]any{"type": "string", "description": "Alias for project"},
+					"exploration_id":      map[string]any{"type": "string", "description": "Optional exploration ID bound to restore_token for warm session resumption (alias: exploration)"},
+					"exploration":         map[string]any{"type": "string", "description": "Alias for exploration_id"},
+					"restore_token":       map[string]any{"type": "string", "description": "Optional short-lived restore_token (crt1.*); when alive, resumes warm exploration context FIRST before starting fresh (alias: resume_token)"},
+					"resume_token":        map[string]any{"type": "string", "description": "Alias for restore_token"},
 					"task_mode":           map[string]any{"type": "string", "enum": []string{"security", "improve"}, "description": "Task domain: security (default) or improve (engineering/refactoring; alias: mode)"},
 					"mode":                map[string]any{"type": "string", "description": "Alias for task_mode"},
 					"name":                map[string]any{"type": "string"},
@@ -1938,5 +1925,6 @@ func toolDefinitions() []map[string]any {
 			},
 		},
 	}
-	return append(defs, swarmToolDefinitions()...)
+	defs = append(defs, swarmToolDefinitions()...)
+	return append(defs, restoreToolDefinitions()...)
 }

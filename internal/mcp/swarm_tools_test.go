@@ -39,8 +39,8 @@ func TestMCPSwarmBoardAndAgentProfileTools(t *testing.T) {
 	if err := json.Unmarshal(rawList, &parsedList); err != nil {
 		t.Fatalf("unmarshal tools/list: %v", err)
 	}
-	if len(parsedList.Tools) != 15 {
-		t.Fatalf("expected 15 MCP tools, got %d", len(parsedList.Tools))
+	if len(parsedList.Tools) != 16 {
+		t.Fatalf("expected 16 MCP tools, got %d", len(parsedList.Tools))
 	}
 	for _, tl := range parsedList.Tools {
 		if tl.Name == "copatel_swarm_board" {

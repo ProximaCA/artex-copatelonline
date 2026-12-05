@@ -32,6 +32,14 @@ func (r *Registry) Create(plan planner.SwarmPlan) *Session {
 	return sess
 }
 
+// CreateRestored allocates a new Session pre-hydrated from a saved exploration checkpoint.
+func (r *Registry) CreateRestored(plan planner.SwarmPlan, st SessionRestoreState) *Session {
+	id := generateSessionID()
+	sess := NewRestoredSession(id, plan, st)
+	r.Put(id, sess)
+	return sess
+}
+
 // Put inserts or replaces a Session in the bounded Registry.
 func (r *Registry) Put(id string, sess *Session) {
 	r.mu.Lock()

@@ -49,8 +49,8 @@ claude mcp add copatel -- copatel mcp
 copatel skill --out ./skills/copatel-matrix-guard/SKILL.md
 ```
 
-**Mandatory MCP Tool & Colony Hive Protocol for Agents (15 Tools):**
-1. **Context & Global Cheat-Sheet Hydration (`copatel_project_context` / `copatel_session_start`)** — Load persistent per-target memory (`<projects_dir>/<slug>/memory.json` + `CONTEXT.md`), colony roles (`scout`, `forager`, `alchemist`, `critic`, `guard`), unclaimed Kanban tasks, and `global_cheatsheet` (`_global/LESSONS.md`) so newly spawned agents never start blind or repeat tool-call mistakes.
+**Mandatory MCP Tool & Colony Hive Protocol for Agents (16 Tools):**
+1. **Context, Session-Resumption Hook & Global Cheat-Sheet Hydration (`copatel_project_context` / `copatel_session_start` / `copatel_session_restore`)** — Load persistent per-target memory (`<projects_dir>/<slug>/memory.json` + `CONTEXT.md`), colony roles, unclaimed Kanban tasks, and `global_cheatsheet` (`_global/LESSONS.md`). Useful activity emits a deterministic 24h HMAC `restore_token` bound to `exploration_id`; restarted workers call `copatel_session_restore {exploration_id, restore_token}` (or pass `restore_token` into `copatel_session_start` as a live-first extension-point) to resume warm context without losing `8–15%` budget on cold re-engineering.
 2. **Plan & Budget Gate (`copatel_plan` -> `copatel_session_authorize`)** — Compute `regime` (`scarcity` / `balanced` / `abundance`), gate every probe with live memory/RCI modulation, and poll non-blocking `copatel_session_status`.
 3. **Zero-Collision 3-Column Swarm Kanban & Inter-Agent Handoffs (`copatel_swarm_board`)** — Auto-sync pending `CHAIN-*`, `LEAD-*`, and brainstorm consensus slices onto one shared `To-Do | In Progress | Done` taskbar with atomic lease-locked claims (`TASK_ALREADY_CLAIMED` prevents parallel agents from duplicating work) and scrubbed `handoff` / `blocker` / `celebrate` relay messages.
 4. **Self-Improvement, Bar Brainstorm & Closed-Loop RCI (`copatel_memory_record` + `copatel_hive_brainstorm` + `copatel_rci_cycle`)** — Record every discovered endpoint or source-code bottleneck (`task_mode: "security" | "improve"`), synthesize 2/3-hop `CHAIN-xxx` & sibling `LEAD-xxx`, run turn-based Bar Brainstorms (`open` -> `propose` -> `vote` -> `converge`), and evolve `HarnessPolicy` mid-campaign.
@@ -229,6 +229,12 @@ copatel [serve|mcp|plan|validate|hive|rci|lessons|skill|stats|version|help] [fla
     -agent string           optional agent ID to inspect
     -operator string        customize your home operator RPG character name
     -json                   output RPG profile, achievements & business KPIs as JSON
+
+  restore
+    -projects-dir string    directory holding persisted project checkpoints (default ".copatel/projects")
+    -exploration-id string  exploration ID bound to restore_token
+    -restore-token string   deterministic short-lived HMAC token (crt1.*)
+    -json                   output hydrated warm context & context savings estimate as JSON
 ```
 
 | Endpoint | Method | Purpose |
@@ -244,7 +250,8 @@ copatel [serve|mcp|plan|validate|hive|rci|lessons|skill|stats|version|help] [fla
 | `/stats`, `/api/v1/stats` | `GET` | Day-1 agent analytics UI (`#key=`) & Bearer-protected JSON API |
 | `/api/v1/profiles` | `GET` | Configured LLM profiles & blended per-1M token pricing |
 | `/api/v1/plan` | `POST` | Live Token ↔ USD & `SwarmPlan` calculation |
-| `/api/v1/launch` | `POST` | Start stateful guard session (and dispatch to ARTEX if bridged) |
+| `/api/v1/launch` | `POST` | Start stateful guard session (accepts `exploration_id` + `restore_token` live-first extension-point; dispatches to ARTEX if bridged) |
+| `/api/v1/sessions/restore` | `POST` | Validate `{exploration_id, restore_token}` and hydrate warm exploration context after restart/timeout (Bearer-protected) |
 | `/api/v1/sessions/{id}` | `GET` | Live Wave-1/Wave-2 spend & escalation snapshot |
 | `/api/v1/sessions/{id}/authorize` | `POST` | Atomic Wave-1/Wave-2 & M3 circuit-breaker gate |
 | `/api/v1/validate` | `POST` | Independent HTTP evidence & EV risk calibration |

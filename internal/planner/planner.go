@@ -50,6 +50,8 @@ type PlanRequest struct {
 	Name              string   `json:"name,omitempty"`
 	Project           string   `json:"project,omitempty"`
 	TaskMode          string   `json:"task_mode,omitempty"`
+	ExplorationID     string   `json:"exploration_id,omitempty"`
+	RestoreToken      string   `json:"restore_token,omitempty"`
 	TargetURL         string   `json:"target_url"`
 	Description       string   `json:"description,omitempty"`
 	Layers            []string `json:"layers"`
@@ -73,6 +75,8 @@ func (r *PlanRequest) UnmarshalJSON(data []byte) error {
 		URL          string   `json:"url"`
 		ProjectID    string   `json:"project_id"`
 		Mode         string   `json:"mode"`
+		Exploration  string   `json:"exploration"`
+		ResumeToken  string   `json:"resume_token"`
 		Objective    string   `json:"objective"`
 		Goal         string   `json:"goal"`
 		Budget       *float64 `json:"budget"`
@@ -99,6 +103,12 @@ func (r *PlanRequest) UnmarshalJSON(data []byte) error {
 	}
 	if strings.TrimSpace(r.TaskMode) == "" && strings.TrimSpace(aux.Mode) != "" {
 		r.TaskMode = aux.Mode
+	}
+	if strings.TrimSpace(r.ExplorationID) == "" && strings.TrimSpace(aux.Exploration) != "" {
+		r.ExplorationID = aux.Exploration
+	}
+	if strings.TrimSpace(r.RestoreToken) == "" && strings.TrimSpace(aux.ResumeToken) != "" {
+		r.RestoreToken = aux.ResumeToken
 	}
 	if strings.TrimSpace(r.Description) == "" {
 		switch {

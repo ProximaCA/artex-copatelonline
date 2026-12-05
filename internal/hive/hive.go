@@ -316,6 +316,7 @@ type RecordResult struct {
 	NewChains         []ChainCandidate `json:"new_chains,omitempty"`
 	Stats             ProjectStats     `json:"stats"`
 	NextDirectives    []string         `json:"next_directives,omitempty"`
+	SessionResume     *RestoreHook     `json:"session_resume,omitempty"`
 }
 
 // SessionBudgetState supplies optional runtime Wave-1/Wave-2 spend context to EvaluateFinishGate.
@@ -421,17 +422,20 @@ func (b *BrainstormInput) UnmarshalJSON(data []byte) error {
 
 // Store manages thread-safe in-memory and optional on-disk (<baseDir>/<project_slug>/) project memories.
 type Store struct {
-	mu             sync.Mutex
-	baseDir        string
-	projects       map[string]*ProjectMemory
-	order          []string
-	boards         map[string]*SwarmBoard
-	boardOrder     []string
-	lessons        []AgentLesson
-	lessonsLoaded  bool
-	fleet          *fleetRecord
-	fleetLoaded    bool
-	lastPersistErr error
+	mu              sync.Mutex
+	baseDir         string
+	projects        map[string]*ProjectMemory
+	order           []string
+	boards          map[string]*SwarmBoard
+	boardOrder      []string
+	checkpoints     map[string]*ExplorationCheckpoint
+	checkpointOrder []string
+	restoreKeys     map[string][]byte
+	lessons         []AgentLesson
+	lessonsLoaded   bool
+	fleet           *fleetRecord
+	fleetLoaded     bool
+	lastPersistErr  error
 }
 
 // LastPersistError returns the most recent disk persistence error encountered by Store, if any.
@@ -454,9 +458,11 @@ func NewStore(baseDir string) (*Store, error) {
 		}
 	}
 	return &Store{
-		baseDir:  cleanBase,
-		projects: make(map[string]*ProjectMemory),
-		boards:   make(map[string]*SwarmBoard),
+		baseDir:     cleanBase,
+		projects:    make(map[string]*ProjectMemory),
+		boards:      make(map[string]*SwarmBoard),
+		checkpoints: make(map[string]*ExplorationCheckpoint),
+		restoreKeys: make(map[string][]byte),
 	}, nil
 }
 

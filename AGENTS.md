@@ -58,13 +58,14 @@ copatel skill --out ./skills/copatel-matrix-guard/SKILL.md
 
 ---
 
-## 2. MCP Tools Contract (15 Lego Primitives + Atomic Kanban Swarm HQ, RPG Telemetry & RCI² Rules)
+## 2. MCP Tools Contract (16 Lego Primitives + Session-Resumption Hook, Atomic Kanban HQ & RCI² Rules)
 
 Always execute tools in this order during solo or multi-agent security assessments:
 
 1. **`copatel_project_context`** (aliases: `project_context`, `memory_load`) — Load persistent per-target project memory (`<projects_dir>/<slug>/memory.json` & `CONTEXT.md`) and bee/ant colony role assignments (`scout`, `forager`, `alchemist`, `critic`, `guard`) so newly spawned agents never start blind.
 2. **`copatel_plan`** (alias: `plan`) — Compute `regime` (`scarcity` <= $15, `balanced` <= $100, `abundance` > $100), `recommended_workers`, `wave1_cap_usd`, `wave2_reserve_usd`, and `routine_model` / `flagship_model`.
-3. **`copatel_session_start`** (aliases: `session_start`, `start_session`) — Create a stateful guard session (`session_id`), auto-hydrating `project_brief` from persistent memory (accepts `target_url`|`target`|`url`, `description`|`objective`|`goal`, `fallback_local`).
+3. **`copatel_session_start`** (aliases: `session_start`, `start_session`) — Create a stateful guard session (`session_id`), auto-hydrating `project_brief` and issuing a deterministic 24h `restore_token` bound to `exploration_id`. **Extension-point:** passing `restore_token` (+ `exploration_id`) resumes the warm checkpoint FIRST if alive, falling back cleanly to a fresh session when expired and `target_url` is provided.
+4. **`copatel_session_restore`** (aliases: `session_restore`, `restore_session`, `resume_session`, `copatel_resume`, `restore`) — Validate `{exploration_id, restore_token}` (HMAC-SHA256, constant-time, 24h TTL) after worker restart/timeout to immediately restore `warm_context` (all accumulated routes, findings, open leads, chain candidates, Kanban tasks, M3 branch state, and Wave-1/Wave-2 spend) without cold re-engineering.
 4. **`copatel_session_authorize`** (alias: `session_authorize`) — Gate every probe against Wave-1/Wave-2 caps, EV floor, and sticky M3 stall breaker (`session_id`|`id`, `wave`, `cost_usd`|`cost`, `estimated_ev_usd`|`ev`).
 5. **`copatel_memory_record`** (aliases: `memory_record`, `record_finding`) — Record every discovered route and `low`/`medium` clue; automatically derives **sibling endpoint leads** (`LEAD-xxx`, e.g. `/v1 <-> /v2` and neighbor resource handlers) and synthesizes **`low/medium -> critical` chain candidates** (`CHAIN-xxx`). Pass `resolve_id` once investigated.
 6. **`copatel_swarm_board`** (aliases: `swarm_board`, `taskbar`, `kanban`, `todo`, `swarm_chat`, `claim_task`) — Shared **3-column Kanban Taskbar** (`todo` / `in_progress` / `done`) with **atomic lease-locked task claiming** (`TASK_ALREADY_CLAIMED` prevents parallel agents from duplicating the same `CHAIN-*` or `LEAD-*`), auto-sync from project memory + converged brainstorm role slices, and scrubbed inter-agent `post`/`handoff`/`block` relay comms.

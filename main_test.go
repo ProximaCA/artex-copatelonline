@@ -399,3 +399,36 @@ func TestCLIBoardAndProfileReadOnlyAndDiscoveryParity(t *testing.T) {
 		t.Fatalf("expected profile auto-discovery to read data/projects, got:\n%s", out.String())
 	}
 }
+
+func TestCLIRestoreSubcommand(t *testing.T) {
+	projDir := t.TempDir()
+	store, err := hive.NewStore(projDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	if _, err := store.Record(hive.RecordInput{
+		TargetURL: "https://cli-restore.example",
+		Endpoint:  "/api/v1/users/export",
+		Severity:  "medium",
+		Category:  "idor_read",
+		Summary:   "Cross-tenant export endpoint",
+	}); err != nil {
+		t.Fatalf("Record: %v", err)
+	}
+	hook, err := store.UpsertCheckpoint(hive.CheckpointInput{
+		ExplorationID: "exp-cli-26",
+		TargetURL:     "https://cli-restore.example",
+		SessionID:     "copatel-cli-26",
+	})
+	if err != nil {
+		t.Fatalf("UpsertCheckpoint: %v", err)
+	}
+
+	var out, errBuf bytes.Buffer
+	if err := cli.Run([]string{"restore", "--projects-dir", projDir, "--exploration-id", hook.ExplorationID, "--restore-token", hook.RestoreToken, "--json"}, "v2.8.0", &out, &errBuf); err != nil {
+		t.Fatalf("copatel restore: %v (stderr=%s)", err, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"restored": true`) || !strings.Contains(out.String(), "/api/v1/users/export") {
+		t.Fatalf("unexpected copatel restore output:\n%s", out.String())
+	}
+}

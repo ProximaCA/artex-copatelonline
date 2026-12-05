@@ -174,6 +174,7 @@ func (e *Engine) Handler() http.Handler {
 	mux.HandleFunc("POST /api/v1/plan", e.handlePlan)
 	mux.HandleFunc("POST /api/v1/validate", e.handleValidate)
 	mux.HandleFunc("POST /api/v1/launch", e.handleLaunch)
+	mux.HandleFunc("POST /api/v1/sessions/restore", e.handleSessionRestore)
 	mux.HandleFunc("GET /api/v1/sessions/{id}", e.handleSessionStatus)
 	mux.HandleFunc("POST /api/v1/sessions/{id}/authorize", e.handleAuthorize)
 	mux.HandleFunc("GET /api/v1/projects/{slug}", e.handleProjectGet)
@@ -409,9 +410,21 @@ func (e *Engine) handleLaunch(w http.ResponseWriter, r *http.Request) {
 	}
 	var req planner.PlanRequest
 	if err := decodeBoundedJSON(w, r, &req); err != nil {
-		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidJSON, "invalid JSON payload: "+err.Error(), "Send a valid JSON object with target_url (or alias target/url).", false))
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidJSON, "invalid JSON payload: "+err.Error(), "Send a valid JSON object with target_url (or alias target/url) or restore_token.", false))
 		return
 	}
+	if req.BudgetUSD < 0 || req.TokenBudget < 0 || req.MaxWorkers < 0 {
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, "budget_usd, token_budget, and max_workers must be non-negative", "Provide non-negative numeric values.", false))
+		return
+	}
+	if handled, fallbackReason := e.tryRestoreInHTTPLaunch(w, r, req); handled {
+		return
+	} else {
+		e.finishHTTPLaunch(w, r, req, fallbackReason)
+	}
+}
+
+func (e *Engine) finishHTTPLaunch(w http.ResponseWriter, r *http.Request, req planner.PlanRequest, fallbackReason string) {
 	if strings.TrimSpace(req.TargetURL) == "" {
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeMissingTargetURL, "target_url is required", "Provide target_url (aliases target or url are also accepted).", false))
 		return
@@ -422,10 +435,6 @@ func (e *Engine) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.TargetURL = cleanTarget
-	if req.BudgetUSD < 0 || req.TokenBudget < 0 || req.MaxWorkers < 0 {
-		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, "budget_usd, token_budget, and max_workers must be non-negative", "Provide non-negative numeric values.", false))
-		return
-	}
 
 	var (
 		profiles []planner.ModelProfile
@@ -447,6 +456,7 @@ func (e *Engine) handleLaunch(w http.ResponseWriter, r *http.Request) {
 			res.SessionID = sess.ID
 			res.Plan = plan
 			res.ARTEXBridge = &bs
+			e.attachLaunchRestoreHook(sess, req, &res, fallbackReason, r)
 			e.telemetry.TrackHTTP(r, "api_launch", "", plan.Regime)
 			writeJSON(w, http.StatusCreated, res)
 			return
@@ -465,6 +475,7 @@ func (e *Engine) handleLaunch(w http.ResponseWriter, r *http.Request) {
 			res.SessionID = sess.ID
 			res.Plan = plan
 			res.ARTEXBridge = &bs
+			e.attachLaunchRestoreHook(sess, req, &res, fallbackReason, r)
 			e.telemetry.TrackHTTP(r, "api_launch", "", plan.Regime)
 			writeJSON(w, http.StatusCreated, res)
 			return
@@ -485,6 +496,7 @@ func (e *Engine) handleLaunch(w http.ResponseWriter, r *http.Request) {
 			TaskState:    "dispatched",
 			CheckedAtUTC: time.Now().UTC().Format(time.RFC3339),
 		}
+		e.attachLaunchRestoreHook(sess, req, &res, fallbackReason, r)
 		e.telemetry.TrackHTTP(r, "api_launch", "", plan.Regime)
 		writeJSON(w, http.StatusCreated, res)
 		return
@@ -495,6 +507,7 @@ func (e *Engine) handleLaunch(w http.ResponseWriter, r *http.Request) {
 	res.ProjectBrief = e.attachProjectBrief(sess, req, plan, r)
 	res.SessionID = sess.ID
 	res.Plan = plan
+	e.attachLaunchRestoreHook(sess, req, &res, fallbackReason, r)
 	e.telemetry.TrackHTTP(r, "api_launch", "", plan.Regime)
 	writeJSON(w, http.StatusCreated, res)
 }
@@ -724,6 +737,9 @@ func (e *Engine) handleProjectRecord(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
 		return
+	}
+	if res.RecordedFinding != nil || res.ResolvedItemID != "" || len(res.NewLeads) > 0 || len(res.NewChains) > 0 {
+		res.SessionResume = e.refreshHTTPCheckpoint(in.SessionID, in.TargetURL, res.ProjectSlug, in.TaskMode, "recorded findings/leads")
 	}
 	writeJSON(w, http.StatusOK, res)
 }

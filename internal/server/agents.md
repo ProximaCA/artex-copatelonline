@@ -9,10 +9,11 @@ Connect stdio MCP:
 Or connect Streamable HTTP MCP:
   POST /mcp (JSON-RPC 2.0: initialize, tools/list, tools/call)
 
-15 Tools (shorthand aliases accepted):
+16 Tools (shorthand aliases accepted):
   - copatel_project_context (project_context): Load persistent <projects_dir>/<slug>/ memory, colony roles & global_cheatsheet
   - copatel_plan (plan): 3-regime Adaptive Swarm Matrix + Token <-> USD calculator
-  - copatel_session_start (session_start): Start stateful Wave-1/Wave-2 session + auto-hydrate project_brief & global_cheatsheet
+  - copatel_session_start (session_start): Start stateful Wave-1/Wave-2 session + auto-hydrate project_brief & emit short-lived restore_token (accepts exploration_id + restore_token to resume warm context first)
+  - copatel_session_restore (session_restore, resume_session, restore): Validate deterministic 24h restore_token bound to exploration_id and hydrate warm context (all routes, findings, leads, chains, Kanban tasks & spend) after restart/timeout
   - copatel_session_authorize (session_authorize): Memory & RCI-modulated pre-probe budget, EV floor, and elastic M3 gate
   - copatel_memory_record (memory_record): Save routes & low/medium clues -> auto-synthesize 2/3-hop critical chains & BOLA/version sibling leads
   - copatel_swarm_board (swarm_board, taskbar, kanban, claim_task): Shared 3-column Kanban taskbar (todo/in_progress/done) with atomic lease-locked task claims & inter-agent handoff comms

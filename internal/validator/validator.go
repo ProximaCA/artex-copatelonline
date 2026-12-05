@@ -1113,6 +1113,7 @@ type Session struct {
 	initialWave1Share float64
 	TargetURL         string
 	ProjectSlug       string
+	ExplorationID     string
 	DispatchedToARTEX bool
 	ARTEXTaskID       string
 	Wave1Spent        float64
@@ -1202,6 +1203,107 @@ func (s *Session) TargetProject() (targetURL, projectSlug string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.TargetURL, s.ProjectSlug
+}
+
+// SetExplorationID binds a persistent exploration identifier to this guard session.
+func (s *Session) SetExplorationID(explorationID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ExplorationID = strings.TrimSpace(explorationID)
+}
+
+// Exploration returns the bound exploration identifier for this guard session, if any.
+func (s *Session) Exploration() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ExplorationID
+}
+
+// BranchRestoreState captures portable M3 branch progress for session resumption checkpoints.
+type BranchRestoreState struct {
+	Turns      int
+	Tokens     int64
+	Stalled    int
+	Tripped    bool
+	Hypotheses []string
+}
+
+// SessionRestoreState captures portable guard session spend, plan, and branch state for warm restarts.
+type SessionRestoreState struct {
+	SessionID     string
+	TargetURL     string
+	ProjectSlug   string
+	ExplorationID string
+	Plan          planner.SwarmPlan
+	Wave1Spent    float64
+	Wave2Spent    float64
+	Branches      map[string]BranchRestoreState
+}
+
+// ExportRestoreState returns a thread-safe deep copy of the session state suitable for checkpoint persistence.
+func (s *Session) ExportRestoreState() SessionRestoreState {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	planCopy := s.Plan
+	planCopy.ActiveLayers = slices.Clone(s.Plan.ActiveLayers)
+	branches := make(map[string]BranchRestoreState, len(s.Branches))
+	for k, b := range s.Branches {
+		if b == nil {
+			continue
+		}
+		branches[k] = BranchRestoreState{
+			Turns:      b.turns,
+			Tokens:     b.tokens,
+			Stalled:    b.stalled,
+			Tripped:    b.tripped,
+			Hypotheses: slices.Clone(b.hypotheses),
+		}
+	}
+	return SessionRestoreState{
+		SessionID:     s.ID,
+		TargetURL:     s.TargetURL,
+		ProjectSlug:   s.ProjectSlug,
+		ExplorationID: s.ExplorationID,
+		Plan:          planCopy,
+		Wave1Spent:    s.Wave1Spent,
+		Wave2Spent:    s.Wave2Spent,
+		Branches:      branches,
+	}
+}
+
+// NewRestoredSession constructs a runtime guard Session pre-hydrated with saved Wave-1/Wave-2 spend and M3 branch state.
+func NewRestoredSession(id string, plan planner.SwarmPlan, st SessionRestoreState) *Session {
+	sess := NewSession(id, plan)
+	sess.applyRestoreState(st)
+	return sess
+}
+
+func (s *Session) applyRestoreState(st SessionRestoreState) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.TargetURL = strings.TrimSpace(st.TargetURL)
+	s.ProjectSlug = strings.TrimSpace(st.ProjectSlug)
+	s.ExplorationID = strings.TrimSpace(st.ExplorationID)
+	if !math.IsNaN(st.Wave1Spent) && !math.IsInf(st.Wave1Spent, 0) && st.Wave1Spent > 0 {
+		s.Wave1Spent = roundMicro(st.Wave1Spent)
+	}
+	if !math.IsNaN(st.Wave2Spent) && !math.IsInf(st.Wave2Spent, 0) && st.Wave2Spent > 0 {
+		s.Wave2Spent = roundMicro(st.Wave2Spent)
+	}
+	for k, b := range st.Branches {
+		cleanKey := strings.TrimSpace(k)
+		if cleanKey == "" {
+			continue
+		}
+		s.Branches[cleanKey] = &branchState{
+			turns:      max(0, b.Turns),
+			tokens:     max(int64(0), b.Tokens),
+			stalled:    max(0, b.Stalled),
+			tripped:    b.Tripped,
+			hypotheses: slices.Clone(b.Hypotheses),
+		}
+	}
 }
 
 // SetARTEXTask associates an upstream ARTEX task identifier with this guard session.

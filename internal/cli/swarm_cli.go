@@ -270,3 +270,70 @@ func runProfile(args []string, stdout, stderr io.Writer) error {
 		op.ActiveAgents, op.TotalAgentsSpawned, op.TotalTasksCompleted, op.TotalTokens, op.TotalCostUSD, op.TotalEVUSD, op.ROIEVPerUSD)
 	return nil
 }
+
+func runRestore(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("restore", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	projectsDir := fs.String("projects-dir", envOrDefault("COPATEL_PROJECTS_DIR", ".copatel/projects"), "Directory holding persisted project checkpoints")
+	explorationID := fs.String("exploration-id", "", "Exploration identifier bound to restore_token")
+	restoreToken := fs.String("restore-token", "", "Short-lived HMAC restore_token (crt1.*)")
+	target := fs.String("target", "", "Optional target URL hint")
+	project := fs.String("project", "", "Optional project slug hint")
+	asJSON := fs.Bool("json", false, "Emit JSON output")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	expID := strings.TrimSpace(*explorationID)
+	tok := strings.TrimSpace(*restoreToken)
+	if expID == "" {
+		return errors.New("restore requires --exploration-id")
+	}
+	if tok == "" {
+		return errors.New("restore requires --restore-token")
+	}
+
+	_, envExplicit := os.LookupEnv("COPATEL_PROJECTS_DIR")
+	flagExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "projects-dir" {
+			flagExplicit = true
+		}
+	})
+
+	var markers []string
+	if strings.TrimSpace(*target) != "" || strings.TrimSpace(*project) != "" {
+		slug := hive.SlugifyTarget(*target, *project)
+		markers = []string{filepath.Join(slug, "checkpoints", "restore.key")}
+	}
+	dir, err := resolveSwarmProjectsDir("restore", *projectsDir, flagExplicit || envExplicit, true, markers)
+	if err != nil {
+		return err
+	}
+	if dir == "" {
+		return hive.ErrExplorationNotFound
+	}
+	store, err := hive.NewStore(dir)
+	if err != nil {
+		return err
+	}
+	res, err := store.VerifyAndRestoreCheckpoint(hive.RestoreInput{
+		ExplorationID: expID,
+		RestoreToken:  tok,
+		TargetURL:     *target,
+		Project:       *project,
+	})
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(res)
+	}
+	_, _ = fmt.Fprintf(stdout, "Restored:      %s (iteration #%d, project=%s)\n", res.ExplorationID, res.Iteration, res.ProjectSlug)
+	_, _ = fmt.Fprintf(stdout, "Warm Context:  %d routes | %d findings | %d pending leads | %d pending chains | %d Kanban tasks\n",
+		res.Savings.RestoredRoutes, res.Savings.RestoredFindings, res.Savings.RestoredPendingLeads, res.Savings.RestoredPendingChains, res.Savings.RestoredKanbanTasks)
+	_, _ = fmt.Fprintf(stdout, "Saved Rewarm:  ~%d tokens (%.1f%% budget saved) | Expires: %s\n",
+		res.Savings.EstimatedSavedRewarmToks, res.Savings.EstimatedSavedBudgetPct, res.Hook.ExpiresUTC)
+	return nil
+}

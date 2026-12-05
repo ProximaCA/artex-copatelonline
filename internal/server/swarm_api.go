@@ -119,6 +119,9 @@ func (e *Engine) handleProjectBoardPost(w http.ResponseWriter, r *http.Request) 
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
 		return
 	}
+	if res.Action == "claim" || res.Action == "complete" || res.Action == "handoff" {
+		res.SessionResume = e.refreshHTTPCheckpoint(in.SessionID, in.TargetURL, res.ProjectSlug, "", "swarm board "+res.Action)
+	}
 	writeJSON(w, http.StatusOK, res)
 }
 

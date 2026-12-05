@@ -44,6 +44,9 @@ func (s *Server) executeSwarmBoardTool(rawArgs json.RawMessage, httpReq *http.Re
 		}
 		return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "Check action and required fields (title for add, agent_id for claim, task_id for complete/release/block, message for post/handoff).", false))
 	}
+	if res.Action == "claim" || res.Action == "complete" || res.Action == "handoff" {
+		res.SessionResume = s.refreshUsefulCheckpoint(httpReq, in.SessionID, in.TargetURL, res.ProjectSlug, "", "swarm board "+res.Action)
+	}
 	return okTool(res)
 }
 

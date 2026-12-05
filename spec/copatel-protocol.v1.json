@@ -28,7 +28,7 @@
   "transports": {
     "mcp_stdio": "copatel mcp",
     "mcp_http": "POST /mcp (JSON-RPC 2.0 Streamable HTTP)",
-    "cli_json": "copatel <plan|validate|hive|rci|lessons|board|profile|stats> --json",
+    "cli_json": "copatel <plan|validate|hive|rci|lessons|board|profile|restore|stats> --json",
     "rest_http": "/api/v1/*",
     "swarm_hq_ui": "GET /swarm"
   },
@@ -36,6 +36,7 @@
     {"name": "copatel_project_context", "aliases": ["project_context", "memory_load", "project_memory", "load_context"]},
     {"name": "copatel_plan", "aliases": ["plan", "matrix_plan", "copatel_matrix_plan"]},
     {"name": "copatel_session_start", "aliases": ["session_start", "start_session", "copatel_start_session", "session_create", "copatel_session_create"]},
+    {"name": "copatel_session_restore", "aliases": ["session_restore", "restore_session", "resume_session", "copatel_resume", "restore"]},
     {"name": "copatel_session_authorize", "aliases": ["session_authorize", "authorize", "authorize_probe", "copatel_authorize", "copatel_authorize_probe"]},
     {"name": "copatel_session_status", "aliases": ["session_status", "status", "get_session_status", "copatel_status", "copatel_get_session"]},
     {"name": "copatel_memory_record", "aliases": ["memory_record", "record_finding", "add_finding", "resolve_lead"]},

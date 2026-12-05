@@ -224,6 +224,7 @@ type BoardResult struct {
 	SyncedTasks         int           `json:"synced_tasks,omitempty"`
 	NextRecommendedTask *SwarmTask    `json:"next_recommended_task,omitempty"`
 	XPAwarded           int           `json:"xp_awarded,omitempty"`
+	SessionResume       *RestoreHook  `json:"session_resume,omitempty"`
 	Board               SwarmBoard    `json:"board"`
 }
 

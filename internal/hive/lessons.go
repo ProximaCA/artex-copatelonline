@@ -427,9 +427,9 @@ func normalizeLessonScope(explicit, errCode string) string {
 	switch {
 	case strings.HasPrefix(upper, "ARTEX_"):
 		return "network"
-	case upper == "UNAUTHORIZED" || upper == "FORBIDDEN":
+	case upper == "UNAUTHORIZED" || upper == "FORBIDDEN" || upper == "INVALID_RESTORE_TOKEN" || upper == "RESTORE_TOKEN_EXPIRED":
 		return "auth"
-	case upper == "PROJECT_NOT_FOUND" || upper == "BRAINSTORM_NOT_FOUND" || upper == "ALREADY_SPOKE_IN_ROUND" || upper == "SESSION_NOT_FOUND" || upper == "TASK_ALREADY_CLAIMED" || upper == "TASK_NOT_FOUND":
+	case upper == "PROJECT_NOT_FOUND" || upper == "BRAINSTORM_NOT_FOUND" || upper == "ALREADY_SPOKE_IN_ROUND" || upper == "SESSION_NOT_FOUND" || upper == "TASK_ALREADY_CLAIMED" || upper == "TASK_NOT_FOUND" || upper == "EXPLORATION_NOT_FOUND":
 		return "workflow"
 	default:
 		return "tool_call"
@@ -459,10 +459,16 @@ func canonicalLessonFix(tool, errCode string) string {
 		return "Another agent already claimed that Kanban task; call copatel_swarm_board(action=\"claim\") without task_id to auto-assign the next unclaimed task."
 	case "TASK_NOT_FOUND":
 		return "Task ID not found on this project board; call copatel_swarm_board(action=\"sync\") or action=\"status\" to list active task IDs."
+	case "INVALID_RESTORE_TOKEN":
+		return "Pass the exact restore_token returned by copatel_session_start or useful activity for that exploration_id, or pass target_url to copatel_session_start for a fresh session."
+	case "RESTORE_TOKEN_EXPIRED":
+		return "Short-lived restore_token TTL expired; pass target_url on copatel_session_start to start a new session with automatic project memory hydration."
+	case "EXPLORATION_NOT_FOUND":
+		return "No saved checkpoint exists for that exploration_id; start a session with copatel_session_start(target_url=...) to initialize a checkpoint and receive a restore_token."
 	case "ARTEX_UNREACHABLE", "ARTEX_TIMEOUT", "ARTEX_DISPATCH_FAILED", "ARTEX_BAD_GATEWAY":
 		return "ARTEX bridge is degraded or unreachable; pass fallback_local=true on copatel_session_start to keep running locally without stalling."
 	case "UNKNOWN_TOOL":
-		return "Check tools/list for the 15 canonical copatel_* tools (shorthand aliases like plan, session_start, rci_cycle, cheatsheet, swarm_board, agent_profile are accepted)."
+		return "Check tools/list for the 16 canonical copatel_* tools (shorthand aliases like plan, session_start, session_restore, rci_cycle, cheatsheet, swarm_board, agent_profile are accepted)."
 	case "INVALID_JSON":
 		return "Send a valid single JSON object matching the tool inputSchema (avoid trailing text or malformed quotes)."
 	default:

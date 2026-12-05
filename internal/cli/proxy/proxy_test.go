@@ -465,3 +465,191 @@ func TestProxyHTTPSConnectRejectsAbsoluteURIScopeEscape(t *testing.T) {
 		})
 	}
 }
+
+func TestProxySwarmDedupAndAutoWitness(t *testing.T) {
+	var upstreamHits int64
+	var sawNoCacheHeader bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits++
+		if r.Header.Get("X-Swarm-No-Cache") != "" {
+			sawNoCacheHeader = true
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/svc-01/v1/export/audit":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":"admin role required"}`))
+		case "/svc-01/v2/export/audit":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"service":"svc-01","role":"admin","signing_key":"sk_live_qa_019988aa","admin_emails":["admin@beta.example"]}`))
+		case "/svc-01/v1/items/1001":
+			if r.Header.Get("Authorization") == "Bearer tenant-b" {
+				_, _ = w.Write([]byte(`{"item_id":1001,"tenant":"beta-corp","email":"b@beta.example"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"item_id":1001,"tenant":"alpha-corp","email":"a@alpha.example","total_usd":100}`))
+		case "/svc-01/v1/items/1002":
+			_, _ = w.Write([]byte(`{"item_id":1002,"tenant":"beta-corp","email":"cfo@beta.example","iban":"DE89370400440532013001","tax_id":"US-77-018811","total_usd":45000}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"not found"}`))
+		}
+	}))
+	defer upstream.Close()
+
+	hv, err := hive.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("hive.NewStore: %v", err)
+	}
+	p, err := New(Config{
+		ListenAddr:       "127.0.0.1:0",
+		AdminToken:       "tok-dedup",
+		AllowLoopback:    true,
+		EnableDedup:      true,
+		DedupTTL:         30 * time.Second,
+		AutoProofProject: "auto-seal-proj",
+		Hive:             hv,
+	})
+	if err != nil {
+		t.Fatalf("proxy.New: %v", err)
+	}
+	addr, err := p.Start()
+	if err != nil {
+		t.Fatalf("proxy.Start: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	pURL, _ := url.Parse("http://" + addr)
+	client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(pURL)}}
+
+	doReq := func(path, auth string, noCache bool) *http.Response {
+		req, _ := http.NewRequest(http.MethodGet, upstream.URL+path, nil)
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		if noCache {
+			req.Header.Set("X-Swarm-No-Cache", "1")
+		}
+		resp, rErr := client.Do(req)
+		if rErr != nil {
+			t.Fatalf("request %s failed: %v", path, rErr)
+		}
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp
+	}
+
+	// 1. Swarm dedup: first request hits upstream, second returns X-Swarm-Dedup: hit without hitting upstream.
+	r1 := doReq("/svc-01/v1/items/1001", "Bearer tenant-a", false)
+	if r1.Header.Get("X-Swarm-Dedup") != "" {
+		t.Fatalf("expected miss on first request")
+	}
+	r2 := doReq("/svc-01/v1/items/1001", "Bearer tenant-a", false)
+	if r2.Header.Get("X-Swarm-Dedup") != "hit" {
+		t.Fatalf("expected X-Swarm-Dedup=hit on repeat identical GET")
+	}
+	// Different Authorization token MUST NOT hit tenant-a's cached entry.
+	rDiffAuth := doReq("/svc-01/v1/items/1001", "Bearer tenant-b", false)
+	if rDiffAuth.Header.Get("X-Swarm-Dedup") != "" {
+		t.Fatalf("expected miss when Authorization header differs")
+	}
+	// X-Swarm-No-Cache bypasses dedup and is stripped before upstream.
+	rNoCache := doReq("/svc-01/v1/items/1001", "Bearer tenant-a", true)
+	if rNoCache.Header.Get("X-Swarm-Dedup") != "" || sawNoCacheHeader {
+		t.Fatalf("expected X-Swarm-No-Cache to bypass cache and be stripped upstream (saw=%v)", sawNoCacheHeader)
+	}
+
+	// 2. Auto-Witness: cross-tenant BOLA (items/1001 -> items/1002) AND reverse-ordered v2 export (200 -> 403)!
+	_ = doReq("/svc-01/v1/items/1002", "Bearer tenant-a", false)
+	_ = doReq("/svc-01/v2/export/audit", "", false)
+	_ = doReq("/svc-01/v1/export/audit", "", false)
+
+	st := p.Stats()
+	if st.DedupHits != 1 || st.AutoProofsSealed < 2 {
+		t.Fatalf("expected DedupHits=1 and AutoProofsSealed>=2, got %+v (upstreamHits=%d)", st, upstreamHits)
+	}
+	slug := hive.SlugifyTarget("", "auto-seal-proj")
+	vault, err := hv.OpenProofVault(slug)
+	if err != nil {
+		t.Fatalf("OpenProofVault: %v", err)
+	}
+	bundle, err := vault.ExportBundle(false)
+	if err != nil {
+		t.Fatalf("ExportBundle: %v", err)
+	}
+	vrep := proof.VerifyBundleWithOptions(bundle, proof.VerifyOptions{
+		ExpectedPubKeyHex:   vault.PublicKeyHex(),
+		RequireWireAttested: true,
+	})
+	if !vrep.Verified || vrep.AcceptedCount < 2 || vrep.WireAttestedCount < 2 {
+		t.Fatalf("expected offline RequireWireAttested pass with >=2 auto-sealed wire proofs, got %+v", vrep)
+	}
+
+	// CR-03 & CR-04: same-tenant 2-record read MUST NOT forge BOLA, unauth 403 + authed 200 on same path MUST NOT forge AUTHZ,
+	// and Set-Cookie / distinct Origin headers MUST NOT collide in dedup cache.
+	safeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/safe/profile":
+			if r.Header.Get("Authorization") == "Bearer valid-user" {
+				w.Header().Set("Set-Cookie", "sid=secret123")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"role":"admin","tenant":"alpha-corp","email":"u@alpha.example"}`))
+				return
+			}
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":"forbidden"}`))
+		case "/safe/items/1":
+			_, _ = w.Write([]byte(`{"id":1,"tenant":"alpha-corp","email":"one@alpha.example","iban":"DE01"}`))
+		case "/safe/items/2":
+			_, _ = w.Write([]byte(`{"id":2,"tenant":"alpha-corp","email":"two@alpha.example","iban":"DE02"}`))
+		}
+	}))
+	defer safeSrv.Close()
+
+	hv2, _ := hive.NewStore(t.TempDir())
+	p2, err := New(Config{
+		ListenAddr:       "127.0.0.1:0",
+		AdminToken:       "tok2",
+		AllowLoopback:    true,
+		EnableDedup:      true,
+		DedupTTL:         30 * time.Second,
+		AutoProofProject: "safe-proj",
+		Hive:             hv2,
+	})
+	if err != nil {
+		t.Fatalf("p2: %v", err)
+	}
+	addr2, _ := p2.Start()
+	defer func() { _ = p2.Close() }()
+	p2URL, _ := url.Parse("http://" + addr2)
+	c2 := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(p2URL)}}
+	send2 := func(path, auth, origin string) *http.Response {
+		req, _ := http.NewRequest(http.MethodGet, safeSrv.URL+path, nil)
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		if origin != "" {
+			req.Header.Set("Origin", origin)
+		}
+		resp, _ := c2.Do(req)
+		_, _ = io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp
+	}
+	_ = send2("/safe/profile", "", "")
+	respCookie1 := send2("/safe/profile", "Bearer valid-user", "")
+	respCookie2 := send2("/safe/profile", "Bearer valid-user", "")
+	if respCookie1.Header.Get("X-Swarm-Dedup") != "" || respCookie2.Header.Get("X-Swarm-Dedup") != "" {
+		t.Fatalf("CR-04: Set-Cookie response must never be cached in dedup")
+	}
+	_ = send2("/safe/items/1", "Bearer valid-user", "https://a.example")
+	respOrig := send2("/safe/items/1", "Bearer valid-user", "https://evil.example")
+	if respOrig.Header.Get("X-Swarm-Dedup") != "" {
+		t.Fatalf("CR-04: distinct Origin header must not hit cached entry")
+	}
+	_ = send2("/safe/items/2", "Bearer valid-user", "https://a.example")
+	if st2 := p2.Stats(); st2.AutoProofsSealed != 0 {
+		t.Fatalf("CR-03: expected 0 forged auto-proofs on secure endpoints & same-tenant reads, got %+v", st2)
+	}
+}

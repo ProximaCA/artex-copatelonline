@@ -3,6 +3,8 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"math"
 	"net/http"
@@ -447,6 +449,9 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			ID              string `json:"id"`
 			Workers         int    `json:"workers"`
 			IncludeResolved bool   `json:"include_resolved"`
+			Scope           string `json:"scope"`
+			MaxLeads        int    `json:"max_leads"`
+			SinceSeq        int    `json:"since_seq"`
 		}
 		if err := json.Unmarshal(rawArgs, &req); err != nil {
 			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass target_url (or target/project/slug/session_id).", false))
@@ -459,6 +464,9 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		if targetURL == "" && proj == "" {
 			return errToolDetail(apperr.New(apperr.CodeMissingTargetURL, "target_url, project, or session_id is required", "Provide target_url (or target/project/session_id) to load project memory.", false))
 		}
+		if req.MaxLeads < 0 || req.SinceSeq < 0 {
+			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, "max_leads and since_seq must be non-negative", "Pass max_leads >= 0 and since_seq >= 0.", false))
+		}
 		explicitMode := firstNonEmpty(req.TaskMode, req.Mode)
 		pm, err := s.cfg.Hive.LoadOrInitWithMode(targetURL, proj, explicitMode)
 		if err != nil {
@@ -469,15 +477,20 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			workers = 10
 		}
 		mode := firstNonEmpty(explicitMode, pm.EffectiveMode())
-		memView := pm
-		if !req.IncludeResolved {
-			memView = filterPendingProjectMemory(pm)
-		}
+		memView, openTotal, openTrunc := scopeAndDietProjectMemory(pm, req.Scope, req.MaxLeads, req.IncludeResolved)
 		out := map[string]any{
 			"memory":            memView,
 			"colony_roles":      hive.AssignColonyRolesForMode(workers, mode),
 			"global_cheatsheet": s.cfg.Hive.TopCheatsheetLines(8),
 		}
+		if strings.TrimSpace(req.Scope) != "" {
+			out["scope"] = strings.TrimSpace(req.Scope)
+		}
+		if openTrunc > 0 {
+			out["open_leads_total"] = openTotal
+			out["open_leads_truncated"] = openTrunc
+		}
+		var proofCount int
 		if s.cfg.MeshClient != nil {
 			gSum, hasGraph, meshErr := s.syncMeshGraphGet(ctx, pm.ProjectSlug)
 			if meshErr != nil {
@@ -486,10 +499,11 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			if hasGraph {
 				out["graph_summary"] = gSum
 			}
-			proofCount, proofErr := s.syncMeshProofCount(ctx, pm.ProjectSlug)
+			pc, proofErr := s.syncMeshProofCount(ctx, pm.ProjectSlug)
 			if proofErr != nil {
 				return errToolDetail(*proofErr)
 			}
+			proofCount = pc
 			out["proof_count"] = proofCount
 			out["mesh_federated"] = true
 			if crdtSynced, _ := s.syncMeshCRDTBestEffort(ctx, pm.ProjectSlug); crdtSynced {
@@ -500,9 +514,26 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 				out["graph_summary"] = gSum
 			}
 			if recs, pErr := s.cfg.Hive.ListProofReceipts(pm.ProjectSlug); pErr == nil {
-				out["proof_count"] = len(recs)
+				proofCount = len(recs)
+				out["proof_count"] = proofCount
 			}
 		}
+		ctxSeq := computeContextSeq(pm, req.Scope, req.MaxLeads, req.IncludeResolved, proofCount)
+		if req.SinceSeq > 0 && req.SinceSeq == ctxSeq {
+			return okTool(map[string]any{
+				"unchanged":   true,
+				"context_seq": ctxSeq,
+				"proof_count": proofCount,
+				"memory": map[string]any{
+					"project_slug": pm.ProjectSlug,
+					"target_url":   pm.TargetURL,
+					"task_mode":    pm.EffectiveMode(),
+					"stats":        pm.Stats,
+					"updated_utc":  pm.UpdatedUTC,
+				},
+			})
+		}
+		out["context_seq"] = ctxSeq
 		return okTool(out)
 
 	case "copatel_memory_record":
@@ -699,26 +730,133 @@ func (s *Server) fetchPool(ctx context.Context) []planner.ModelProfile {
 	return bridge.DefaultProfiles()
 }
 
-func filterPendingProjectMemory(pm hive.ProjectMemory) hive.ProjectMemory {
-	if len(pm.OpenLeads) > 0 {
-		pending := make([]hive.OpenLead, 0, len(pm.OpenLeads))
-		for _, l := range pm.OpenLeads {
-			if l.Status == "pending" {
-				pending = append(pending, l)
-			}
-		}
-		pm.OpenLeads = pending
+const defaultMaxMCPPendingLeads = 15
+
+func computeContextSeq(pm hive.ProjectMemory, scope string, maxLeads int, includeResolved bool, proofCount int) int {
+	raw, _ := json.Marshal(struct {
+		Memory          hive.ProjectMemory `json:"m"`
+		Scope           string             `json:"s"`
+		MaxLeads        int                `json:"l"`
+		IncludeResolved bool               `json:"r"`
+		ProofCount      int                `json:"p"`
+	}{
+		Memory:          pm,
+		Scope:           strings.ToLower(strings.TrimSpace(scope)),
+		MaxLeads:        maxLeads,
+		IncludeResolved: includeResolved,
+		ProofCount:      proofCount,
+	})
+	sum := sha256.Sum256(raw)
+	seq := int(binary.BigEndian.Uint32(sum[:4]) & 0x7fffffff)
+	if seq == 0 {
+		seq = 1
 	}
-	if len(pm.Chains) > 0 {
-		pending := make([]hive.ChainCandidate, 0, len(pm.Chains))
-		for _, c := range pm.Chains {
-			if c.Status == "pending" {
-				pending = append(pending, c)
-			}
-		}
-		pm.Chains = pending
+	return seq
+}
+
+func matchesScopeFilter(scopeLower string, values ...string) bool {
+	if scopeLower == "" {
+		return true
 	}
-	return pm
+	for _, v := range values {
+		if strings.Contains(strings.ToLower(v), scopeLower) {
+			return true
+		}
+	}
+	return false
+}
+
+func scopeAndDietProjectMemory(pm hive.ProjectMemory, scope string, maxLeads int, includeResolved bool) (hive.ProjectMemory, int, int) {
+	scopeLower := strings.ToLower(strings.TrimSpace(scope))
+	if !includeResolved {
+		if len(pm.OpenLeads) > 0 {
+			pending := make([]hive.OpenLead, 0, len(pm.OpenLeads))
+			for _, l := range pm.OpenLeads {
+				if l.Status == "pending" {
+					pending = append(pending, l)
+				}
+			}
+			pm.OpenLeads = pending
+		}
+		if len(pm.Chains) > 0 {
+			pending := make([]hive.ChainCandidate, 0, len(pm.Chains))
+			for _, c := range pm.Chains {
+				if c.Status == "pending" {
+					pending = append(pending, c)
+				}
+			}
+			pm.Chains = pending
+		}
+	}
+	if scopeLower != "" {
+		if len(pm.KnownRoutes) > 0 {
+			kept := make([]string, 0, len(pm.KnownRoutes))
+			for _, r := range pm.KnownRoutes {
+				if matchesScopeFilter(scopeLower, r) {
+					kept = append(kept, r)
+				}
+			}
+			pm.KnownRoutes = kept
+		}
+		keptFindingIDs := make(map[string]struct{})
+		if len(pm.Findings) > 0 {
+			kept := make([]hive.FindingSignal, 0, len(pm.Findings))
+			for _, f := range pm.Findings {
+				if matchesScopeFilter(scopeLower, f.Endpoint, f.Summary) {
+					kept = append(kept, f)
+					keptFindingIDs[f.ID] = struct{}{}
+				}
+			}
+			pm.Findings = kept
+		}
+		if len(pm.OpenLeads) > 0 {
+			kept := make([]hive.OpenLead, 0, len(pm.OpenLeads))
+			for _, l := range pm.OpenLeads {
+				if matchesScopeFilter(scopeLower, l.SuggestedPath, l.ResourceScope) {
+					kept = append(kept, l)
+				}
+			}
+			pm.OpenLeads = kept
+		}
+		if len(pm.DeadEnds) > 0 {
+			kept := make([]hive.DeadEndProbe, 0, len(pm.DeadEnds))
+			for _, d := range pm.DeadEnds {
+				if matchesScopeFilter(scopeLower, d.Endpoint, d.Reason) {
+					kept = append(kept, d)
+				}
+			}
+			pm.DeadEnds = kept
+		}
+		if len(pm.Chains) > 0 {
+			kept := make([]hive.ChainCandidate, 0, len(pm.Chains))
+			for _, c := range pm.Chains {
+				match := matchesScopeFilter(scopeLower, c.Title)
+				if !match {
+					for _, fid := range c.SourceFindings {
+						if _, ok := keptFindingIDs[fid]; ok {
+							match = true
+							break
+						}
+					}
+				}
+				if match {
+					kept = append(kept, c)
+				}
+			}
+			pm.Chains = kept
+		}
+	}
+	totalLeads := len(pm.OpenLeads)
+	truncated := 0
+	limit := maxLeads
+	if limit == 0 && !includeResolved {
+		limit = defaultMaxMCPPendingLeads
+	}
+	if limit > 0 && len(pm.OpenLeads) > limit {
+		truncated = len(pm.OpenLeads) - limit
+		pm.OpenLeads = pm.OpenLeads[:limit]
+	}
+	return pm, totalLeads, truncated
 }
 
 func (s *Server) fetchPoolForRequest(ctx context.Context, httpReq *http.Request) []planner.ModelProfile {

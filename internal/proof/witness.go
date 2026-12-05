@@ -154,6 +154,9 @@ func VerifyFindingProofWithOptions(excerpt FindingProof, opts VerifyOptions) Ver
 	if verr != nil {
 		return fail(verr.exitCode, verr.code, verr.msg, 0)
 	}
+	if opts.RequireWireAttested && !res.wireAttested {
+		return fail(ExitTamper, CodeTamper, "wire proxy attestation required", 0)
+	}
 	if opts.ReEval != nil && !res.hasRedacted {
 		recomputed, rerr := opts.ReEval(rec)
 		if rerr != nil {

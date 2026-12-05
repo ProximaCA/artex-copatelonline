@@ -1,6 +1,6 @@
-# AGENTS.md — Lego Setup Guide for Autonomous AI Agents (Copatel v3.1.1)
+# AGENTS.md — Lego Setup Guide for Autonomous AI Agents (Copatel v3.2.0)
 
-This repository provides **`copatel`** (`artex-copatelonline` **v3.1.1**) — a zero-dependency pure Go 1.26 static binary and strictly 16-tool MCP server combining an **Empirical-Bayes Whittle/Thompson Bandit EV-Engine**, **Smith–Kadane Multi-Step Causal Kill-Chain Hypergraph**, **Wire-Attested Ed25519 + RFC 6962 Merkle Proof Vault**, **Task-Body Session Resumption**, **Per-Role Model Routing & Global Provider `$/hour` Stop-Cock**, **Zero-Dep HTTP/2 + SSE + CRDT Mesh**, and **`/swarm` v3.1 Cinema**. Empirical benchmarks and raw datasets live in **[ProximaCA/cyber-matrix-bench](https://github.com/ProximaCA/cyber-matrix-bench)**.
+This repository provides **`copatel`** (`artex-copatelonline` **v3.2.0**) — a zero-dependency pure Go 1.26 static binary and strictly 16-tool MCP server combining **Zero-Code Proxy-Sidecar Swarm Dedup + Auto-Witness (`copatel run`)**, **Deterministic CI Fix-Verification (`copatel replay --expect-fixed` & `export-repro`)**, **Scoped Delta MCP Context**, **Empirical-Bayes Bandit EV-Engine**, **Smith–Kadane Causal Kill-Chain Hypergraph**, **Wire-Attested Ed25519 + RFC 6962 Merkle Proof Vault**, **Task-Body Resume**, **Provider `$/hour` Stop-Cock**, and **Zero-Dep CRDT Mesh v2**. Empirical benchmarks and raw datasets live in **[ProximaCA/cyber-matrix-bench](https://github.com/ProximaCA/cyber-matrix-bench)**.
 
 ---
 
@@ -67,9 +67,9 @@ copatel skill --out ./skills/copatel-matrix-guard/SKILL.md
 
 ---
 
-## 2. MCP Tools Contract (Strictly 16 Canonical Tools — Compact Schema Diet in v3.1.1)
+## 2. MCP Tools Contract (Strictly 16 Canonical Tools — Compact Scoped Diet in v3.2.0)
 
-Serialized `tools/list` stays under `15,500 B` (`14,534 B`, strictly 16 tools) while retaining **100% runtime alias acceptance** (`copatel-protocol/1.0`, `2.0`, and `3.0`), crisp JSON Schema `enum` + flat `required` constraints, and MCP `2025-03-26` `annotations` (`readOnlyHint`/`idempotentHint`). As of `v3.1.1`, `copatel_project_context` and `copatel_session_restore` filter resolved leads/chains by default (`include_resolved: true` restores full history), and `copatel_swarm_board` mutations omit the full `board.tasks` array by default (`include_board: true` returns the full snapshot; `strict_role: true` enforces exact-role claims with explicit `claim_status`):
+Serialized `tools/list` stays under `15,500 B` (`14,679 B`, strictly 16 tools) while retaining **100% runtime alias acceptance** (`copatel-protocol/1.0`, `2.0`, and `3.0`), crisp JSON Schema `enum` + flat `required` constraints, and MCP `2025-03-26` `annotations` (`readOnlyHint`/`idempotentHint`). As of `v3.2.0`, `copatel_project_context` and `copatel_session_restore` support `scope`, `max_leads` (default `15`), `since_seq` (`unchanged: true` fast-path), and `include_resolved`, while `copatel_swarm_board` mutations omit the full `board.tasks` array by default (`include_board: true` returns full snapshot; `strict_role: true` enforces exact-role claims with explicit `claim_status`):
 
 1. **`copatel_project_context`** (aliases: `project_context`, `memory_load`) — Load persistent per-target memory, colony caste assignments, `global_cheatsheet`, plus read-only `graph_summary` and `proof_count` (zero disk side effects on read).
 2. **`copatel_plan`** (alias: `plan`) — Compute `SwarmPlan` with smooth $C^\infty$ adaptive budget scaling, unbiased Wave-1 share, `policy_mode` (`thompson_whittle` | `ucb_ev` | `static_legacy`), auto-applied persisted `RoleModels`, `shadow_price` ($\lambda_t$), and `top_arms`.

@@ -22,6 +22,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -61,6 +62,9 @@ type Config struct {
 	MaxRPS            float64
 	MaxCaptures       int
 	MaxBodyBytes      int64
+	EnableDedup       bool
+	DedupTTL          time.Duration
+	AutoProofProject  string
 	Hive              *hive.Store
 	Provider          string
 	EstRequestCostUSD float64
@@ -96,6 +100,12 @@ type Proxy struct {
 	caCertPEM     []byte
 	certCache     *apperr.FIFO[string, *tls.Certificate]
 	captures      *apperr.FIFO[string, CapturedExchange]
+	dedupCache    *apperr.FIFO[string, dedupEntry]
+	autoWitness   *autoWitnessState
+	totalReqs     atomic.Int64
+	upstreamReqs  atomic.Int64
+	dedupHits     atomic.Int64
+	autoProofs    atomic.Int64
 	transport     *http.Transport
 	rpsMu         sync.Mutex
 	rpsTimestamps []time.Time
@@ -151,6 +161,8 @@ func New(cfg Config) (*Proxy, error) {
 		caCertPEM:    caPEM,
 		certCache:    apperr.NewFIFO[string, *tls.Certificate](defaultCertCacheSize),
 		captures:     apperr.NewFIFO[string, CapturedExchange](maxCap),
+		dedupCache:   newDedupCache(cfg.EnableDedup),
+		autoWitness:  newAutoWitnessState(cfg.AutoProofProject),
 	}
 	p.initTransport(cfg.UpstreamTLSConfig)
 	return p, nil
@@ -281,6 +293,10 @@ func (p *Proxy) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		p.handleConnect(w, r)
 		return
 	}
+	if r.URL.Host == "" && r.URL.Path == statsPath {
+		p.handleStatsInspect(w, r)
+		return
+	}
 	if r.URL.Host == "" && (strings.HasPrefix(r.URL.Path, capturePathPrefix) || strings.HasPrefix(r.URL.Path, legacyCapturePathPrefix)) {
 		p.handleCaptureInspect(w, r)
 		return
@@ -340,6 +356,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *Proxy) roundTripAndCapture(ctx context.Context, inReq *http.Request, scheme, hostPort string) (CapturedExchange, *http.Response, []byte, error) {
+	p.totalReqs.Add(1)
 	reqBody, err := readBoundedBody(inReq.Body, p.maxBodyBytes)
 	if err != nil {
 		return CapturedExchange{}, nil, nil, err
@@ -352,6 +369,14 @@ func (p *Proxy) roundTripAndCapture(ctx context.Context, inReq *http.Request, sc
 		reqPath += "?" + inReq.URL.RawQuery
 	}
 	targetURL := fmt.Sprintf("%s://%s%s", scheme, hostPort, reqPath)
+
+	if len(reqBody) == 0 {
+		if ex, cachedResp, cachedBody, hit := p.lookupDedup(inReq, targetURL); hit {
+			p.dedupHits.Add(1)
+			return ex, cachedResp, cachedBody, nil
+		}
+	}
+	p.upstreamReqs.Add(1)
 
 	var peerIP string
 	trace := &httptrace.ClientTrace{
@@ -424,6 +449,10 @@ func (p *Proxy) roundTripAndCapture(ctx context.Context, inReq *http.Request, sc
 		},
 	}
 	p.captures.Set(capID, ex)
+	if len(reqBody) == 0 {
+		p.storeDedup(inReq, targetURL, ex, resp, len(respBody))
+	}
+	p.observeAutoWitness(ex, inReq.Header)
 	return ex, resp, respBody, nil
 }
 
@@ -444,7 +473,7 @@ func readBoundedBody(rc io.ReadCloser, limit int64) ([]byte, error) {
 func copyRequestHeaders(dst, src http.Header) {
 	for k, vals := range src {
 		lower := strings.ToLower(k)
-		if lower == "proxy-connection" || lower == "proxy-authorization" || strings.HasPrefix(lower, "x-copatel-") || lower == "x-wire-capture-id" {
+		if lower == "proxy-connection" || lower == "proxy-authorization" || strings.HasPrefix(lower, "x-copatel-") || lower == "x-wire-capture-id" || lower == "x-swarm-no-cache" {
 			continue
 		}
 		for _, v := range vals {

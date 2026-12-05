@@ -133,6 +133,9 @@ func VerifyBundleWithOptions(bundle Bundle, opts VerifyOptions) VerifyReport {
 	}
 
 	if len(bundle.Receipts) == 0 {
+		if opts.RequireWireAttested {
+			return fail(ExitTamper, CodeTamper, "wire proxy attestation required (bundle has 0 wire-attested receipts)", 0)
+		}
 		emptyRoot := sha256.Sum256(nil)
 		if !hexEqual32(emptyRoot, bundle.ChainMerkleRoot) {
 			return fail(ExitTamper, CodeTamper, "empty bundle chain_merkle_root mismatch", 0)
@@ -279,6 +282,10 @@ func VerifyBundleWithOptions(bundle Bundle, opts VerifyOptions) VerifyReport {
 		return fail(lateFail.exitCode, lateFail.code, lateFail.msg, lateFail.checked)
 	}
 
+	if opts.RequireWireAttested && wireAttestedCount == 0 {
+		return fail(ExitTamper, CodeTamper, "wire proxy attestation required (bundle has 0 wire-attested receipts)", len(bundle.Receipts))
+	}
+
 	finalRoot := chainMerkle.root()
 	if !hexEqual32(finalRoot, bundle.ChainMerkleRoot) {
 		return fail(ExitTamper, CodeTamper, "bundle chain_merkle_root does not match final receipt", len(bundle.Receipts))
@@ -382,7 +389,7 @@ func verifySingleReceiptCore(rec Receipt, projectSlug, explorationID, bundlePubK
 			wireAttested = true
 		}
 	}
-	if requireWire && !wireAttested {
+	if requireWire && rec.Verdict.Accepted && !wireAttested {
 		return receiptCoreResult{}, &coreVerifyErr{ExitTamper, CodeTamper, "wire proxy attestation required"}
 	}
 

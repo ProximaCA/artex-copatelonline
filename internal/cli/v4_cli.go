@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/apperr"
 	"github.com/ProximaCA/artex-copatelonline/internal/bridge"
@@ -80,6 +81,9 @@ func buildProxyFromArgs(args []string, stderr io.Writer) (*proxy.Proxy, string, 
 	allowLoopback := fs.Bool("allow-loopback", false, "allow proxying to loopback targets (disabled by default for SSRF defense)")
 	rps := fs.Float64("rps", defaultProxyRPS, "maximum sliding-window requests per second (0 disables)")
 	maxCaptures := fs.Int("max-captures", 0, "maximum in-memory wire captures retained (default 512, max 8192)")
+	dedup := fs.Bool("dedup", false, "enable swarm-wide idempotent GET/HEAD response deduplication cache")
+	dedupTTL := fs.Duration("dedup-ttl", 60*time.Second, "TTL for proxy swarm dedup cache entries")
+	autoProofProj := fs.String("auto-proof-project", "", "optional project slug for background wire-attested cpr2 auto-proof sealing (requires --data-dir)")
 	token := fs.String("token", apperr.FirstNonEmpty(os.Getenv("COPATEL_PROXY_TOKEN"), os.Getenv("COPATEL_ADMIN_TOKEN")), "bearer token protecting /__wire/captures/{id} (auto-generated if empty)")
 	dataDir := fs.String("data-dir", os.Getenv("COPATEL_PROJECTS_DIR"), "optional Copatel projects/data directory for Provider $/hour Stop-Cock enforcement")
 	provider := fs.String("provider", "global", "provider key for rolling $/hour budget stop-cock")
@@ -92,6 +96,12 @@ func buildProxyFromArgs(args []string, stderr io.Writer) (*proxy.Proxy, string, 
 	}
 	if *maxCaptures < 0 || *maxCaptures > 8192 {
 		return nil, "", errors.New("proxy --max-captures must be between 0 and 8192")
+	}
+	if *dedupTTL < 0 {
+		return nil, "", errors.New("proxy --dedup-ttl must be non-negative")
+	}
+	if strings.TrimSpace(*autoProofProj) != "" && strings.TrimSpace(*dataDir) == "" {
+		return nil, "", errors.New("proxy --auto-proof-project requires --data-dir (or COPATEL_PROJECTS_DIR)")
 	}
 	if math.IsNaN(*estCost) || math.IsInf(*estCost, 0) || *estCost < 0 {
 		return nil, "", errors.New("proxy --est-cost must be a finite non-negative number")
@@ -123,6 +133,9 @@ func buildProxyFromArgs(args []string, stderr io.Writer) (*proxy.Proxy, string, 
 		AllowLoopback:     *allowLoopback,
 		MaxRPS:            *rps,
 		MaxCaptures:       *maxCaptures,
+		EnableDedup:       *dedup,
+		DedupTTL:          *dedupTTL,
+		AutoProofProject:  strings.TrimSpace(*autoProofProj),
 		Hive:              hv,
 		Provider:          strings.TrimSpace(*provider),
 		EstRequestCostUSD: *estCost,

@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -483,5 +484,123 @@ func TestCLIRCIProposeVerifiedBeforeAfterBundles(t *testing.T) {
 		"rci", "--propose", "--before-bundle", beforePath, "--after-bundle", tamperedPath,
 	}, "v4.0.0", nil, &out, &errOut); err == nil || ExitCodeOf(err) != proof.ExitTamper {
 		t.Fatalf("expected tampered after-bundle to fail closed with ExitTamper, got err=%v code=%d", err, ExitCodeOf(err))
+	}
+}
+
+func TestCLIRunReplayAndExportReproE2E(t *testing.T) {
+	// Vulnerable target: v1/export/audit -> 403, v2/export/audit -> 200 sensitive leak.
+	vulnSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/svc-01/v1/export/audit":
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"error":"admin required"}`))
+		case "/svc-01/v2/export/audit":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"service":"svc-01","role":"admin","signing_key":"sk_live_qa_019988aa","admin_emails":["admin@beta.example"]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"not found"}`))
+		}
+	}))
+	defer vulnSrv.Close()
+
+	// Patched staging target: v2/export/audit now returns 403!
+	fixedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"error":"admin required"}`))
+	}))
+	defer fixedSrv.Close()
+
+	tmp := t.TempDir()
+	bundlePath := filepath.Join(tmp, "run_proofs.json")
+	sarifPath := filepath.Join(tmp, "run.sarif.json")
+	reproPath := filepath.Join(tmp, "repro.sh")
+
+	// 1. `copatel run` wraps a plain shell script (zero MCP!) -> dedup saves repeat hits + auto-seals wire-attested cpr2 bundle!
+	script := fmt.Sprintf(
+		"curl -sS %s/svc-01/v1/export/audit >/dev/null && curl -sS %s/svc-01/v1/export/audit >/dev/null && curl -sS %s/svc-01/v2/export/audit >/dev/null",
+		vulnSrv.URL, vulnSrv.URL, vulnSrv.URL,
+	)
+	var out, errOut bytes.Buffer
+	err := RunWithStdin([]string{
+		"run", "--allow-loopback", "--dedup", "--project", "run-e2e",
+		"--out-bundle", bundlePath, "--out-sarif", sarifPath,
+		"--", "sh", "-c", script,
+	}, "v3.2.0", nil, &out, &errOut)
+	if err != nil {
+		t.Fatalf("copatel run failed: %v stderr=%s", err, errOut.String())
+	}
+	if !strings.Contains(errOut.String(), "dedup_saved=1") || !strings.Contains(errOut.String(), "auto_proofs=1") {
+		t.Fatalf("expected dedup_saved=1 and auto_proofs=1 in run summary, got stderr=%q", errOut.String())
+	}
+	sarifRaw, err := os.ReadFile(sarifPath)
+	if err != nil || strings.Contains(strings.ToLower(string(sarifRaw)), "copatel") {
+		t.Fatalf("expected clean white-label SARIF from copatel run, err=%v", err)
+	}
+
+	// 2. `copatel replay --expect-fixed` against vulnerable server MUST fail with exit 1 (STILL_VULNERABLE).
+	out.Reset()
+	errOut.Reset()
+	repVulnErr := RunWithStdin([]string{
+		"replay", "--bundle", bundlePath, "--allow-loopback", "--require-wire-attested", "--expect-fixed", "--json",
+	}, "v3.2.0", nil, &out, &errOut)
+	if repVulnErr == nil || ExitCodeOf(repVulnErr) != 1 || !strings.Contains(out.String(), "STILL_VULNERABLE") {
+		t.Fatalf("expected replay against vulnerable server to exit 1 STILL_VULNERABLE, got err=%v code=%d out=%s", repVulnErr, ExitCodeOf(repVulnErr), out.String())
+	}
+
+	// 3. `copatel replay --expect-fixed --target <fixedSrv>` against patched server MUST exit 0 (FIXED)!
+	out.Reset()
+	errOut.Reset()
+	repFixErr := RunWithStdin([]string{
+		"replay", "--bundle", bundlePath, "--target", fixedSrv.URL, "--allow-loopback", "--require-wire-attested", "--expect-fixed", "--json",
+	}, "v3.2.0", nil, &out, &errOut)
+	if repFixErr != nil || ExitCodeOf(repFixErr) != 0 || !strings.Contains(out.String(), `"fixed": 1`) {
+		t.Fatalf("expected replay against patched server to exit 0 FIXED, got err=%v code=%d out=%s", repFixErr, ExitCodeOf(repFixErr), out.String())
+	}
+
+	// 4. SSRF defense: replay without --allow-loopback MUST block loopback target!
+	out.Reset()
+	errOut.Reset()
+	ssrfErr := RunWithStdin([]string{
+		"replay", "--bundle", bundlePath, "--expect-fixed",
+	}, "v3.2.0", nil, &out, &errOut)
+	if ssrfErr == nil || ExitCodeOf(ssrfErr) != 1 {
+		t.Fatalf("expected loopback replay blocked without --allow-loopback, got err=%v out=%s", ssrfErr, out.String())
+	}
+
+	// 5. `copatel export-repro --format curl` writes executable white-label script!
+	out.Reset()
+	errOut.Reset()
+	if err := RunWithStdin([]string{
+		"export-repro", "--bundle", bundlePath, "--format", "curl", "--require-wire-attested", "--out", reproPath,
+	}, "v3.2.0", nil, &out, &errOut); err != nil {
+		t.Fatalf("export-repro failed: %v stderr=%s", err, errOut.String())
+	}
+	reproRaw, err := os.ReadFile(reproPath)
+	if err != nil || !strings.Contains(string(reproRaw), "/svc-01/v2/export/audit") || strings.Contains(strings.ToLower(string(reproRaw)), "copatel") {
+		t.Fatalf("unexpected export-repro output: err=%v body=%s", err, string(reproRaw))
+	}
+
+	// 6. CR-05: HTTP 500 staging crash MUST fail replay --expect-fixed as ERROR (never false FIXED!).
+	errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"error":"db down"}`))
+	}))
+	defer errSrv.Close()
+	out.Reset()
+	errOut.Reset()
+	if err := RunWithStdin([]string{
+		"replay", "--bundle", bundlePath, "--target", errSrv.URL, "--allow-loopback", "--expect-fixed", "--json",
+	}, "v3.2.0", nil, &out, &errOut); err == nil || ExitCodeOf(err) != 1 || !strings.Contains(out.String(), `"errors": 1`) {
+		t.Fatalf("CR-05: expected HTTP 500 staging target to fail --expect-fixed with errors=1, got err=%v out=%s", err, out.String())
+	}
+
+	// 7. CR-06: replay SSRF guard MUST block CGNAT/Alibaba IMDS, 0.0.0.0/8, IPv4-mapped IPv6, and NAT64.
+	for _, blocked := range []string{"100.100.100.200:80", "0.0.0.1:80", "[::ffff:100.100.100.200]:80", "[64:ff9b::7f00:1]:80"} {
+		if err := validateReplayDialAddress(blocked, true); err == nil {
+			t.Fatalf("CR-06: expected SSRF guard to block %s even with allowLoopback=true", blocked)
+		}
 	}
 }

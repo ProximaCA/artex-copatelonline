@@ -7,7 +7,7 @@
  ╚═════╝ ╚═════╝ ╚═╝     ╚═╝  ╚═╝   ╚═╝   ╚══════╝╚══════╝
 ```
 
-# artex-copatelonline (`v3.1.1`)
+# artex-copatelonline (`v3.2.0`)
 
 **Mathematically governed autonomous security swarm orchestrator — Empirical-Bayes Bandit EV-Engine, Smith–Kadane Causal Kill-Chain Hypergraph, Wire-Attested Ed25519 Merkle Proof Vault, Task-Body Session Resumption, Per-Role Model Config & Provider `$/hour` Stop-Cock, Zero-Dep HTTP/2 + SSE + CRDT Mesh, and Flight-Recorder `/swarm` v3.1 Cinema in a single pure Go 1.26 static binary (`0` external dependencies, strictly `16` MCP tools).**
 
@@ -46,6 +46,19 @@ copatel arena --compare --seed 42 --serve-swarm --open
 ```
 
 ---
+
+## What's New in v3.2.0 — Zero-Code Sidecar, CI Fix-Verification Gate & Scoped Delta Context
+
+1. **Zero-Code Proxy-Sidecar (`copatel run -- <any-agent-or-scanner>`):**
+   - Wraps **any** autonomous agent or tool (ARTEX, Claude Code, Codex, nuclei, custom scripts) with `HTTP_PROXY`/`HTTPS_PROXY` + ephemeral `0600` MITM CA PEM (`COPATEL_PROXY_CA_FILE`) in one command — zero prompt or MCP changes required.
+   - **Proxy-Level Swarm Dedup (`--dedup`):** Caches safe idempotent `GET`/`HEAD` responses keyed by full sorted non-hop request headers (multi-value Cookie/Origin/Auth isolation, never caches `Set-Cookie`/`Vary: *`/`private`/`>256 KiB`), serving repeat swarm hits directly with `X-Swarm-Dedup: hit` without touching upstream.
+   - **Background Auto-Witness Sealing (`--auto-proof-project` / `--out-bundle` / `--out-sarif`):** Automatically pairs same-caller version-sibling `403→200` (`authz`) and cross-tenant distinct-principal `200→200` (`bola`) wire captures into Ed25519 `cpr2` receipts and white-label SARIF 2.1.0 reports.
+2. **Deterministic Replay & CI PR Gate (`copatel replay --expect-fixed` & `copatel export-repro`):**
+   - Verifies the `cpr1`/`cpr2` bundle cryptographically offline first (fail-closed), then replays accepted findings against live staging/PR URLs (`--target https://pr-42.staging.app --expect-fixed`) through an SSRF-hardened dialer (`netip` full reserved/CGNAT/NAT64 blocking). Exits `0` only if every finding is `FIXED`; fails closed (`exit 1`) on `STILL_VULNERABLE`, `5xx`/`429`/`3xx`, or empty bundles.
+   - `copatel export-repro --format curl|pytest|go-test` turns verified unredacted proof bundles into runnable white-label shell/Python/Go regression tests with strict shell/AST quoting.
+3. **Scoped Delta MCP Context & `verify-bundle` Accuracy:**
+   - `copatel_project_context` & `copatel_session_restore` add `scope` (service/path prefix filter), `max_leads` (default `15` pending leads with truncation counters), and content-hashed `since_seq` (`unchanged: true` fast-path), slashing large-cluster context size by `>90%`.
+   - `verify-bundle --require-wire-attested` enforces wire attestation on every `accepted == true` receipt while tolerating non-wire rejected diagnostic receipts in mixed bundles (and failing closed when `0` wire-attested receipts exist).
 
 ## What's New in v3.1.1 (Scale & Swarm Optimizations, Still `0` External Deps, Strictly `16` MCP Tools)
 
@@ -92,7 +105,7 @@ Drop into any OSS security workflow or bounty intake pipeline to reject hallucin
 
 ```yaml
 - name: Verify cpr1/cpr2 Exploit Proof Bundle
-  uses: ProximaCA/artex-copatelonline@v3.1.1
+  uses: ProximaCA/artex-copatelonline@v3.2.0
   with:
     bundle: proofs/finding-bundle.json
     require-wire-attested: 'true'   # optional: enforce copatel proxy wire capture
@@ -103,14 +116,14 @@ Drop into any OSS security workflow or bounty intake pipeline to reject hallucin
 
 ## For Autonomous AI Agents — Direct Navigation
 
-> **AI Agents (Claude Code, Codex, Cursor, Antigravity, Windsurf, Cline):** tool count remains strictly **`16`** (`14,534 B` compact `tools/list`, `copatel-protocol/3.0`, 100% backward-compatible with `v1.0` & `v2.0`).
+> **AI Agents (Claude Code, Codex, Cursor, Antigravity, Windsurf, Cline):** tool count remains strictly **`16`** (`14,679 B` compact `tools/list`, `copatel-protocol/3.0`, 100% backward-compatible with `v1.0` & `v2.0`).
 
 | Resource for Agents | GitHub View | Raw Fetch URL (`curl -fsSL`) |
 |---|---|---|
 | **1. Agent Lego Setup Guide (`AGENTS.md`)** | [AGENTS.md](https://github.com/ProximaCA/artex-copatelonline/blob/main/AGENTS.md) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/AGENTS.md` |
 | **2. Autonomous MatrixGuard Skill (`SKILL.md`)** | [internal/server/skill.md](https://github.com/ProximaCA/artex-copatelonline/blob/main/internal/server/skill.md) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/internal/server/skill.md` |
 | **3. Drop-in MCP Manifest (`.mcp.json`)** | [.mcp.json](https://github.com/ProximaCA/artex-copatelonline/blob/main/.mcp.json) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/.mcp.json` |
-| **4. Prebuilt Static Binaries (`v3.1.1`)** | [Releases (`darwin`/`linux`/`windows`)](https://github.com/ProximaCA/artex-copatelonline/releases/latest) | `go install github.com/ProximaCA/artex-copatelonline/cmd/copatel@latest` |
+| **4. Prebuilt Static Binaries (`v3.2.0`)** | [Releases (`darwin`/`linux`/`windows`)](https://github.com/ProximaCA/artex-copatelonline/releases/latest) | `go install github.com/ProximaCA/artex-copatelonline/cmd/copatel@latest` |
 | **5. Open Protocol & Conformance (`v1.0` / `v2.0` / `v3.0`)** | [spec/copatel-protocol.v3.json](https://github.com/ProximaCA/artex-copatelonline/blob/main/spec/copatel-protocol.v3.json) · [spec/vectors.v3.json](https://github.com/ProximaCA/artex-copatelonline/blob/main/spec/vectors.v3.json) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/spec/vectors.v3.json` |
 | **6. Empirical Simulation & Datasets** | [ProximaCA/cyber-matrix-bench](https://github.com/ProximaCA/cyber-matrix-bench) | `https://raw.githubusercontent.com/ProximaCA/cyber-matrix-bench/main/results/swarm_1000_study.json` |
 

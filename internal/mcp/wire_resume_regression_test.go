@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -542,5 +543,64 @@ func TestV311ScaleOptimizations(t *testing.T) {
 	_ = json.Unmarshal(bW1, &fcWR01Out)
 	if !fcWR01Out.CanStop {
 		t.Fatalf("WR-01 regression: expected finish_check CanStop=true when linked Kanban leads are already resolved in memory, got %+v", fcWR01Out)
+	}
+}
+
+func TestV320ScopedDeltaContextAndMaxLeads(t *testing.T) {
+	hv, err := hive.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("hive.NewStore: %v", err)
+	}
+	srv := New(Config{Hive: hv, Registry: validator.NewRegistry()})
+
+	for i := 1; i <= 12; i++ {
+		recArgs, _ := json.Marshal(map[string]any{
+			"project":  "scoped-320",
+			"endpoint": fmt.Sprintf("/svc-%02d/v1/items/1002", i),
+			"severity": "high",
+			"category": "bola",
+			"summary":  fmt.Sprintf("tenant leak on svc-%02d", i),
+		})
+		_ = srv.executeTool(context.Background(), "copatel_memory_record", recArgs, nil)
+	}
+
+	// 1. Default max_leads=15 truncates large pending lead lists and reports context_seq + truncation counters.
+	defRes := srv.executeTool(context.Background(), "copatel_project_context", json.RawMessage(`{"project":"scoped-320"}`), nil)
+	var defOut struct {
+		Memory             hive.ProjectMemory `json:"memory"`
+		ContextSeq         int                `json:"context_seq"`
+		OpenLeadsTotal     int                `json:"open_leads_total"`
+		OpenLeadsTruncated int                `json:"open_leads_truncated"`
+	}
+	bDef, _ := json.Marshal(defRes.StructuredContent)
+	_ = json.Unmarshal(bDef, &defOut)
+	if len(defOut.Memory.OpenLeads) != 15 || defOut.OpenLeadsTruncated <= 0 || defOut.ContextSeq <= 0 {
+		t.Fatalf("expected default max_leads=15 truncation with context_seq>0, got leads=%d total=%d trunc=%d seq=%d",
+			len(defOut.Memory.OpenLeads), defOut.OpenLeadsTotal, defOut.OpenLeadsTruncated, defOut.ContextSeq)
+	}
+
+	// 2. since_seq unchanged fast-path returns compact unchanged=true payload.
+	sameArgs, _ := json.Marshal(map[string]any{"project": "scoped-320", "since_seq": defOut.ContextSeq})
+	sameRes := srv.executeTool(context.Background(), "copatel_project_context", sameArgs, nil)
+	var sameOut struct {
+		Unchanged  bool `json:"unchanged"`
+		ContextSeq int  `json:"context_seq"`
+	}
+	bSame, _ := json.Marshal(sameRes.StructuredContent)
+	_ = json.Unmarshal(bSame, &sameOut)
+	if !sameOut.Unchanged || sameOut.ContextSeq != defOut.ContextSeq || len(sameRes.Content[0].Text) > 600 {
+		t.Fatalf("expected compact unchanged response, got %+v len=%d", sameOut, len(sameRes.Content[0].Text))
+	}
+
+	// 3. scope="/svc-04/" filters findings, routes, and leads down to only svc-04.
+	scRes := srv.executeTool(context.Background(), "copatel_project_context", json.RawMessage(`{"project":"scoped-320","scope":"/svc-04/"}`), nil)
+	var scOut struct {
+		Memory hive.ProjectMemory `json:"memory"`
+		Scope  string             `json:"scope"`
+	}
+	bSc, _ := json.Marshal(scRes.StructuredContent)
+	_ = json.Unmarshal(bSc, &scOut)
+	if scOut.Scope != "/svc-04/" || len(scOut.Memory.Findings) != 1 || !strings.Contains(scOut.Memory.Findings[0].Endpoint, "/svc-04/") {
+		t.Fatalf("expected scope=/svc-04/ to keep only 1 finding, got %+v", scOut.Memory.Findings)
 	}
 }

@@ -89,6 +89,12 @@ func dispatchCLI(args []string, version string, stdin io.Reader, stdout, stderr 
 		return runVerifyBundle(args[1:], stdin, stdout, stderr)
 	case "export-report":
 		return runExportReport(args[1:], stdin, stdout, stderr)
+	case "export-repro":
+		return runExportRepro(args[1:], stdin, stdout, stderr)
+	case "replay":
+		return runReplay(args[1:], stdin, stdout, stderr)
+	case "run":
+		return runWrappedCommand(args[1:], stdin, stdout, stderr)
 	case "proxy":
 		return runProxy(args[1:], stdout, stderr)
 	case "init":
@@ -108,12 +114,12 @@ func dispatchCLI(args []string, version string, stdin io.Reader, stdout, stderr 
 		printUsage(stdout, version)
 		return nil
 	default:
-		return fmt.Errorf("unknown subcommand %q (expected serve, mcp, proxy, plan, validate, verify-bundle, export-report, arena, mesh, init, doctor, healthcheck, hive, rci, lessons, board, profile, restore, skill, stats, version, or help)", args[0])
+		return fmt.Errorf("unknown subcommand %q (expected serve, mcp, proxy, run, replay, export-repro, plan, validate, verify-bundle, export-report, arena, mesh, init, doctor, healthcheck, hive, rci, lessons, board, profile, restore, skill, stats, version, or help)", args[0])
 	}
 }
 
 func printUsage(w io.Writer, version string) {
-	_, _ = fmt.Fprintf(w, "copatel %s — adaptive 3D-matrix swarm orchestrator & MCP server\n\nUsage:\n  copatel [serve|mcp|proxy|plan|validate|verify-bundle|export-report|arena|mesh|init|doctor|healthcheck|hive|rci|lessons|board|profile|restore|skill|stats|version|help] [flags]\n", version)
+	_, _ = fmt.Fprintf(w, "copatel %s — adaptive 3D-matrix swarm orchestrator & MCP server\n\nUsage:\n  copatel [serve|mcp|proxy|run|replay|export-repro|plan|validate|verify-bundle|export-report|arena|mesh|init|doctor|healthcheck|hive|rci|lessons|board|profile|restore|skill|stats|version|help] [flags]\n", version)
 }
 
 func runServe(args []string, version string, stdout, stderr io.Writer) error {

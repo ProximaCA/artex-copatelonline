@@ -612,6 +612,94 @@ func TestRFC8785UTF16KeyOrderAndUnescapedLineSeparatorsIN01(t *testing.T) {
 	}
 }
 
+func TestRequireWireAttestedAllowsRejectedDiagnosticAndExportRepro(t *testing.T) {
+	ts := time.Date(2026, 12, 5, 18, 0, 0, 0, time.UTC)
+	v, err := OpenVault("", "v32-wire", "exp-v32")
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+	acc := sampleAppendInput(1, ts)
+	acc.WireWitness = sampleWireWitness(1)
+	if _, err := v.Append(acc); err != nil {
+		t.Fatalf("append accepted: %v", err)
+	}
+	rej := sampleAppendInput(2, ts.Add(time.Second))
+	rej.Verdict.Accepted = false
+	rej.Verdict.Reason = "incomplete_bundle"
+	rej.WireWitness = nil
+	if _, err := v.Append(rej); err != nil {
+		t.Fatalf("append rejected: %v", err)
+	}
+	b, err := v.ExportBundle(false)
+	if err != nil {
+		t.Fatalf("ExportBundle: %v", err)
+	}
+	rep := VerifyBundleWithOptions(b, VerifyOptions{
+		ExpectedPubKeyHex:   v.PublicKeyHex(),
+		RequireWireAttested: true,
+	})
+	if !rep.Verified || rep.ExitCode != ExitValid || rep.AcceptedCount != 1 || rep.WireAttestedCount != 1 {
+		t.Fatalf("expected RequireWireAttested to allow rejected diagnostic receipt alongside accepted wire receipt, got %+v", rep)
+	}
+
+	for _, format := range []string{"curl", "pytest", "go-test"} {
+		out, err := ExportRepro(b, format)
+		if err != nil || len(out) == 0 {
+			t.Fatalf("ExportRepro(%s) failed: err=%v len=%d", format, err, len(out))
+		}
+		low := strings.ToLower(string(out))
+		if strings.Contains(low, "copatel") || strings.Contains(low, "proximaca") {
+			t.Fatalf("ExportRepro(%s) leaked tool brand:\n%s", format, string(out))
+		}
+	}
+
+	// CR-07: empty bundle and all-rejected bundle MUST fail RequireWireAttested.
+	vEmpty, _ := OpenVault("", "v32-empty", "exp-empty")
+	bEmpty, _ := vEmpty.ExportBundle(false)
+	if rep := VerifyBundleWithOptions(bEmpty, VerifyOptions{ExpectedPubKeyHex: vEmpty.PublicKeyHex(), RequireWireAttested: true}); rep.Verified || rep.ExitCode != ExitTamper {
+		t.Fatalf("CR-07: expected empty bundle rejected by RequireWireAttested, got %+v", rep)
+	}
+	vOnlyRej, _ := OpenVault("", "v32-rej", "exp-rej")
+	_, _ = vOnlyRej.Append(rej)
+	bOnlyRej, _ := vOnlyRej.ExportBundle(false)
+	if rep := VerifyBundleWithOptions(bOnlyRej, VerifyOptions{ExpectedPubKeyHex: vOnlyRej.PublicKeyHex(), RequireWireAttested: true}); rep.Verified || rep.ExitCode != ExitTamper {
+		t.Fatalf("CR-07: expected all-rejected bundle rejected by RequireWireAttested, got %+v", rep)
+	}
+
+	// WR-02: redacted bundle MUST be rejected by ExportRepro.
+	bRed, _ := v.ExportBundle(true)
+	if _, err := ExportRepro(bRed, "curl"); err == nil {
+		t.Fatalf("WR-02: expected ExportRepro to reject redacted bundle")
+	}
+
+	// CR-01 & CR-02: adversarial URL with shell/python metacharacters MUST be safely escaped.
+	vInj, _ := OpenVault("", "v32-inj", "exp-inj")
+	injIn := sampleAppendInput(1, ts)
+	injIn.Evidence.TargetURL = `https://example.test/api?q=$(id)'%s"""\n`
+	injIn.WireWitness = sampleWireWitness(1)
+	_, _ = vInj.Append(injIn)
+	bInj, _ := vInj.ExportBundle(false)
+	curlOut, err := ExportRepro(bInj, "curl")
+	if err != nil {
+		t.Fatalf("ExportRepro curl inj: %v", err)
+	}
+	if strings.Contains(string(curlOut), `"${_base}/api?q=$(id)`) {
+		t.Fatalf("CR-01: unquoted command substitution inside double quotes:\n%s", string(curlOut))
+	}
+	pyOut, err := ExportRepro(bInj, "pytest")
+	if err != nil {
+		t.Fatalf("ExportRepro pytest inj: %v", err)
+	}
+	for _, line := range strings.Split(string(pyOut), "\n") {
+		if !strings.HasPrefix(strings.TrimSpace(line), "#") && strings.Contains(line, `"""`) {
+			t.Fatalf("CR-02: raw triple-quote outside comment line:\n%s", line)
+		}
+	}
+	if !strings.Contains(string(pyOut), `\"\"\"`) {
+		t.Fatalf("CR-02: expected escaped quotes inside _send literal:\n%s", string(pyOut))
+	}
+}
+
 func BenchmarkAppend1000ReceiptsDisk(b *testing.B) {
 	baseTS := time.Date(2026, 12, 5, 11, 0, 0, 0, time.UTC)
 	b.ReportAllocs()

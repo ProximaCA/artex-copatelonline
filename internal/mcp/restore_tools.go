@@ -54,6 +54,8 @@ type mcpSessionRestoreArgs struct {
 	Agent           string  `json:"agent"`
 	Role            string  `json:"role"`
 	IncludeResolved bool    `json:"include_resolved"`
+	Scope           string  `json:"scope"`
+	MaxLeads        int     `json:"max_leads"`
 }
 
 type mcpTaskResumeSlim struct {
@@ -120,8 +122,8 @@ func (s *Server) executeSessionRestoreTool(ctx context.Context, rawArgs json.Raw
 	if err := json.Unmarshal(rawArgs, &req); err != nil {
 		return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass exploration_id and restore_token returned by copatel_session_start or useful activity.", false))
 	}
-	if req.BudgetUSD < 0 || req.Budget < 0 || req.TokenBudget < 0 || req.Tokens < 0 || req.MaxWorkers < 0 || req.Workers < 0 {
-		return errToolDetail(apperr.New(apperr.CodeInvalidArgument, "budget_usd, token_budget, and max_workers must be non-negative", "Provide non-negative numeric values.", false))
+	if req.BudgetUSD < 0 || req.Budget < 0 || req.TokenBudget < 0 || req.Tokens < 0 || req.MaxWorkers < 0 || req.Workers < 0 || req.MaxLeads < 0 {
+		return errToolDetail(apperr.New(apperr.CodeInvalidArgument, "budget_usd, token_budget, max_workers, and max_leads must be non-negative", "Provide non-negative numeric values.", false))
 	}
 	targetURL := req.resolvedTargetURL()
 	if targetURL != "" {
@@ -150,9 +152,7 @@ func (s *Server) executeSessionRestoreTool(ctx context.Context, rawArgs json.Raw
 			}
 			return errToolDetail(apperr.New(apperr.CodeInternalError, err.Error(), "Check project board storage permissions.", false))
 		}
-		if !req.IncludeResolved {
-			compactWarmContextForMCP(&taskCtx.WarmContext, taskCtx.Task.ID)
-		}
+		compactWarmContextForMCP(&taskCtx.WarmContext, taskCtx.Task.ID, req.Scope, req.MaxLeads, req.IncludeResolved)
 		return okTool(taskCtx)
 	}
 	if expID == "" {
@@ -257,11 +257,7 @@ func (s *Server) executeSessionRestoreTool(ctx context.Context, rawArgs json.Raw
 			}
 		}
 		mergeTaskResumeIntoWarmContext(res.WarmContext, taskCtx.ResumeBody)
-		if !req.IncludeResolved {
-			compactWarmContextForMCP(res.WarmContext, taskCtx.Task.ID)
-		} else {
-			stripDuplicateKanbanResumeBodies(res.WarmContext)
-		}
+		compactWarmContextForMCP(res.WarmContext, taskCtx.Task.ID, req.Scope, req.MaxLeads, req.IncludeResolved)
 		slimTask := taskCtx.Task
 		slimTask.ResumeBody = nil
 		return okTool(mcpRestoreResponse{
@@ -273,9 +269,7 @@ func (s *Server) executeSessionRestoreTool(ctx context.Context, rawArgs json.Raw
 			ResumeBody: taskCtx.ResumeBody,
 		})
 	}
-	if !req.IncludeResolved {
-		compactWarmContextForMCP(res.WarmContext, "")
-	}
+	compactWarmContextForMCP(res.WarmContext, "", req.Scope, req.MaxLeads, req.IncludeResolved)
 	return okTool(res)
 }
 
@@ -294,41 +288,84 @@ func compactSessionBanditArms(snap *validator.SessionSnapshot) {
 	snap.BanditSnapshot = &cp
 }
 
-func stripDuplicateKanbanResumeBodies(warm *hive.WarmContext) {
+func compactWarmContextForMCP(warm *hive.WarmContext, focusTaskID, scope string, maxLeads int, includeResolved bool) {
 	if warm == nil {
 		return
 	}
-	for i := range warm.KanbanTasks {
-		warm.KanbanTasks[i].ResumeBody = nil
-	}
-}
-
-func compactWarmContextForMCP(warm *hive.WarmContext, focusTaskID string) {
-	if warm == nil {
-		return
+	scopeLower := strings.ToLower(strings.TrimSpace(scope))
+	keptFindingIDs := make(map[string]struct{})
+	if scopeLower != "" {
+		if len(warm.KnownRoutes) > 0 {
+			kept := make([]string, 0, len(warm.KnownRoutes))
+			for _, r := range warm.KnownRoutes {
+				if matchesScopeFilter(scopeLower, r) {
+					kept = append(kept, r)
+				}
+			}
+			warm.KnownRoutes = kept
+		}
+		if len(warm.Findings) > 0 {
+			kept := make([]hive.FindingSignal, 0, len(warm.Findings))
+			for _, f := range warm.Findings {
+				if matchesScopeFilter(scopeLower, f.Endpoint, f.Summary) {
+					kept = append(kept, f)
+					keptFindingIDs[f.ID] = struct{}{}
+				}
+			}
+			warm.Findings = kept
+		}
+		if len(warm.DeadEnds) > 0 {
+			kept := make([]hive.DeadEndProbe, 0, len(warm.DeadEnds))
+			for _, d := range warm.DeadEnds {
+				if matchesScopeFilter(scopeLower, d.Endpoint, d.Reason) {
+					kept = append(kept, d)
+				}
+			}
+			warm.DeadEnds = kept
+		}
 	}
 	if len(warm.OpenLeads) > 0 {
-		pending := make([]hive.OpenLead, 0, len(warm.OpenLeads))
+		filtered := make([]hive.OpenLead, 0, len(warm.OpenLeads))
 		for _, l := range warm.OpenLeads {
-			if l.Status == "pending" {
-				pending = append(pending, l)
+			if (!includeResolved && l.Status != "pending") || !matchesScopeFilter(scopeLower, l.SuggestedPath, l.ResourceScope) {
+				continue
 			}
+			filtered = append(filtered, l)
 		}
-		warm.OpenLeads = pending
+		limit := maxLeads
+		if limit == 0 && !includeResolved {
+			limit = defaultMaxMCPPendingLeads
+		}
+		if limit > 0 && len(filtered) > limit {
+			filtered = filtered[:limit]
+		}
+		warm.OpenLeads = filtered
 	}
 	if len(warm.ChainCandidates) > 0 {
-		pending := make([]hive.ChainCandidate, 0, len(warm.ChainCandidates))
+		filtered := make([]hive.ChainCandidate, 0, len(warm.ChainCandidates))
 		for _, c := range warm.ChainCandidates {
-			if c.Status == "pending" {
-				pending = append(pending, c)
+			if !includeResolved && c.Status != "pending" {
+				continue
+			}
+			match := matchesScopeFilter(scopeLower, c.Title)
+			if !match && scopeLower != "" {
+				for _, fid := range c.SourceFindings {
+					if _, ok := keptFindingIDs[fid]; ok {
+						match = true
+						break
+					}
+				}
+			}
+			if match {
+				filtered = append(filtered, c)
 			}
 		}
-		warm.ChainCandidates = pending
+		warm.ChainCandidates = filtered
 	}
 	if len(warm.KanbanTasks) > 0 {
 		active := make([]hive.SwarmTask, 0, len(warm.KanbanTasks))
 		for _, kt := range warm.KanbanTasks {
-			if kt.Column == "done" && (focusTaskID == "" || !strings.EqualFold(kt.ID, focusTaskID)) {
+			if !includeResolved && kt.Column == "done" && (focusTaskID == "" || !strings.EqualFold(kt.ID, focusTaskID)) {
 				continue
 			}
 			kt.ResumeBody = nil
@@ -336,7 +373,7 @@ func compactWarmContextForMCP(warm *hive.WarmContext, focusTaskID string) {
 		}
 		warm.KanbanTasks = active
 	}
-	if len(warm.RecentMessages) > 5 {
+	if !includeResolved && len(warm.RecentMessages) > 5 {
 		warm.RecentMessages = warm.RecentMessages[len(warm.RecentMessages)-5:]
 	}
 }
@@ -403,7 +440,7 @@ func (s *Server) tryRestoreInSessionStart(ctx context.Context, req planner.PlanR
 		EarlyStopEVSet:  req.EarlyStopEVSet,
 	}, "", hive.RoleScout, httpReq)
 	if err == nil {
-		compactWarmContextForMCP(res.WarmContext, "")
+		compactWarmContextForMCP(res.WarmContext, "", "", 0, false)
 		return okTool(res), true, ""
 	}
 	if strings.TrimSpace(req.TargetURL) != "" {
@@ -913,6 +950,8 @@ func restoreToolDefinitions() []map[string]any {
 					"agent_id":         map[string]any{"type": "string"},
 					"role":             map[string]any{"type": "string", "enum": enumRoles},
 					"include_resolved": map[string]any{"type": "boolean"},
+					"scope":            map[string]any{"type": "string"},
+					"max_leads":        map[string]any{"type": "integer"},
 				},
 			},
 		},

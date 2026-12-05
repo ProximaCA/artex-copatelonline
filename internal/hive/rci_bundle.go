@@ -630,7 +630,7 @@ func deriveSiblingLeads(pm *ProjectMemory, endpoint, sourceFindingID, nowUTC str
 		addLead("module_sibling", pkgScope, modHint, fmt.Sprintf("File %s modified or flagged; inspect sibling declarations and callers across %s.", trimmed, pkgScope), 0.82)
 		return added
 	}
-	if isBenignMetaRoute(segments) || strings.ContainsAny(trimmed, " \t") {
+	if isBenignMetaRoute(segments) || strings.ContainsAny(trimmed, " \t*{}") {
 		return nil
 	}
 	for i, seg := range segments {
@@ -689,8 +689,8 @@ func isBenignMetaRoute(segments []string) bool {
 	return false
 }
 
-func markMatchingLeadsVisited(pm *ProjectMemory, endpoint string) bool {
-	changed := false
+func markMatchingLeadsVisited(pm *ProjectMemory, endpoint string) int {
+	verified := 0
 	for i := range pm.OpenLeads {
 		if pm.OpenLeads[i].Status != "pending" {
 			continue
@@ -698,7 +698,7 @@ func markMatchingLeadsVisited(pm *ProjectMemory, endpoint string) bool {
 		if pm.OpenLeads[i].SuggestedPath == endpoint {
 			pm.OpenLeads[i].Status = "verified"
 			markSourceFindingExpanded(pm, pm.OpenLeads[i].SourceFinding)
-			changed = true
+			verified++
 			continue
 		}
 		if pm.OpenLeads[i].Kind == "bola_object_twin" && inLeadResourceScope(endpoint, pm.OpenLeads[i].ResourceScope) {
@@ -706,7 +706,7 @@ func markMatchingLeadsVisited(pm *ProjectMemory, endpoint string) bool {
 			if sourceEP != "" && !strings.EqualFold(sourceEP, endpoint) {
 				pm.OpenLeads[i].Status = "verified"
 				markSourceFindingExpanded(pm, pm.OpenLeads[i].SourceFinding)
-				changed = true
+				verified++
 				continue
 			}
 		}
@@ -720,11 +720,11 @@ func markMatchingLeadsVisited(pm *ProjectMemory, endpoint string) bool {
 			if countInScope >= 2 {
 				pm.OpenLeads[i].Status = "verified"
 				markSourceFindingExpanded(pm, pm.OpenLeads[i].SourceFinding)
-				changed = true
+				verified++
 			}
 		}
 	}
-	return changed
+	return verified
 }
 
 func inLeadResourceScope(route, scope string) bool {
@@ -873,6 +873,8 @@ func classifyRejectBucket(reason string) string {
 		return "missing_baseline_control_sample"
 	case strings.Contains(lower, "error response"):
 		return "error_body"
+	case strings.Contains(lower, "principal_id"):
+		return "missing_baseline_principal_id"
 	case strings.Contains(lower, "status"):
 		return "non_2xx_status"
 	case strings.Contains(lower, "lacks verifiable"):

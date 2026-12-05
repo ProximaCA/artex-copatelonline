@@ -5,7 +5,7 @@
     "copatel-protocol/2.0"
   ],
   "reference_implementation": "https://github.com/ProximaCA/artex-copatelonline",
-  "reference_release": "v3.1.0",
+  "reference_release": "v3.1.1",
   "empirical_benchmark": "https://github.com/ProximaCA/cyber-matrix-bench",
   "design_principles": [
     "single-static-binary-zero-deps",

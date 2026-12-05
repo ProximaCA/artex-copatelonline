@@ -423,18 +423,9 @@ func (s *Store) Record(in RecordInput) (RecordResult, error) {
 	}
 
 	cleanEndpoint := normalizeEndpoint(in.Endpoint, in.TargetURL)
-	if cleanEndpoint != "" {
-		if pm.TaskMode == "" && isBackendSourceFile(cleanEndpoint) {
-			pm.TaskMode = ModeImprove
-			dirty = true
-		}
-		if addRouteIfMissing(pm, cleanEndpoint) {
-			dirty = true
-		}
-		if markMatchingLeadsVisited(pm, cleanEndpoint) {
-			dirty = true
-		}
-	}
+	isDeadEnd := in.DeadEnd ||
+		strings.EqualFold(strings.TrimSpace(in.Category), "dead_end") ||
+		strings.EqualFold(strings.TrimSpace(in.Resolution), "ruled_out")
 
 	if resID := strings.TrimSpace(in.ResolveID); resID != "" {
 		status := normalizeResolution(in.Resolution)
@@ -452,10 +443,23 @@ func (s *Store) Record(in RecordInput) (RecordResult, error) {
 			}
 		}
 	}
+	if cleanEndpoint != "" && !isDeadEnd && !strings.ContainsAny(cleanEndpoint, " \t*{}") {
+		if pm.TaskMode == "" && isBackendSourceFile(cleanEndpoint) {
+			pm.TaskMode = ModeImprove
+			dirty = true
+		}
+		if addRouteIfMissing(pm, cleanEndpoint) {
+			dirty = true
+		}
+		if n := markMatchingLeadsVisited(pm, cleanEndpoint); n > 0 {
+			ensureTelemetry(pm).LeadsVerified += n
+			dirty = true
+		}
+	}
 	if in.EnvProfile != nil && mergeEnvProfile(pm, in.EnvProfile) {
 		dirty = true
 	}
-	if in.DeadEnd && cleanEndpoint != "" {
+	if isDeadEnd && cleanEndpoint != "" {
 		if recordProjectDeadEnd(pm, DeadEndProbe{Endpoint: cleanEndpoint, Method: in.Method, Reason: fallbackStr(sanitizeSingleLine(in.Summary, 240), "dead_end"), StatusCode: in.StatusCode, ProbedAt: nowUTC}) {
 			dirty = true
 		}
@@ -463,8 +467,8 @@ func (s *Store) Record(in RecordInput) (RecordResult, error) {
 
 	cleanSummary := sanitizeSingleLine(in.Summary, maxTextBytes)
 	cleanSev := normalizeSeverity(in.Severity)
-	hasExplicitFinding := cleanSev != "" || strings.TrimSpace(in.Category) != ""
-	shouldRecordFinding := hasExplicitFinding || (cleanSummary != "" && strings.TrimSpace(in.ResolveID) == "" && !in.DeadEnd)
+	hasExplicitFinding := !isDeadEnd && (cleanSev != "" || strings.TrimSpace(in.Category) != "")
+	shouldRecordFinding := hasExplicitFinding || (cleanSummary != "" && strings.TrimSpace(in.ResolveID) == "" && !isDeadEnd)
 	if shouldRecordFinding {
 		if cleanSev == "" {
 			cleanSev = "low"
@@ -522,12 +526,12 @@ func (s *Store) Record(in RecordInput) (RecordResult, error) {
 			res.FindingCreated = true
 			dirty = true
 
-			if cleanEndpoint != "" && cleanSev != "info" && !in.DeadEnd {
+			if cleanEndpoint != "" && cleanSev != "info" && !isDeadEnd {
 				res.NewLeads = append(res.NewLeads, deriveSiblingLeads(pm, cleanEndpoint, sig.ID, nowUTC)...)
 			}
 			res.NewChains = append(res.NewChains, s.syncProjectHypergraphLocked(pm, nowUTC)...)
 		}
-	} else if cleanEndpoint != "" && dirty && !in.DeadEnd && strings.TrimSpace(in.ResolveID) == "" {
+	} else if cleanEndpoint != "" && dirty && !isDeadEnd && strings.TrimSpace(in.ResolveID) == "" {
 		res.NewLeads = append(res.NewLeads, deriveSiblingLeads(pm, cleanEndpoint, "", nowUTC)...)
 	}
 
@@ -551,7 +555,12 @@ func (s *Store) Record(in RecordInput) (RecordResult, error) {
 
 // MarkEndpointVerified upgrades matching findings on an active project's endpoint to Verified=true after copatel_validate accepts HTTP proof.
 func (s *Store) MarkEndpointVerified(targetURL string) error {
-	if s == nil || strings.TrimSpace(targetURL) == "" {
+	return s.MarkEndpointVerifiedForProject(targetURL, "")
+}
+
+// MarkEndpointVerifiedForProject upgrades matching findings and increments telemetry on explicitProject (if initialized) plus any host-matched projects.
+func (s *Store) MarkEndpointVerifiedForProject(targetURL, explicitProject string) error {
+	if s == nil || (strings.TrimSpace(targetURL) == "" && strings.TrimSpace(explicitProject) == "") {
 		return nil
 	}
 	ep := normalizeEndpoint("", targetURL)
@@ -559,7 +568,7 @@ func (s *Store) MarkEndpointVerified(targetURL string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	matched := s.loadMatchingHostProjectsLocked(targetURL)
+	matched := s.loadMatchingProjectsForVerdictLocked(targetURL, explicitProject)
 	if len(matched) == 0 {
 		return nil
 	}
@@ -580,9 +589,11 @@ func (s *Store) MarkEndpointVerified(targetURL string) error {
 		pm.UpdatedUTC = nowUTC
 		tel := ensureTelemetry(pm)
 		tel.ProofAccepted++
-		if ep != "" && markMatchingLeadsVisited(pm, ep) {
-			tel.LeadsVerified++
-			upgradedFinding = true
+		if ep != "" {
+			if n := markMatchingLeadsVisited(pm, ep); n > 0 {
+				tel.LeadsVerified += n
+				upgradedFinding = true
+			}
 		}
 		if upgradedFinding {
 			s.syncProjectHypergraphLocked(pm, nowUTC)
@@ -633,16 +644,21 @@ func (s *Store) RecordProbeOutcome(targetURL, explicitProject, endpoint string, 
 
 // RecordProofVerdict records HTTP proof acceptance or rejection telemetry and upgrades matching verified endpoints.
 func (s *Store) RecordProofVerdict(targetURL string, accepted bool, reason string) error {
-	if s == nil || strings.TrimSpace(targetURL) == "" {
+	return s.RecordProofVerdictForProject(targetURL, "", accepted, reason)
+}
+
+// RecordProofVerdictForProject records proof verdict telemetry for explicitProject (if initialized) plus any host-matched projects without double-counting.
+func (s *Store) RecordProofVerdictForProject(targetURL, explicitProject string, accepted bool, reason string) error {
+	if s == nil || (strings.TrimSpace(targetURL) == "" && strings.TrimSpace(explicitProject) == "") {
 		return nil
 	}
 	if accepted {
-		return s.MarkEndpointVerified(targetURL)
+		return s.MarkEndpointVerifiedForProject(targetURL, explicitProject)
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	matched := s.loadMatchingHostProjectsLocked(targetURL)
+	matched := s.loadMatchingProjectsForVerdictLocked(targetURL, explicitProject)
 	if len(matched) == 0 {
 		return nil
 	}
@@ -667,6 +683,27 @@ func (s *Store) RecordProofVerdict(targetURL string, accepted bool, reason strin
 		}
 	}
 	return errors.Join(persistErrs...)
+}
+
+func (s *Store) loadMatchingProjectsForVerdictLocked(targetURL, explicitProject string) []*ProjectMemory {
+	var matched []*ProjectMemory
+	seen := make(map[string]struct{})
+	if strings.TrimSpace(targetURL) != "" {
+		for _, pm := range s.loadMatchingHostProjectsLocked(targetURL) {
+			if pm != nil {
+				matched = append(matched, pm)
+				seen[pm.ProjectSlug] = struct{}{}
+			}
+		}
+	}
+	if ep := strings.TrimSpace(explicitProject); ep != "" {
+		if pm, err := s.loadExistingLocked("", ep); err == nil && pm != nil {
+			if _, ok := seen[pm.ProjectSlug]; !ok {
+				matched = append(matched, pm)
+			}
+		}
+	}
+	return matched
 }
 
 func ensureTelemetry(pm *ProjectMemory) *HarnessTelemetry {

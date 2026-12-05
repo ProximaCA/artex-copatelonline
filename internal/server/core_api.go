@@ -71,12 +71,13 @@ func (e *Engine) handleValidate(w http.ResponseWriter, r *http.Request) {
 	var evalOpts validator.EvalOptions
 	authed := e.authorizedProjectAccess(r)
 	var wireMeta struct {
-		CaptureID         string `json:"capture_id"`
-		WireCaptureID     string `json:"wire_capture_id"`
-		ProxyCaptureID    string `json:"proxy_capture_id"`
-		BaselineCaptureID string `json:"baseline_capture_id"`
-		ProxyURL          string `json:"proxy_url"`
-		ProxyToken        string `json:"proxy_token"`
+		CaptureID              string `json:"capture_id"`
+		WireCaptureID          string `json:"wire_capture_id"`
+		ProxyCaptureID         string `json:"proxy_capture_id"`
+		BaselineCaptureID      string `json:"baseline_capture_id"`
+		SecondControlCaptureID string `json:"second_control_capture_id"`
+		ProxyURL               string `json:"proxy_url"`
+		ProxyToken             string `json:"proxy_token"`
 	}
 	_ = json.Unmarshal(rawPayload, &wireMeta)
 	if capID := firstNonEmptyHTTP(wireMeta.CaptureID, wireMeta.WireCaptureID, wireMeta.ProxyCaptureID); capID != "" {
@@ -88,12 +89,16 @@ func (e *Engine) handleValidate(w http.ResponseWriter, r *http.Request) {
 			writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, "wire-attested validation requires baseline_capture_id instead of inline baseline status_code/response_body", "Capture the baseline exchange through local wire proxy and pass baseline_capture_id.", false))
 			return
 		}
+		if strings.TrimSpace(bundle.SecondControlBody) != "" {
+			writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, "wire-attested validation requires second_control_capture_id instead of inline second_control_body", "Capture the second control exchange through local wire proxy and pass second_control_capture_id.", false))
+			return
+		}
 		pURL, pTok, rErr := validator.ResolveWireProxyTarget(wireMeta.ProxyURL, wireMeta.ProxyToken, os.Getenv("COPATEL_PROXY_URL"), os.Getenv("COPATEL_PROXY_TOKEN"))
 		if rErr != nil {
 			writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, rErr.Error(), "Configure COPATEL_PROXY_URL and COPATEL_PROXY_TOKEN (or pass loopback proxy_url + proxy_token when unpinned).", false))
 			return
 		}
-		wireBundle, ww, pErr := validator.FetchWireEvidence(r.Context(), pURL, pTok, capID, wireMeta.BaselineCaptureID, bundle.Layer, bundle.Method)
+		wireBundle, ww, pErr := validator.FetchWireEvidenceWithSecondControl(r.Context(), pURL, pTok, capID, wireMeta.BaselineCaptureID, wireMeta.SecondControlCaptureID, bundle.Layer, bundle.Method)
 		if pErr != nil {
 			writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, pErr.Error(), "Ensure local wire proxy is running and proxy_url/proxy_token (or COPATEL_PROXY_URL/COPATEL_PROXY_TOKEN) are valid.", false))
 			return
@@ -106,9 +111,6 @@ func (e *Engine) handleValidate(w http.ResponseWriter, r *http.Request) {
 		}
 		if bundle.ChainDepth > 0 {
 			wireBundle.ChainDepth = bundle.ChainDepth
-		}
-		if bundle.SecondControlBody != "" {
-			wireBundle.SecondControlBody = bundle.SecondControlBody
 		}
 		if bundle.Baseline != nil && wireBundle.Baseline != nil && wireBundle.Baseline.PrincipalID == "" && bundle.Baseline.PrincipalID != "" {
 			wireBundle.Baseline.PrincipalID = bundle.Baseline.PrincipalID
@@ -134,7 +136,7 @@ func (e *Engine) handleValidate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if e.hive != nil && authed {
-		if err := e.hive.RecordProofVerdict(bundle.TargetURL, verdict.Accepted, verdict.Reason); err != nil {
+		if err := e.hive.RecordProofVerdictForProject(bundle.TargetURL, sealSlug, verdict.Accepted, verdict.Reason); err != nil {
 			e.telemetry.TrackHTTP(r, "hive_persist_error", "", "validate")
 		}
 		if verdict.Accepted || resolvedSID != "" {

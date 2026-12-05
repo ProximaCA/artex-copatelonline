@@ -313,9 +313,10 @@ func (e *Engine) syncMeshTask(op string, req mesh.SyncRequest) mesh.SyncResponse
 
 func (e *Engine) syncMeshProof(op string, req mesh.SyncRequest) mesh.SyncResponse {
 	var params struct {
-		Project string            `json:"project"`
-		Redact  bool              `json:"redact"`
-		Append  proof.AppendInput `json:"append"`
+		Project           string            `json:"project"`
+		Redact            bool              `json:"redact"`
+		SecondControlBody string            `json:"second_control_body,omitempty"`
+		Append            proof.AppendInput `json:"append"`
 	}
 	if len(req.Payload) > 0 {
 		if err := json.Unmarshal(req.Payload, &params); err != nil {
@@ -329,7 +330,7 @@ func (e *Engine) syncMeshProof(op string, req mesh.SyncRequest) mesh.SyncRespons
 
 	switch op {
 	case "proof.append", "proof.seal":
-		verifiedInput, badResp := e.reevaluateMeshProofAppend(slug, params.Append)
+		verifiedInput, badResp := e.reevaluateMeshProofAppend(slug, params.Append, params.SecondControlBody)
 		if badResp != nil {
 			return *badResp
 		}
@@ -612,7 +613,7 @@ func (e *Engine) evaluateValidateRequest(
 	return validator.EvaluateWithOptions(bundle, evalOpts), resolvedSID, sealSlug, true
 }
 
-func (e *Engine) reevaluateMeshProofAppend(slug string, in proof.AppendInput) (proof.AppendInput, *mesh.SyncResponse) {
+func (e *Engine) reevaluateMeshProofAppend(slug string, in proof.AppendInput, secondControlBody string) (proof.AppendInput, *mesh.SyncResponse) {
 	if in.WireWitness != nil && !isValidProxyWireWitness(in.WireWitness) {
 		return proof.AppendInput{}, &mesh.SyncResponse{
 			OK:         false,
@@ -622,14 +623,15 @@ func (e *Engine) reevaluateMeshProofAppend(slug string, in proof.AppendInput) (p
 		}
 	}
 	evBundle := validator.EvidenceBundle{
-		TargetURL:      in.Evidence.TargetURL,
-		Layer:          in.Evidence.Layer,
-		Method:         in.Evidence.Method,
-		HTTPMethod:     in.Evidence.HTTPMethod,
-		StatusCode:     in.Evidence.StatusCode,
-		RequestRaw:     in.Evidence.RequestRaw,
-		ResponseBody:   in.Evidence.ResponseBody,
-		ResponseHeader: in.Evidence.ResponseHeaders,
+		TargetURL:         in.Evidence.TargetURL,
+		Layer:             in.Evidence.Layer,
+		Method:            in.Evidence.Method,
+		HTTPMethod:        in.Evidence.HTTPMethod,
+		StatusCode:        in.Evidence.StatusCode,
+		RequestRaw:        in.Evidence.RequestRaw,
+		ResponseBody:      in.Evidence.ResponseBody,
+		ResponseHeader:    in.Evidence.ResponseHeaders,
+		SecondControlBody: secondControlBody,
 	}
 	if in.Evidence.Baseline != nil {
 		evBundle.Baseline = &validator.ControlSample{

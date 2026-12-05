@@ -3,8 +3,8 @@ services:
     build:
       context: .
       args:
-        VERSION: ${COPATEL_VERSION:-v3.1.0}
-    image: copatel:${COPATEL_VERSION:-v3.1.0}
+        VERSION: ${COPATEL_VERSION:-v3.1.1}
+    image: copatel:${COPATEL_VERSION:-v3.1.1}
     ports:
       - "${COPATEL_BIND_ADDR:-127.0.0.1}:8790:8790"
     environment:
@@ -31,8 +31,8 @@ services:
     build:
       context: .
       args:
-        VERSION: ${COPATEL_VERSION:-v3.1.0}
-    image: copatel:${COPATEL_VERSION:-v3.1.0}
+        VERSION: ${COPATEL_VERSION:-v3.1.1}
+    image: copatel:${COPATEL_VERSION:-v3.1.1}
     command: ["serve", "--host", "0.0.0.0", "--port", "8790", "--mesh", "--mesh-key-file", "/data/mesh.key", "--allow-h2c"]
     ports:
       - "${COPATEL_BIND_ADDR:-127.0.0.1}:8791:8790"

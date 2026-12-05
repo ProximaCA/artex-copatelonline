@@ -405,6 +405,17 @@ func evaluateCore(ev EvidenceBundle, opts EvalOptions) Verdict {
 				Warnings:              warnings,
 			}
 		}
+		if ev.StatusCode == 200 &&
+			ev.Baseline != nil && ev.Baseline.StatusCode == 200 &&
+			strings.TrimSpace(ev.Baseline.PrincipalID) == "" {
+			return Verdict{
+				Accepted:              false,
+				Reason:                "same-status 200 differential requires baseline.principal_id to verify cross-tenant BOLA (pass second_control_capture_id or second_control_body if dynamic timestamps/nonces differ)",
+				ResolvedAssetTier:     tier,
+				CriticalityConfidence: confidence,
+				Warnings:              warnings,
+			}
+		}
 		return Verdict{
 			Accepted:              false,
 			Reason:                "no concrete exploitation indicator matched in HTTP response",

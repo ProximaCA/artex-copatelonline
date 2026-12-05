@@ -28,31 +28,32 @@ type RestoreSessionOptions struct {
 }
 
 type mcpSessionRestoreArgs struct {
-	ExplorationID string  `json:"exploration_id"`
-	Exploration   string  `json:"exploration"`
-	RestoreToken  string  `json:"restore_token"`
-	ResumeToken   string  `json:"resume_token"`
-	Token         string  `json:"token"`
-	TargetURL     string  `json:"target_url"`
-	Target        string  `json:"target"`
-	URL           string  `json:"url"`
-	Project       string  `json:"project"`
-	ProjectID     string  `json:"project_id"`
-	ProjectSlug   string  `json:"project_slug"`
-	Slug          string  `json:"slug"`
-	TaskID        string  `json:"task_id"`
-	Task          string  `json:"task"`
-	TaskMode      string  `json:"task_mode"`
-	Mode          string  `json:"mode"`
-	BudgetUSD     float64 `json:"budget_usd"`
-	Budget        float64 `json:"budget"`
-	TokenBudget   int64   `json:"token_budget"`
-	Tokens        int64   `json:"tokens"`
-	MaxWorkers    int     `json:"max_workers"`
-	Workers       int     `json:"workers"`
-	AgentID       string  `json:"agent_id"`
-	Agent         string  `json:"agent"`
-	Role          string  `json:"role"`
+	ExplorationID   string  `json:"exploration_id"`
+	Exploration     string  `json:"exploration"`
+	RestoreToken    string  `json:"restore_token"`
+	ResumeToken     string  `json:"resume_token"`
+	Token           string  `json:"token"`
+	TargetURL       string  `json:"target_url"`
+	Target          string  `json:"target"`
+	URL             string  `json:"url"`
+	Project         string  `json:"project"`
+	ProjectID       string  `json:"project_id"`
+	ProjectSlug     string  `json:"project_slug"`
+	Slug            string  `json:"slug"`
+	TaskID          string  `json:"task_id"`
+	Task            string  `json:"task"`
+	TaskMode        string  `json:"task_mode"`
+	Mode            string  `json:"mode"`
+	BudgetUSD       float64 `json:"budget_usd"`
+	Budget          float64 `json:"budget"`
+	TokenBudget     int64   `json:"token_budget"`
+	Tokens          int64   `json:"tokens"`
+	MaxWorkers      int     `json:"max_workers"`
+	Workers         int     `json:"workers"`
+	AgentID         string  `json:"agent_id"`
+	Agent           string  `json:"agent"`
+	Role            string  `json:"role"`
+	IncludeResolved bool    `json:"include_resolved"`
 }
 
 type mcpTaskResumeSlim struct {
@@ -148,6 +149,9 @@ func (s *Server) executeSessionRestoreTool(ctx context.Context, rawArgs json.Raw
 				return errToolDetail(apperr.New(apperr.CodeTaskNotFound, err.Error(), "Check task_id via copatel_swarm_board(action=\"status\").", false))
 			}
 			return errToolDetail(apperr.New(apperr.CodeInternalError, err.Error(), "Check project board storage permissions.", false))
+		}
+		if !req.IncludeResolved {
+			compactWarmContextForMCP(&taskCtx.WarmContext, taskCtx.Task.ID)
 		}
 		return okTool(taskCtx)
 	}
@@ -253,7 +257,11 @@ func (s *Server) executeSessionRestoreTool(ctx context.Context, rawArgs json.Raw
 			}
 		}
 		mergeTaskResumeIntoWarmContext(res.WarmContext, taskCtx.ResumeBody)
-		stripDuplicateKanbanResumeBodies(res.WarmContext)
+		if !req.IncludeResolved {
+			compactWarmContextForMCP(res.WarmContext, taskCtx.Task.ID)
+		} else {
+			stripDuplicateKanbanResumeBodies(res.WarmContext)
+		}
 		slimTask := taskCtx.Task
 		slimTask.ResumeBody = nil
 		return okTool(mcpRestoreResponse{
@@ -264,6 +272,9 @@ func (s *Server) executeSessionRestoreTool(ctx context.Context, rawArgs json.Raw
 			},
 			ResumeBody: taskCtx.ResumeBody,
 		})
+	}
+	if !req.IncludeResolved {
+		compactWarmContextForMCP(res.WarmContext, "")
 	}
 	return okTool(res)
 }
@@ -289,6 +300,44 @@ func stripDuplicateKanbanResumeBodies(warm *hive.WarmContext) {
 	}
 	for i := range warm.KanbanTasks {
 		warm.KanbanTasks[i].ResumeBody = nil
+	}
+}
+
+func compactWarmContextForMCP(warm *hive.WarmContext, focusTaskID string) {
+	if warm == nil {
+		return
+	}
+	if len(warm.OpenLeads) > 0 {
+		pending := make([]hive.OpenLead, 0, len(warm.OpenLeads))
+		for _, l := range warm.OpenLeads {
+			if l.Status == "pending" {
+				pending = append(pending, l)
+			}
+		}
+		warm.OpenLeads = pending
+	}
+	if len(warm.ChainCandidates) > 0 {
+		pending := make([]hive.ChainCandidate, 0, len(warm.ChainCandidates))
+		for _, c := range warm.ChainCandidates {
+			if c.Status == "pending" {
+				pending = append(pending, c)
+			}
+		}
+		warm.ChainCandidates = pending
+	}
+	if len(warm.KanbanTasks) > 0 {
+		active := make([]hive.SwarmTask, 0, len(warm.KanbanTasks))
+		for _, kt := range warm.KanbanTasks {
+			if kt.Column == "done" && (focusTaskID == "" || !strings.EqualFold(kt.ID, focusTaskID)) {
+				continue
+			}
+			kt.ResumeBody = nil
+			active = append(active, kt)
+		}
+		warm.KanbanTasks = active
+	}
+	if len(warm.RecentMessages) > 5 {
+		warm.RecentMessages = warm.RecentMessages[len(warm.RecentMessages)-5:]
 	}
 }
 
@@ -354,6 +403,7 @@ func (s *Server) tryRestoreInSessionStart(ctx context.Context, req planner.PlanR
 		EarlyStopEVSet:  req.EarlyStopEVSet,
 	}, "", hive.RoleScout, httpReq)
 	if err == nil {
+		compactWarmContextForMCP(res.WarmContext, "")
 		return okTool(res), true, ""
 	}
 	if strings.TrimSpace(req.TargetURL) != "" {
@@ -852,16 +902,17 @@ func restoreToolDefinitions() []map[string]any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"exploration_id": map[string]any{"type": "string"},
-					"restore_token":  map[string]any{"type": "string", "description": "Short-lived HMAC crt1.* token"},
-					"task_id":        map[string]any{"type": "string", "description": "Optional Kanban TASK-xxx ID to hydrate structured ResumeBody (facts/leads/dead_ends/scratchpad)"},
-					"target_url":     map[string]any{"type": "string"},
-					"project":        map[string]any{"type": "string"},
-					"budget_usd":     map[string]any{"type": "number"},
-					"token_budget":   map[string]any{"type": "integer"},
-					"max_workers":    map[string]any{"type": "integer"},
-					"agent_id":       map[string]any{"type": "string"},
-					"role":           map[string]any{"type": "string", "enum": enumRoles},
+					"exploration_id":   map[string]any{"type": "string"},
+					"restore_token":    map[string]any{"type": "string", "description": "Short-lived HMAC crt1.* token"},
+					"task_id":          map[string]any{"type": "string", "description": "Optional Kanban TASK-xxx ID to hydrate structured ResumeBody (facts/leads/dead_ends/scratchpad)"},
+					"target_url":       map[string]any{"type": "string"},
+					"project":          map[string]any{"type": "string"},
+					"budget_usd":       map[string]any{"type": "number"},
+					"token_budget":     map[string]any{"type": "integer"},
+					"max_workers":      map[string]any{"type": "integer"},
+					"agent_id":         map[string]any{"type": "string"},
+					"role":             map[string]any{"type": "string", "enum": enumRoles},
+					"include_resolved": map[string]any{"type": "boolean"},
 				},
 			},
 		},

@@ -1,4 +1,4 @@
-# Copatel v3.1.0 Agent Lego Quickstart (/llms.txt & /AGENTS.md)
+# Copatel v3.1.1 Agent Lego Quickstart (/llms.txt & /AGENTS.md)
 
 Install static binary (Go 1.26+, 0 external deps):
   go install github.com/ProximaCA/artex-copatelonline/cmd/copatel@latest

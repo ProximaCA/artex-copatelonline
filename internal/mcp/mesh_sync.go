@@ -212,10 +212,12 @@ func (s *Server) syncMeshProofAppend(ctx context.Context, slug string, ev valida
 		headers = maps.Clone(ev.ResponseHeader)
 	}
 	reqBody := struct {
-		Project string            `json:"project"`
-		Append  proof.AppendInput `json:"append"`
+		Project           string            `json:"project"`
+		SecondControlBody string            `json:"second_control_body,omitempty"`
+		Append            proof.AppendInput `json:"append"`
 	}{
-		Project: cleanSlug,
+		Project:           cleanSlug,
+		SecondControlBody: ev.SecondControlBody,
 		Append: proof.AppendInput{
 			Evidence: proof.EvidenceInput{
 				TargetURL:       ev.TargetURL,

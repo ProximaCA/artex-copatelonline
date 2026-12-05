@@ -446,6 +446,14 @@ func TestCLIProxyFlagsEphemeralTokenAndStopCock(t *testing.T) {
 	if rr.Code != http.StatusServiceUnavailable {
 		t.Fatalf("expected 503 from --data-dir EmergencyStop, got %d (%s)", rr.Code, rr.Body.String())
 	}
+
+	// --max-captures accepts valid value up to 8192 and rejects out-of-range values.
+	if _, _, err := buildProxyFromArgs([]string{"--listen", "127.0.0.1:0", "--max-captures", "4096"}, &errOut); err != nil {
+		t.Fatalf("expected --max-captures 4096 valid, got %v", err)
+	}
+	if _, _, err := buildProxyFromArgs([]string{"--listen", "127.0.0.1:0", "--max-captures", "99999"}, &errOut); err == nil {
+		t.Fatalf("expected --max-captures 99999 rejected")
+	}
 }
 
 func TestCLIRCIProposeVerifiedBeforeAfterBundles(t *testing.T) {

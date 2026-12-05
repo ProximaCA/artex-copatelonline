@@ -46,34 +46,40 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass a valid JSON object matching copatel_validate inputSchema.", false))
 		}
 		var meta struct {
-			ProjectSlug       string `json:"project_slug"`
-			Project           string `json:"project"`
-			ProjectID         string `json:"project_id"`
-			Slug              string `json:"slug"`
-			SessionID         string `json:"session_id"`
-			ID                string `json:"id"`
-			SecondControl     string `json:"second_control"`
-			CaptureID         string `json:"capture_id"`
-			WireCaptureID     string `json:"wire_capture_id"`
-			ProxyCaptureID    string `json:"proxy_capture_id"`
-			BaselineCaptureID string `json:"baseline_capture_id"`
-			ProxyURL          string `json:"proxy_url"`
-			ProxyToken        string `json:"proxy_token"`
+			ProjectSlug            string `json:"project_slug"`
+			Project                string `json:"project"`
+			ProjectID              string `json:"project_id"`
+			Slug                   string `json:"slug"`
+			SessionID              string `json:"session_id"`
+			ID                     string `json:"id"`
+			SecondControl          string `json:"second_control"`
+			CaptureID              string `json:"capture_id"`
+			WireCaptureID          string `json:"wire_capture_id"`
+			ProxyCaptureID         string `json:"proxy_capture_id"`
+			BaselineCaptureID      string `json:"baseline_capture_id"`
+			SecondControlCaptureID string `json:"second_control_capture_id"`
+			ProxyURL               string `json:"proxy_url"`
+			ProxyToken             string `json:"proxy_token"`
 		}
 		_ = json.Unmarshal(rawArgs, &meta)
 		var evalOpts validator.EvalOptions
+		wireAttested := false
 		if capID := firstNonEmpty(meta.CaptureID, meta.WireCaptureID, meta.ProxyCaptureID); capID != "" {
+			wireAttested = true
 			if !s.canAccessProject(httpReq) {
 				return errToolDetail(apperr.New(apperr.CodeUnauthorized, "admin token required to resolve wire proxy captures over HTTP", "Provide header Authorization: Bearer <COPATEL_ADMIN_TOKEN>.", false))
 			}
 			if strings.TrimSpace(meta.BaselineCaptureID) == "" && bundle.Baseline != nil && (bundle.Baseline.StatusCode != 0 || strings.TrimSpace(bundle.Baseline.ResponseBody) != "") {
 				return errToolDetail(apperr.New(apperr.CodeInvalidArgument, "wire-attested validation requires baseline_capture_id instead of inline baseline status_code/response_body", "Capture the baseline exchange through copatel proxy and pass baseline_capture_id.", false))
 			}
+			if strings.TrimSpace(bundle.SecondControlBody) != "" || strings.TrimSpace(meta.SecondControl) != "" {
+				return errToolDetail(apperr.New(apperr.CodeInvalidArgument, "wire-attested validation requires second_control_capture_id instead of inline second_control_body", "Capture the second control exchange through copatel proxy and pass second_control_capture_id.", false))
+			}
 			pURL, pTok, rErr := validator.ResolveWireProxyTarget(meta.ProxyURL, meta.ProxyToken, os.Getenv("COPATEL_PROXY_URL"), os.Getenv("COPATEL_PROXY_TOKEN"))
 			if rErr != nil {
 				return errToolDetail(apperr.New(apperr.CodeInvalidArgument, rErr.Error(), "Configure COPATEL_PROXY_URL and COPATEL_PROXY_TOKEN (or pass loopback proxy_url + proxy_token when unpinned).", false))
 			}
-			wireBundle, ww, pErr := validator.FetchWireEvidence(ctx, pURL, pTok, capID, meta.BaselineCaptureID, bundle.Layer, bundle.Method)
+			wireBundle, ww, pErr := validator.FetchWireEvidenceWithSecondControl(ctx, pURL, pTok, capID, meta.BaselineCaptureID, meta.SecondControlCaptureID, bundle.Layer, bundle.Method)
 			if pErr != nil {
 				return errToolDetail(apperr.New(apperr.CodeInvalidArgument, pErr.Error(), "Ensure copatel proxy is running locally and COPATEL_PROXY_URL / COPATEL_PROXY_TOKEN (or proxy_url / proxy_token) are configured.", false))
 			}
@@ -86,16 +92,17 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			if bundle.ChainDepth > 0 {
 				wireBundle.ChainDepth = bundle.ChainDepth
 			}
-			if bundle.SecondControlBody != "" {
-				wireBundle.SecondControlBody = bundle.SecondControlBody
-			}
 			if bundle.Baseline != nil && wireBundle.Baseline != nil && wireBundle.Baseline.PrincipalID == "" && bundle.Baseline.PrincipalID != "" {
 				wireBundle.Baseline.PrincipalID = bundle.Baseline.PrincipalID
 			}
 			bundle = wireBundle
 			evalOpts.WireWitness = ww
 		}
-		normWarnings := normalizeValidateBundle(&bundle, meta.SecondControl)
+		secondAlias := meta.SecondControl
+		if wireAttested {
+			secondAlias = ""
+		}
+		normWarnings := normalizeValidateBundle(&bundle, secondAlias)
 		var (
 			sess        *validator.Session
 			projSlug    string
@@ -176,7 +183,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			verdict.Receipt = rec
 		}
 		if s.cfg.Hive != nil && s.canAccessProject(httpReq) {
-			if err := s.cfg.Hive.RecordProofVerdict(bundle.TargetURL, verdict.Accepted, verdict.Reason); err != nil {
+			if err := s.cfg.Hive.RecordProofVerdictForProject(bundle.TargetURL, projSlug, verdict.Accepted, verdict.Reason); err != nil {
 				s.recordEvent(httpReq, "hive_persist_error", "", "validate")
 			}
 			if verdict.Accepted {
@@ -427,18 +434,19 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			return errToolDetail(apperr.New(apperr.CodeUnauthorized, "admin token required to access project memory over HTTP", "Provide header Authorization: Bearer <COPATEL_ADMIN_TOKEN>.", false))
 		}
 		var req struct {
-			Project     string `json:"project"`
-			ProjectID   string `json:"project_id"`
-			ProjectSlug string `json:"project_slug"`
-			Slug        string `json:"slug"`
-			TaskMode    string `json:"task_mode"`
-			Mode        string `json:"mode"`
-			TargetURL   string `json:"target_url"`
-			Target      string `json:"target"`
-			URL         string `json:"url"`
-			SessionID   string `json:"session_id"`
-			ID          string `json:"id"`
-			Workers     int    `json:"workers"`
+			Project         string `json:"project"`
+			ProjectID       string `json:"project_id"`
+			ProjectSlug     string `json:"project_slug"`
+			Slug            string `json:"slug"`
+			TaskMode        string `json:"task_mode"`
+			Mode            string `json:"mode"`
+			TargetURL       string `json:"target_url"`
+			Target          string `json:"target"`
+			URL             string `json:"url"`
+			SessionID       string `json:"session_id"`
+			ID              string `json:"id"`
+			Workers         int    `json:"workers"`
+			IncludeResolved bool   `json:"include_resolved"`
 		}
 		if err := json.Unmarshal(rawArgs, &req); err != nil {
 			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass target_url (or target/project/slug/session_id).", false))
@@ -461,8 +469,12 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			workers = 10
 		}
 		mode := firstNonEmpty(explicitMode, pm.EffectiveMode())
+		memView := pm
+		if !req.IncludeResolved {
+			memView = filterPendingProjectMemory(pm)
+		}
 		out := map[string]any{
-			"memory":            pm,
+			"memory":            memView,
 			"colony_roles":      hive.AssignColonyRolesForMode(workers, mode),
 			"global_cheatsheet": s.cfg.Hive.TopCheatsheetLines(8),
 		}
@@ -685,6 +697,28 @@ func (s *Server) fetchPool(ctx context.Context) []planner.ModelProfile {
 		return s.cfg.Bridge.FetchProfilesCached(ctx)
 	}
 	return bridge.DefaultProfiles()
+}
+
+func filterPendingProjectMemory(pm hive.ProjectMemory) hive.ProjectMemory {
+	if len(pm.OpenLeads) > 0 {
+		pending := make([]hive.OpenLead, 0, len(pm.OpenLeads))
+		for _, l := range pm.OpenLeads {
+			if l.Status == "pending" {
+				pending = append(pending, l)
+			}
+		}
+		pm.OpenLeads = pending
+	}
+	if len(pm.Chains) > 0 {
+		pending := make([]hive.ChainCandidate, 0, len(pm.Chains))
+		for _, c := range pm.Chains {
+			if c.Status == "pending" {
+				pending = append(pending, c)
+			}
+		}
+		pm.Chains = pending
+	}
+	return pm
 }
 
 func (s *Server) fetchPoolForRequest(ctx context.Context, httpReq *http.Request) []planner.ModelProfile {

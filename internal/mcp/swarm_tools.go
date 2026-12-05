@@ -21,6 +21,10 @@ func (s *Server) executeSwarmBoardTool(ctx context.Context, rawArgs json.RawMess
 	if err := json.Unmarshal(rawArgs, &in); err != nil {
 		return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass action (status|sync|add|claim|reclaim|resume|checkpoint|complete|release|block|post|handoff) and target_url/project/session_id.", false))
 	}
+	var viewOpts struct {
+		IncludeBoard *bool `json:"include_board"`
+	}
+	_ = json.Unmarshal(rawArgs, &viewOpts)
 	if strings.TrimSpace(in.Project) == "" {
 		in.Project = extractSlugAlias(rawArgs)
 	}
@@ -37,8 +41,11 @@ func (s *Server) executeSwarmBoardTool(ctx context.Context, rawArgs json.RawMess
 		if meshErr != nil {
 			return errToolDetail(*meshErr)
 		}
-		if shouldRefreshBoardCheckpoint(res.Action) {
+		if shouldRefreshBoardCheckpoint(res) {
 			res.SessionResume = s.refreshUsefulCheckpoint(ctx, httpReq, in.SessionID, in.TargetURL, res.ProjectSlug, "", "swarm board "+res.Action)
+		}
+		if !shouldIncludeFullBoard(res.Action, viewOpts.IncludeBoard) {
+			compactBoardResultForMCP(&res)
 		}
 		return okTool(res)
 	}
@@ -63,15 +70,50 @@ func (s *Server) executeSwarmBoardTool(ctx context.Context, rawArgs json.RawMess
 		}
 		return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "Check action and required fields (title for add, agent_id for claim/reclaim/resume, task_id for checkpoint/complete/release/block, message for post/handoff).", false))
 	}
-	if shouldRefreshBoardCheckpoint(res.Action) {
+	if shouldRefreshBoardCheckpoint(res) {
 		res.SessionResume = s.refreshUsefulCheckpoint(ctx, httpReq, in.SessionID, in.TargetURL, res.ProjectSlug, "", "swarm board "+res.Action)
+	}
+	if !shouldIncludeFullBoard(res.Action, viewOpts.IncludeBoard) {
+		compactBoardResultForMCP(&res)
 	}
 	return okTool(res)
 }
 
-func shouldRefreshBoardCheckpoint(action string) bool {
-	switch action {
-	case "claim", "reclaim", "resume", "checkpoint", "complete", "handoff":
+func shouldIncludeFullBoard(action string, explicit *bool) bool {
+	if explicit != nil {
+		return *explicit
+	}
+	switch strings.ToLower(strings.TrimSpace(action)) {
+	case "", "status", "sync":
+		return true
+	default:
+		return false
+	}
+}
+
+func compactBoardResultForMCP(res *hive.BoardResult) {
+	if res == nil {
+		return
+	}
+	res.Board.Tasks = []hive.SwarmTask{}
+	if len(res.Board.Messages) > 5 {
+		res.Board.Messages = res.Board.Messages[len(res.Board.Messages)-5:]
+	}
+	if res.NextRecommendedTask != nil && res.NextRecommendedTask.ResumeBody != nil {
+		cp := *res.NextRecommendedTask
+		cp.ResumeBody = nil
+		res.NextRecommendedTask = &cp
+	}
+}
+
+func shouldRefreshBoardCheckpoint(res hive.BoardResult) bool {
+	if res.ClaimStatus == "no_claimable_tasks" {
+		return false
+	}
+	switch res.Action {
+	case "claim", "reclaim", "resume":
+		return res.Task != nil
+	case "checkpoint", "complete", "handoff":
 		return true
 	default:
 		return false
@@ -518,6 +560,8 @@ func swarmToolDefinitions() []map[string]any {
 					"kind":           map[string]any{"type": "string", "enum": []string{"note", "handoff", "blocker", "alert", "celebrate"}},
 					"blocked_reason": map[string]any{"type": "string"},
 					"lease_minutes":  map[string]any{"type": "integer"},
+					"strict_role":    map[string]any{"type": "boolean", "description": "On claim, only match tasks with exact role"},
+					"include_board":  map[string]any{"type": "boolean", "description": "Include full board tasks on mutations (default false)"},
 					"resolution":     map[string]any{"type": "string", "enum": []string{"verified", "ruled_out", "completed"}},
 					"tokens_used":    map[string]any{"type": "integer"},
 					"cost_usd":       map[string]any{"type": "number"},

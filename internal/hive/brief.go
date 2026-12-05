@@ -132,13 +132,12 @@ func (s *Store) BriefForSession(targetURL, explicitProject string, workerCount i
 // EvaluateFinishGate checks whether an agent/swarm may stop or must continue investigating unchained mediums and sibling leads.
 func (s *Store) EvaluateFinishGate(targetURL, explicitProject string, budget SessionBudgetState) (FinishVerdict, error) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
 	pm, err := s.loadExistingLocked(targetURL, explicitProject)
 	if errors.Is(err, ErrProjectNotFound) {
 		empty := ProjectMemory{ProjectSlug: SlugifyTarget(targetURL, explicitProject)}
 		pm = &empty
 	} else if err != nil {
+		s.mu.Unlock()
 		return FinishVerdict{}, err
 	}
 	recomputeStats(pm)
@@ -158,6 +157,7 @@ func (s *Store) EvaluateFinishGate(targetURL, explicitProject string, budget Ses
 	}
 
 	if !hasBudget {
+		s.mu.Unlock()
 		verdict.CanStop = true
 		verdict.Reason = "budget_exhausted_clean_stop"
 		return verdict, nil
@@ -213,11 +213,44 @@ func (s *Store) EvaluateFinishGate(targetURL, explicitProject string, budget Ses
 		}
 	}
 
+	resolvedLinked := make(map[string]struct{}, len(pm.Chains)+len(pm.OpenLeads))
+	for _, c := range pm.Chains {
+		if c.Status != "pending" && c.ID != "" {
+			resolvedLinked[strings.ToUpper(c.ID)] = struct{}{}
+		}
+	}
+	for _, l := range pm.OpenLeads {
+		if l.Status != "pending" && l.ID != "" {
+			resolvedLinked[strings.ToUpper(l.ID)] = struct{}{}
+		}
+	}
+	directives := computeDirectives(pm)
+	slug := pm.ProjectSlug
+	s.mu.Unlock()
+
+	if board, bErr := s.SwarmBoardStatus(targetURL, slug); bErr == nil {
+		activeTasks := 0
+		for _, t := range board.Tasks {
+			if t.Column != "done" && !t.Blocked {
+				if t.LinkedItemID != "" {
+					if _, resolved := resolvedLinked[strings.ToUpper(t.LinkedItemID)]; resolved {
+						continue
+					}
+				}
+				activeTasks++
+			}
+		}
+		if activeTasks > 0 {
+			reasons = append(reasons, fmt.Sprintf("%d active swarm Kanban task(s) remain todo/in_progress", activeTasks))
+			directives = append(directives, fmt.Sprintf("[Swarm Board] %d active Kanban task(s) still open; run copatel_swarm_board(action=\"sync\") or finish them via action=\"complete\"/\"block\" before stopping.", activeTasks))
+		}
+	}
+
 	if len(reasons) > 0 {
 		verdict.CanStop = false
 		verdict.Reason = "premature_stop_blocked_open_signals"
 		verdict.BlockingReasons = reasons
-		verdict.NextDirectives = append(computeDirectives(pm), voiHints...)
+		verdict.NextDirectives = append(directives, voiHints...)
 		return verdict, nil
 	}
 

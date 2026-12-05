@@ -77,6 +77,12 @@ func ResolveWireProxyTarget(callerURL, callerToken, envURL, envToken string) (st
 // FetchWireEvidence loads target (and optional baseline) wire captures from a local loopback wire proxy
 // and returns a populated EvidenceBundle alongside its verified proof.WireWitness.
 func FetchWireEvidence(ctx context.Context, proxyURL, bearerToken, targetID, baselineID, layer, method string) (EvidenceBundle, *proof.WireWitness, error) {
+	return FetchWireEvidenceWithSecondControl(ctx, proxyURL, bearerToken, targetID, baselineID, "", layer, method)
+}
+
+// FetchWireEvidenceWithSecondControl loads target, optional baseline, and optional second control wire captures
+// (for volatile JSON field masking) from a local loopback wire proxy.
+func FetchWireEvidenceWithSecondControl(ctx context.Context, proxyURL, bearerToken, targetID, baselineID, secondControlID, layer, method string) (EvidenceBundle, *proof.WireWitness, error) {
 	target, err := fetchSingleWireCapture(ctx, proxyURL, bearerToken, targetID)
 	if err != nil {
 		return EvidenceBundle{}, nil, err
@@ -94,20 +100,36 @@ func FetchWireEvidence(ctx context.Context, proxyURL, bearerToken, targetID, bas
 			ResponseBody: base.ResponseBody,
 		}
 	}
+	secondBody := ""
+	if cleanSecond := strings.TrimSpace(secondControlID); cleanSecond != "" {
+		cleanBase := strings.TrimSpace(baselineID)
+		if cleanBase == "" {
+			return EvidenceBundle{}, nil, errors.New("second_control_capture_id requires baseline_capture_id")
+		}
+		if strings.EqualFold(cleanSecond, cleanBase) || strings.EqualFold(cleanSecond, strings.TrimSpace(targetID)) {
+			return EvidenceBundle{}, nil, errors.New("second_control_capture_id must be distinct from capture_id and baseline_capture_id")
+		}
+		sec, sErr := fetchSingleWireCapture(ctx, proxyURL, bearerToken, cleanSecond)
+		if sErr != nil {
+			return EvidenceBundle{}, nil, fmt.Errorf("second control capture: %w", sErr)
+		}
+		secondBody = sec.ResponseBody
+	}
 	headers := make(map[string]string, len(target.ResponseHeaders))
 	for k, v := range target.ResponseHeaders {
 		headers[k] = v
 	}
 	bundle := EvidenceBundle{
-		TargetURL:      target.TargetURL,
-		Layer:          strings.TrimSpace(layer),
-		Method:         strings.TrimSpace(method),
-		HTTPMethod:     target.HTTPMethod,
-		StatusCode:     target.StatusCode,
-		RequestRaw:     target.RequestRaw,
-		ResponseBody:   target.ResponseBody,
-		ResponseHeader: headers,
-		Baseline:       baseSample,
+		TargetURL:         target.TargetURL,
+		Layer:             strings.TrimSpace(layer),
+		Method:            strings.TrimSpace(method),
+		HTTPMethod:        target.HTTPMethod,
+		StatusCode:        target.StatusCode,
+		RequestRaw:        target.RequestRaw,
+		ResponseBody:      target.ResponseBody,
+		ResponseHeader:    headers,
+		Baseline:          baseSample,
+		SecondControlBody: secondBody,
 	}
 	return bundle, &ww, nil
 }

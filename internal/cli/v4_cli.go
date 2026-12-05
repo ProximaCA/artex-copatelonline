@@ -79,6 +79,7 @@ func buildProxyFromArgs(args []string, stderr io.Writer) (*proxy.Proxy, string, 
 	allowHosts := fs.String("allow-hosts", os.Getenv("COPATEL_PROXY_ALLOW_HOSTS"), "optional comma-separated allowed target hosts (supports *.domain)")
 	allowLoopback := fs.Bool("allow-loopback", false, "allow proxying to loopback targets (disabled by default for SSRF defense)")
 	rps := fs.Float64("rps", defaultProxyRPS, "maximum sliding-window requests per second (0 disables)")
+	maxCaptures := fs.Int("max-captures", 0, "maximum in-memory wire captures retained (default 512, max 8192)")
 	token := fs.String("token", apperr.FirstNonEmpty(os.Getenv("COPATEL_PROXY_TOKEN"), os.Getenv("COPATEL_ADMIN_TOKEN")), "bearer token protecting /__wire/captures/{id} (auto-generated if empty)")
 	dataDir := fs.String("data-dir", os.Getenv("COPATEL_PROJECTS_DIR"), "optional Copatel projects/data directory for Provider $/hour Stop-Cock enforcement")
 	provider := fs.String("provider", "global", "provider key for rolling $/hour budget stop-cock")
@@ -88,6 +89,9 @@ func buildProxyFromArgs(args []string, stderr io.Writer) (*proxy.Proxy, string, 
 	}
 	if math.IsNaN(*rps) || math.IsInf(*rps, 0) || *rps < 0 {
 		return nil, "", errors.New("proxy --rps must be a finite non-negative number")
+	}
+	if *maxCaptures < 0 || *maxCaptures > 8192 {
+		return nil, "", errors.New("proxy --max-captures must be between 0 and 8192")
 	}
 	if math.IsNaN(*estCost) || math.IsInf(*estCost, 0) || *estCost < 0 {
 		return nil, "", errors.New("proxy --est-cost must be a finite non-negative number")
@@ -118,6 +122,7 @@ func buildProxyFromArgs(args []string, stderr io.Writer) (*proxy.Proxy, string, 
 		AllowedHosts:      splitCommaTrimmed(*allowHosts),
 		AllowLoopback:     *allowLoopback,
 		MaxRPS:            *rps,
+		MaxCaptures:       *maxCaptures,
 		Hive:              hv,
 		Provider:          strings.TrimSpace(*provider),
 		EstRequestCostUSD: *estCost,

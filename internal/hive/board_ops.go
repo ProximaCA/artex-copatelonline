@@ -55,6 +55,7 @@ type BoardInput struct {
 	DurationSec   float64         `json:"duration_sec,omitempty"`
 	EVUSD         float64         `json:"ev_usd,omitempty"`
 	LeaseMinutes  int             `json:"lease_minutes,omitempty"`
+	StrictRole    bool            `json:"strict_role,omitempty"`
 	FenceEpoch    uint64          `json:"fence_epoch,omitempty"`
 	RestoreToken  string          `json:"restore_token,omitempty"`
 	ExplorationID string          `json:"exploration_id,omitempty"`
@@ -156,6 +157,7 @@ type BoardResult struct {
 	Action              string        `json:"action"`
 	ProjectSlug         string        `json:"project_slug"`
 	Task                *SwarmTask    `json:"task,omitempty"`
+	ClaimStatus         string        `json:"claim_status,omitempty"`
 	Message             *SwarmMessage `json:"message,omitempty"`
 	SyncedTasks         int           `json:"synced_tasks,omitempty"`
 	NextRecommendedTask *SwarmTask    `json:"next_recommended_task,omitempty"`
@@ -180,9 +182,8 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 			return BoardResult{}, err
 		}
 		var nextTask *SwarmTask
-		if cands := claimableTasksSorted(board.Tasks, normalizeRole(in.Role), time.Now().UTC()); len(cands) > 0 {
-			cp := cloneSwarmTask(cands[0])
-			nextTask = &cp
+		if best, ok := bestClaimableTask(board.Tasks, normalizeRole(in.Role), in.StrictRole, time.Now().UTC()); ok {
+			nextTask = &best
 		}
 		return BoardResult{
 			Action:              "status",
@@ -296,6 +297,11 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 			s.boardMu.Unlock()
 			return BoardResult{}, errors.New("agent_id is required to claim a swarm task")
 		}
+		if in.StrictRole && role == "" && strings.TrimSpace(in.TaskID) == "" {
+			rollback()
+			s.boardMu.Unlock()
+			return BoardResult{}, errors.New("valid role is required when strict_role is true")
+		}
 		leaseTTL, leaseErr := resolveLeaseTTL(in.LeaseMinutes)
 		if leaseErr != nil {
 			rollback()
@@ -311,13 +317,14 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		}
 		leaseUntil := now.Add(leaseTTL).Format(time.RFC3339)
 
-		idx, claimErr := selectTaskForClaim(board.Tasks, strings.TrimSpace(in.TaskID), agentID, role, now, allowTakeover)
+		idx, claimErr := selectTaskForClaim(board.Tasks, strings.TrimSpace(in.TaskID), agentID, role, in.StrictRole, now, allowTakeover)
 		if claimErr != nil {
 			rollback()
 			s.boardMu.Unlock()
 			return BoardResult{}, claimErr
 		}
 		if idx < 0 {
+			res.ClaimStatus = "no_claimable_tasks"
 			if dirty {
 				board.UpdatedUTC = nowUTC
 				recomputeBoardStats(board)
@@ -336,6 +343,7 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 			}
 			return res, nil
 		}
+		res.ClaimStatus = "claimed"
 		t := &board.Tasks[idx]
 		prevOwner := t.OwnerAgentID
 		wasExpiredReclaim := t.Column == "in_progress" && prevOwner != "" && !strings.EqualFold(prevOwner, agentID) && leaseExpired(t.LeaseUntilUTC, now)
@@ -788,7 +796,7 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		rollback()
 	}
 
-	if best, ok := bestClaimableTask(board.Tasks, role, now); ok {
+	if best, ok := bestClaimableTask(board.Tasks, role, in.StrictRole, now); ok {
 		res.NextRecommendedTask = &best
 	}
 	res.Board = cloneSwarmBoard(board)

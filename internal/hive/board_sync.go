@@ -323,7 +323,7 @@ func appendBoardMessage(board *SwarmBoard, msg SwarmMessage) SwarmMessage {
 	return msg
 }
 
-func selectTaskForClaim(tasks []SwarmTask, requestedID, agentID, preferredRole string, now time.Time, allowTakeover bool) (int, error) {
+func selectTaskForClaim(tasks []SwarmTask, requestedID, agentID, preferredRole string, strictRole bool, now time.Time, allowTakeover bool) (int, error) {
 	if requestedID != "" {
 		idx := findTaskIndex(tasks, requestedID)
 		if idx < 0 {
@@ -337,7 +337,7 @@ func selectTaskForClaim(tasks []SwarmTask, requestedID, agentID, preferredRole s
 			return -1, &TaskClaimConflictError{
 				TaskID:       t.ID,
 				OwnerAgentID: t.OwnerAgentID,
-				NextTaskID:   nextClaimableTaskID(tasks, t.ID, preferredRole, now),
+				NextTaskID:   nextClaimableTaskID(tasks, t.ID, preferredRole, strictRole, now),
 			}
 		}
 		return idx, nil
@@ -349,9 +349,12 @@ func selectTaskForClaim(tasks []SwarmTask, requestedID, agentID, preferredRole s
 		if !isTaskClaimable(t, now) {
 			continue
 		}
+		if strictRole && preferredRole != "" && !strings.EqualFold(t.Role, preferredRole) {
+			continue
+		}
 		rank := priorityRank(t.Priority) * 10
 		if preferredRole != "" && !strings.EqualFold(t.Role, preferredRole) {
-			rank += 5
+			rank += 50
 		}
 		if t.Column == "in_progress" {
 			// Reclaiming an expired lease gets slight preference so stalled work finishes.
@@ -375,8 +378,8 @@ func isTaskClaimable(t SwarmTask, now time.Time) bool {
 	return t.Column == "in_progress" && (t.OwnerAgentID == "" || leaseExpired(t.LeaseUntilUTC, now))
 }
 
-func bestClaimableTask(tasks []SwarmTask, preferredRole string, now time.Time) (SwarmTask, bool) {
-	idx, err := selectTaskForClaim(tasks, "", "", preferredRole, now, false)
+func bestClaimableTask(tasks []SwarmTask, preferredRole string, strictRole bool, now time.Time) (SwarmTask, bool) {
+	idx, err := selectTaskForClaim(tasks, "", "", preferredRole, strictRole, now, false)
 	if err != nil || idx < 0 {
 		return SwarmTask{}, false
 	}
@@ -395,10 +398,10 @@ func claimableTasksSorted(tasks []SwarmTask, preferredRole string, now time.Time
 		rj := priorityRank(out[j].Priority) * 10
 		if preferredRole != "" {
 			if !strings.EqualFold(out[i].Role, preferredRole) {
-				ri += 5
+				ri += 50
 			}
 			if !strings.EqualFold(out[j].Role, preferredRole) {
-				rj += 5
+				rj += 50
 			}
 		}
 		if ri != rj {
@@ -409,11 +412,15 @@ func claimableTasksSorted(tasks []SwarmTask, preferredRole string, now time.Time
 	return out
 }
 
-func nextClaimableTaskID(tasks []SwarmTask, excludeID, preferredRole string, now time.Time) string {
+func nextClaimableTaskID(tasks []SwarmTask, excludeID, preferredRole string, strictRole bool, now time.Time) string {
 	for _, t := range claimableTasksSorted(tasks, preferredRole, now) {
-		if !strings.EqualFold(t.ID, excludeID) {
-			return t.ID
+		if strings.EqualFold(t.ID, excludeID) {
+			continue
 		}
+		if strictRole && preferredRole != "" && !strings.EqualFold(t.Role, preferredRole) {
+			continue
+		}
+		return t.ID
 	}
 	return ""
 }
@@ -727,7 +734,7 @@ func checkActiveLeaseOwnership(tasks []SwarmTask, t SwarmTask, agentID, role str
 		return &TaskClaimConflictError{
 			TaskID:       t.ID,
 			OwnerAgentID: t.OwnerAgentID,
-			NextTaskID:   nextClaimableTaskID(tasks, t.ID, role, now),
+			NextTaskID:   nextClaimableTaskID(tasks, t.ID, role, false, now),
 		}
 	}
 	return nil

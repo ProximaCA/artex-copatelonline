@@ -1,6 +1,6 @@
 ---
 name: copatel-matrix-guard
-description: Autonomous 3D Vulnerability Matrix, Empirical-Bayes Bandit EV-Engine, Smith-Kadane Causal Kill-Chain Hypergraph, Wire-Attested Merkle Proof Vault, Task-Body Resume Kanban, Provider $/hr Stop-Cock, and Copatel Mesh v2 protocol (MCP + CLI, v3.1.0).
+description: Autonomous 3D Vulnerability Matrix, Empirical-Bayes Bandit EV-Engine, Smith-Kadane Causal Kill-Chain Hypergraph, Wire-Attested Merkle Proof Vault, Task-Body Resume Kanban, Provider $/hr Stop-Cock, and Copatel Mesh v2 protocol (MCP + CLI, v3.1.1).
 ---
 
 # Copatel MatrixGuard Protocol

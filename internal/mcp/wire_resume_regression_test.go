@@ -200,6 +200,28 @@ func TestWireProxyEndToEndValidateAndHeaderHygiene(t *testing.T) {
 		t.Fatalf("expected inline forged baseline without baseline_capture_id to be rejected")
 	}
 
+	// 3b. CR-01: inline second_control_body / second_control and self-replayed second_control_capture_id MUST be rejected in wire-attested mode.
+	forgedSecond, _ := json.Marshal(map[string]any{
+		"capture_id":          expCapID,
+		"baseline_capture_id": baseCapID,
+		"second_control_body": `{"id":1}`,
+		"proxy_url":           proxyURL,
+		"proxy_token":         "wire-tok-test",
+	})
+	if res := srv.executeTool(context.Background(), "copatel_validate", forgedSecond, nil); !res.IsError {
+		t.Fatalf("expected inline second_control_body rejected in wire-attested mode")
+	}
+	replaySecond, _ := json.Marshal(map[string]any{
+		"capture_id":                expCapID,
+		"baseline_capture_id":       baseCapID,
+		"second_control_capture_id": baseCapID,
+		"proxy_url":                 proxyURL,
+		"proxy_token":               "wire-tok-test",
+	})
+	if res := srv.executeTool(context.Background(), "copatel_validate", replaySecond, nil); !res.IsError {
+		t.Fatalf("expected duplicate second_control_capture_id == baseline_capture_id rejected")
+	}
+
 	// 4. Token pinning: when COPATEL_PROXY_URL is pinned, caller proxy_url override MUST be rejected.
 	t.Setenv("COPATEL_PROXY_URL", proxyURL)
 	t.Setenv("COPATEL_PROXY_TOKEN", "wire-tok-test")
@@ -341,5 +363,184 @@ func TestLiveGeminiFrictionRegressions(t *testing.T) {
 	})
 	if doneRes := srv.executeTool(context.Background(), "copatel_swarm_board", doneArgs, nil); doneRes.IsError {
 		t.Fatalf("worker-2 complete after takeover failed: %+v", doneRes)
+	}
+
+	// 5. 5v5 Swarm regressions:
+	// (a) category="dead_end" / resolution="ruled_out" / wildcard "*" must spawn ZERO findings or leads.
+	deadRes := srv.executeTool(context.Background(), "copatel_memory_record", json.RawMessage(`{"project":"reg-live","endpoint":"/svc-ops/v1/*","category":"dead_end","resolution":"ruled_out","summary":"clean ops service"}`), nil)
+	var deadOut hive.RecordResult
+	bDead, _ := json.Marshal(deadRes.StructuredContent)
+	_ = json.Unmarshal(bDead, &deadOut)
+	if deadOut.FindingCreated || len(deadOut.NewLeads) != 0 {
+		t.Fatalf("dead_end/ruled_out/wildcard must not spawn findings or leads, got %+v", deadOut)
+	}
+
+	// (b) Role affinity on claim: P1 exact role (forager) must beat P0 mismatched role (alchemist).
+	srv.executeTool(context.Background(), "copatel_swarm_board", json.RawMessage(`{"project":"reg-role","action":"add","title":"Orders chain","priority":"P0","role":"alchemist"}`), nil)
+	srv.executeTool(context.Background(), "copatel_swarm_board", json.RawMessage(`{"project":"reg-role","action":"add","title":"Billing audit","priority":"P1","role":"forager"}`), nil)
+	fClaim := srv.executeTool(context.Background(), "copatel_swarm_board", json.RawMessage(`{"project":"reg-role","action":"claim","agent_id":"forager-1","role":"forager"}`), nil)
+	var fClaimOut hive.BoardResult
+	bFC, _ := json.Marshal(fClaim.StructuredContent)
+	_ = json.Unmarshal(bFC, &fClaimOut)
+	if fClaimOut.Task == nil || fClaimOut.Task.Role != hive.RoleForager {
+		t.Fatalf("expected forager claim to prefer exact role match P1 over P0 alchemist, got %+v", fClaimOut.Task)
+	}
+
+	// (c) copatel_finish_check must block premature stop while active Kanban tasks remain open!
+	fcOpen := srv.executeTool(context.Background(), "copatel_finish_check", json.RawMessage(`{"project":"reg-role"}`), nil)
+	var fcVerdict hive.FinishVerdict
+	bFCO, _ := json.Marshal(fcOpen.StructuredContent)
+	_ = json.Unmarshal(bFCO, &fcVerdict)
+	if fcVerdict.CanStop {
+		t.Fatalf("expected finish_check to block stop while active Kanban tasks remain open, got %+v", fcVerdict)
+	}
+}
+
+func TestV311ScaleOptimizations(t *testing.T) {
+	hv, err := hive.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("hive.NewStore: %v", err)
+	}
+	srv := New(Config{Hive: hv, Registry: validator.NewRegistry()})
+
+	// 1. strict_role + claim_status + board mutation compaction (include_board default false on mutations, true on status).
+	addRes := srv.executeTool(context.Background(), "copatel_swarm_board", json.RawMessage(`{"project":"scale-opt","action":"add","title":"Alchemist only","priority":"P0","role":"alchemist"}`), nil)
+	if addRes.IsError {
+		t.Fatalf("add failed: %+v", addRes)
+	}
+	var addOut hive.BoardResult
+	bAdd, _ := json.Marshal(addRes.StructuredContent)
+	_ = json.Unmarshal(bAdd, &addOut)
+	if len(addOut.Board.Tasks) != 0 || addOut.Board.Stats.TodoCount != 1 || addOut.Task == nil {
+		t.Fatalf("expected compact mutation response (tasks=[], stats.todo_count=1, task present), got %+v", addOut)
+	}
+	// strict_role=true forager must NOT cross-claim alchemist task and must receive explicit claim_status=no_claimable_tasks.
+	strictClaim := srv.executeTool(context.Background(), "copatel_swarm_board", json.RawMessage(`{"project":"scale-opt","action":"claim","agent_id":"forager-1","role":"forager","strict_role":true}`), nil)
+	var strictOut hive.BoardResult
+	bSC, _ := json.Marshal(strictClaim.StructuredContent)
+	_ = json.Unmarshal(bSC, &strictOut)
+	if strictOut.Task != nil || strictOut.ClaimStatus != "no_claimable_tasks" || strictOut.SessionResume != nil {
+		t.Fatalf("expected strict_role empty claim with claim_status=no_claimable_tasks and no spurious checkpoint refresh, got %+v", strictOut)
+	}
+	// WR-05: strict_role=true with empty/invalid role must fail closed.
+	if badRole := srv.executeTool(context.Background(), "copatel_swarm_board", json.RawMessage(`{"project":"scale-opt","action":"claim","agent_id":"forager-1","role":"typo_role","strict_role":true}`), nil); !badRole.IsError {
+		t.Fatalf("expected strict_role=true with invalid role to fail closed")
+	}
+	// Matching alchemist claim must succeed with claim_status=claimed and include_board=true returns full tasks.
+	alchClaim := srv.executeTool(context.Background(), "copatel_swarm_board", json.RawMessage(`{"project":"scale-opt","action":"claim","agent_id":"alch-1","role":"alchemist","strict_role":true,"include_board":true}`), nil)
+	var alchOut hive.BoardResult
+	bAC, _ := json.Marshal(alchClaim.StructuredContent)
+	_ = json.Unmarshal(bAC, &alchOut)
+	if alchOut.Task == nil || alchOut.ClaimStatus != "claimed" || len(alchOut.Board.Tasks) != 1 {
+		t.Fatalf("expected claimed task + full board when include_board=true, got %+v", alchOut)
+	}
+
+	// 2. Context diet on copatel_project_context: filters resolved leads by default; include_resolved=true restores them.
+	_ = srv.executeTool(context.Background(), "copatel_project_context", json.RawMessage(`{"project":"scale-diet"}`), nil)
+	rec1 := srv.executeTool(context.Background(), "copatel_memory_record", json.RawMessage(`{"project":"scale-diet","endpoint":"/svc-01/v1/orders/101","severity":"high","category":"bola","summary":"cross-tenant order read"}`), nil)
+	var rec1Out hive.RecordResult
+	bR1, _ := json.Marshal(rec1.StructuredContent)
+	_ = json.Unmarshal(bR1, &rec1Out)
+	if len(rec1Out.NewLeads) == 0 {
+		t.Fatalf("expected derived sibling leads for /svc-01/v1/orders/101")
+	}
+	for _, ld := range rec1Out.NewLeads {
+		resArgs, _ := json.Marshal(map[string]any{"project": "scale-diet", "resolve_id": ld.ID, "resolution": "ruled_out"})
+		_ = srv.executeTool(context.Background(), "copatel_memory_record", resArgs, nil)
+	}
+	ctxDefault := srv.executeTool(context.Background(), "copatel_project_context", json.RawMessage(`{"project":"scale-diet"}`), nil)
+	var ctxDefMap struct {
+		Memory hive.ProjectMemory `json:"memory"`
+	}
+	bCD, _ := json.Marshal(ctxDefault.StructuredContent)
+	_ = json.Unmarshal(bCD, &ctxDefMap)
+	if len(ctxDefMap.Memory.OpenLeads) != 0 {
+		t.Fatalf("expected resolved open_leads filtered by default, got %d", len(ctxDefMap.Memory.OpenLeads))
+	}
+	ctxFull := srv.executeTool(context.Background(), "copatel_project_context", json.RawMessage(`{"project":"scale-diet","include_resolved":true}`), nil)
+	var ctxFullMap struct {
+		Memory hive.ProjectMemory `json:"memory"`
+	}
+	bCF, _ := json.Marshal(ctxFull.StructuredContent)
+	_ = json.Unmarshal(bCF, &ctxFullMap)
+	if len(ctxFullMap.Memory.OpenLeads) != len(rec1Out.NewLeads) {
+		t.Fatalf("expected include_resolved=true to return %d leads, got %d", len(rec1Out.NewLeads), len(ctxFullMap.Memory.OpenLeads))
+	}
+
+	// 3. Actionable 200-vs-200 BOLA hint + explicit project_slug telemetry tracking even when project initialized without target_url!
+	valMiss := srv.executeTool(context.Background(), "copatel_validate", json.RawMessage(`{
+		"project_slug": "scale-diet",
+		"target_url": "http://127.0.0.1:19999/svc-01/v1/orders/102",
+		"layer": "L1_WEB",
+		"method": "BOLA",
+		"status_code": 200,
+		"request_raw": "GET /svc-01/v1/orders/102 HTTP/1.1\r\nHost: 127.0.0.1:19999\r\nAuthorization: Bearer tok-a\r\n\r\n",
+		"response_body": "{\"id\":102,\"owner\":\"tenant-b\",\"email\":\"b@example.test\",\"total\":4200}",
+		"baseline": {"status_code": 200, "response_body": "{\"id\":101,\"owner\":\"tenant-a\",\"email\":\"a@example.test\",\"total\":1100}"}
+	}`), nil)
+	var vMiss validator.Verdict
+	bVM, _ := json.Marshal(valMiss.StructuredContent)
+	_ = json.Unmarshal(bVM, &vMiss)
+	if vMiss.Accepted || !strings.Contains(vMiss.Reason, "baseline.principal_id") {
+		t.Fatalf("expected actionable baseline.principal_id hint on 200-vs-200 BOLA, got %+v", vMiss)
+	}
+	valOK := srv.executeTool(context.Background(), "copatel_validate", json.RawMessage(`{
+		"project_slug": "scale-diet",
+		"target_url": "http://127.0.0.1:19999/svc-01/v1/orders/102",
+		"layer": "L1_WEB",
+		"method": "BOLA",
+		"status_code": 200,
+		"request_raw": "GET /svc-01/v1/orders/102 HTTP/1.1\r\nHost: 127.0.0.1:19999\r\nAuthorization: Bearer tok-a\r\n\r\n",
+		"response_body": "{\"id\":102,\"owner\":\"tenant-b\",\"email\":\"b@example.test\",\"total\":4200}",
+		"baseline": {"status_code": 200, "principal_id": "tenant-a", "response_body": "{\"id\":101,\"owner\":\"tenant-a\",\"email\":\"a@example.test\",\"total\":1100}"}
+	}`), nil)
+	var vOK validator.Verdict
+	bVO, _ := json.Marshal(valOK.StructuredContent)
+	_ = json.Unmarshal(bVO, &vOK)
+	if !vOK.Accepted {
+		t.Fatalf("expected 200-vs-200 BOLA accepted with baseline.principal_id, got %+v", vOK)
+	}
+	pmTel, err := hv.LoadExisting("", "scale-diet")
+	if err != nil || pmTel.Telemetry == nil || pmTel.Telemetry.ProofAccepted != 1 || pmTel.Telemetry.ProofRejected != 1 || pmTel.Telemetry.ProofRejectReasons["missing_baseline_principal_id"] != 1 {
+		t.Fatalf("expected explicit-project telemetry (accepted=1 rejected=1 bucket=missing_baseline_principal_id), got %+v (err=%v)", pmTel.Telemetry, err)
+	}
+	// WR-02: endpoint + resolve_id=ruled_out must not increment LeadsVerified, and wildcard dead-end must not pollute KnownRoutes.
+	_ = srv.executeTool(context.Background(), "copatel_memory_record", json.RawMessage(`{"project":"scale-wr02","endpoint":"/svc-02/v1/items/10","severity":"high","category":"bola","summary":"item bola"}`), nil)
+	pmBefore, _ := hv.LoadExisting("", "scale-wr02")
+	if len(pmBefore.OpenLeads) == 0 {
+		t.Fatalf("expected leads on scale-wr02")
+	}
+	firstLead := pmBefore.OpenLeads[0]
+	ruleOutArgs, _ := json.Marshal(map[string]any{
+		"project":    "scale-wr02",
+		"endpoint":   firstLead.SuggestedPath,
+		"resolve_id": firstLead.ID,
+		"resolution": "ruled_out",
+	})
+	_ = srv.executeTool(context.Background(), "copatel_memory_record", ruleOutArgs, nil)
+	_ = srv.executeTool(context.Background(), "copatel_memory_record", json.RawMessage(`{"project":"scale-wr02","endpoint":"/svc-02/v1/*","category":"dead_end","resolution":"ruled_out","summary":"decoy"}`), nil)
+	pmAfter, _ := hv.LoadExisting("", "scale-wr02")
+	if pmAfter.Telemetry == nil || pmAfter.Telemetry.LeadsVerified != 0 || pmAfter.Telemetry.LeadsRuledOut != 1 {
+		t.Fatalf("WR-02 regression: expected LeadsVerified=0 LeadsRuledOut=1, got %+v", pmAfter.Telemetry)
+	}
+	for _, r := range pmAfter.KnownRoutes {
+		if strings.Contains(r, "*") {
+			t.Fatalf("WR-02 regression: wildcard dead-end polluted KnownRoutes: %v", pmAfter.KnownRoutes)
+		}
+	}
+	// WR-01: synced Kanban task linked to an already-resolved lead must not block EvaluateFinishGate.
+	_ = srv.executeTool(context.Background(), "copatel_swarm_board", json.RawMessage(`{"project":"scale-wr02","action":"sync"}`), nil)
+	for _, ld := range pmAfter.OpenLeads {
+		if ld.Status == "pending" {
+			ra, _ := json.Marshal(map[string]any{"project": "scale-wr02", "resolve_id": ld.ID, "resolution": "ruled_out"})
+			_ = srv.executeTool(context.Background(), "copatel_memory_record", ra, nil)
+		}
+	}
+	fcWR01 := srv.executeTool(context.Background(), "copatel_finish_check", json.RawMessage(`{"project":"scale-wr02"}`), nil)
+	var fcWR01Out hive.FinishVerdict
+	bW1, _ := json.Marshal(fcWR01.StructuredContent)
+	_ = json.Unmarshal(bW1, &fcWR01Out)
+	if !fcWR01Out.CanStop {
+		t.Fatalf("WR-01 regression: expected finish_check CanStop=true when linked Kanban leads are already resolved in memory, got %+v", fcWR01Out)
 	}
 }

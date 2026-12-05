@@ -7,7 +7,7 @@
  ╚═════╝ ╚═════╝ ╚═╝     ╚═╝  ╚═╝   ╚═╝   ╚══════╝╚══════╝
 ```
 
-# artex-copatelonline (`v3.1.0`)
+# artex-copatelonline (`v3.1.1`)
 
 **Mathematically governed autonomous security swarm orchestrator — Empirical-Bayes Bandit EV-Engine, Smith–Kadane Causal Kill-Chain Hypergraph, Wire-Attested Ed25519 Merkle Proof Vault, Task-Body Session Resumption, Per-Role Model Config & Provider `$/hour` Stop-Cock, Zero-Dep HTTP/2 + SSE + CRDT Mesh, and Flight-Recorder `/swarm` v3.1 Cinema in a single pure Go 1.26 static binary (`0` external dependencies, strictly `16` MCP tools).**
 
@@ -46,6 +46,12 @@ copatel arena --compare --seed 42 --serve-swarm --open
 ```
 
 ---
+
+## What's New in v3.1.1 (Scale & Swarm Optimizations, Still `0` External Deps, Strictly `16` MCP Tools)
+
+- **Large-Scale MCP Context Diet:** `copatel_project_context` and `copatel_session_restore` filter resolved leads/chains by default (`include_resolved: true` restores full history); `copatel_swarm_board` mutations return `task` + compact stats + last `5` messages (`include_board: true` returns full `board.tasks`); `copatel proxy --max-captures` (up to `8192`) prevents LRU capture eviction across 100+ concurrent workers.
+- **Strict Role Claims & Finish-Gate Accuracy:** `copatel_swarm_board(action="claim", strict_role=true)` enforces exact-role claims (failing closed on invalid/empty role) with explicit `claim_status` (`"claimed"` | `"no_claimable_tasks"`) and zero spurious checkpoint writes on empty polls; `copatel_finish_check` blocks premature stop on active Kanban tasks while ignoring stale tasks whose linked lead/chain is already resolved.
+- **Wire-Attested Second Control & Telemetry Precision:** `second_control_capture_id` (plus Mesh coordinator forwarding and strict anti-replay/anti-inline enforcement) seals dynamic-JSON 200-vs-200 BOLA proofs directly from `copatel proxy`; 200-vs-200 BOLA without `baseline.principal_id` returns an actionable diagnostic; explicit `project_slug` proof verdicts eliminate `memory.telemetry.proof_accepted` / `leads_verified` drift.
 
 ## What's New in v3.1.0 (Still `0` External Deps, Strictly `16` MCP Tools)
 
@@ -86,7 +92,7 @@ Drop into any OSS security workflow or bounty intake pipeline to reject hallucin
 
 ```yaml
 - name: Verify cpr1/cpr2 Exploit Proof Bundle
-  uses: ProximaCA/artex-copatelonline@v3.1.0
+  uses: ProximaCA/artex-copatelonline@v3.1.1
   with:
     bundle: proofs/finding-bundle.json
     require-wire-attested: 'true'   # optional: enforce copatel proxy wire capture
@@ -97,14 +103,14 @@ Drop into any OSS security workflow or bounty intake pipeline to reject hallucin
 
 ## For Autonomous AI Agents — Direct Navigation
 
-> **AI Agents (Claude Code, Codex, Cursor, Antigravity, Windsurf, Cline):** tool count remains strictly **`16`** (`14,133 B` compact `tools/list`, `copatel-protocol/3.0`, 100% backward-compatible with `v1.0` & `v2.0`).
+> **AI Agents (Claude Code, Codex, Cursor, Antigravity, Windsurf, Cline):** tool count remains strictly **`16`** (`14,534 B` compact `tools/list`, `copatel-protocol/3.0`, 100% backward-compatible with `v1.0` & `v2.0`).
 
 | Resource for Agents | GitHub View | Raw Fetch URL (`curl -fsSL`) |
 |---|---|---|
 | **1. Agent Lego Setup Guide (`AGENTS.md`)** | [AGENTS.md](https://github.com/ProximaCA/artex-copatelonline/blob/main/AGENTS.md) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/AGENTS.md` |
 | **2. Autonomous MatrixGuard Skill (`SKILL.md`)** | [internal/server/skill.md](https://github.com/ProximaCA/artex-copatelonline/blob/main/internal/server/skill.md) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/internal/server/skill.md` |
 | **3. Drop-in MCP Manifest (`.mcp.json`)** | [.mcp.json](https://github.com/ProximaCA/artex-copatelonline/blob/main/.mcp.json) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/.mcp.json` |
-| **4. Prebuilt Static Binaries (`v3.1.0`)** | [Releases (`darwin`/`linux`/`windows`)](https://github.com/ProximaCA/artex-copatelonline/releases/latest) | `go install github.com/ProximaCA/artex-copatelonline/cmd/copatel@latest` |
+| **4. Prebuilt Static Binaries (`v3.1.1`)** | [Releases (`darwin`/`linux`/`windows`)](https://github.com/ProximaCA/artex-copatelonline/releases/latest) | `go install github.com/ProximaCA/artex-copatelonline/cmd/copatel@latest` |
 | **5. Open Protocol & Conformance (`v1.0` / `v2.0` / `v3.0`)** | [spec/copatel-protocol.v3.json](https://github.com/ProximaCA/artex-copatelonline/blob/main/spec/copatel-protocol.v3.json) · [spec/vectors.v3.json](https://github.com/ProximaCA/artex-copatelonline/blob/main/spec/vectors.v3.json) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/spec/vectors.v3.json` |
 | **6. Empirical Simulation & Datasets** | [ProximaCA/cyber-matrix-bench](https://github.com/ProximaCA/cyber-matrix-bench) | `https://raw.githubusercontent.com/ProximaCA/cyber-matrix-bench/main/results/swarm_1000_study.json` |
 

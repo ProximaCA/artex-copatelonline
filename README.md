@@ -103,20 +103,20 @@ copatel skill --out ./skills/copatel-matrix-guard/SKILL.md
 |---|---:|---:|---:|---:|---:|---|---:|---:|---:|---|
 | `unquoted-swarm` | `$7.15` | `40.4%` | `0.0%` | `31` (`14`) | `45.2%` | `2 / 6` | `25.0%` | `$12,500` | `1,748.3x` | none |
 | `copatel-v2.9` | `$4.70` | `60.8%` | `52.0%` | `22` (`0`) | `0.0%` | `3 / 0` | `100.0%` | `$27,500` | `5,851.1x` | none |
-| **`copatel-v3.0`** | **`$2.36`** | **`80.3%`** | **`94.0%`** | **`10` (`0`)** | **`0.0%`** | **`3 / 0`** | **`100.0%`** | **`$27,500`** | **`11,652.5x`** (`6.67x` vs unquoted, `1.99x` vs `v2.9`) | **`6 VERIFIED` (`0.54–0.58 ms`)** |
+| **`copatel-v3.0`** | **`$2.36`** | **`80.3%`** | **`94.0%`** | **`10` (`0`)** | **`0.0%`** | **`3 / 0`** | **`100.0%`** | **`$27,500`** | **`11,652.5x`** (`6.67x` vs unquoted, `1.99x` vs `v2.9`) | **`6 VERIFIED` (`0.65–0.67 ms`)** |
 
 **2. 3-Way Release Evolution (`v2.2.2` vs. `v2.9.0` vs. `v3.0.0`, live stripped binaries on `darwin/arm64` Go `1.26.5` + `15` stdio MCP campaigns / `30` crash restarts):**
 
 | Metric | `v2.2.2` (First) | `v2.9.0` (Prev) | **`v3.0.0` (New)** | Improvement vs `v2.9.0` / `v2.2.2` |
 |---|---:|---:|---:|---|
-| Stripped Static Binary (`-s -w`, `0` deps) | `6.24 MiB` | `7.62 MiB` | **`8.40 MiB`** (`8,804,738 B`) | `+10.2%` (under `<10 MiB` target & `12 MiB` CI cap) |
+| Stripped Static Binary (`-s -w`, `0` deps) | `6.24 MiB` | `7.62 MiB` | **`8.49 MiB`** (`8,904,418 B`) | `+11.5%` (under `<10 MiB` target & `12 MiB` CI cap) |
 | Canonical MCP Tools (`tools/list`) | `6` | `16` | **`16`** | **`+0` schema tax** / `+10` |
-| Max Non-Test File LOC (`>=1000` count) | `865` (`0`) | `1,951` (`9`) | **`833` (`0`)** | **`-57.3%` max LOC · `-9` bloated files** |
+| Max Non-Test File LOC (`>=1000` count) | `865` (`0`) | `1,951` (`9`) | **`845` (`0`)** | **`-56.7%` max LOC · `-9` bloated files** |
 | Passing Go Test Packages | `7` | `9` | **`15`** (`v1.0` + `v2.0` conf.) | `+6` / `+8` |
 | Parallel Kanban Collisions (`60` claims) | `75.0%` (`45`) | `0.0%` (`0`) | **`0.0%` (`0`)** | parity / **`-75.0 pp`** |
 | Warm Crash Restores (`#26→#27→#28`) | `0 / 30` | `30 / 30` (`12.09%` saved) | **`30 / 30` (`12.09%` saved)** | parity / **`+30`** (`232,200` toks saved) |
 | Bandit Decisions · `cpr1` Proofs · Graph · Fence Guard | `0 · 0 · 0 · 0` | `0 · 0 · 0 · 0` | **`30/30 · 30/30 · 15/15 · 15/15`** | **All new in `v3.0.0`** |
-| Core Engine Speed (Apple M5, `go test -bench`) | — | — | **`567.9 µs`** `512×256` Graph · **`5.70 ms`** `100`-Receipt Ed25519+Merkle | `copatel verify-bundle` CLI: **`565 µs`** (`exit 0`), tamper **`32 µs`** (`exit 2`) |
+| Core Engine Speed (Apple M5, `go test -bench`) | — | — | **`455.1 µs`** `512×256` Graph · **`6.42 ms`** `100`-Receipt Ed25519+Merkle | `copatel verify-bundle` CLI: **`670 µs`** (`exit 0`), tamper **`31 µs`** (`exit 2`), chain **`348 µs`** (`exit 3`), pubkey **`6 µs`** (`exit 4`) |
 <!-- /V3_BENCHMARK_TABLE -->
 
 ### Historical Foundation (`cyber-matrix-bench`, `v2.2.2`–`v2.9.0` `[MEASURED]`)

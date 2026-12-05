@@ -2,8 +2,10 @@ package server
 
 import (
 	"errors"
+	"math"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/apperr"
 	"github.com/ProximaCA/artex-copatelonline/internal/hive"
@@ -239,4 +241,127 @@ func (e *Engine) handleSwarmProfilePost(w http.ResponseWriter, r *http.Request) 
 		"operator_name": strings.TrimSpace(in.OperatorName),
 	})
 	writeJSON(w, http.StatusOK, res)
+}
+
+var (
+	validConfigRoleKeys = map[string]struct{}{
+		"scout": {}, "forager": {}, "alchemist": {}, "critic": {},
+		"guard": {}, "wave1": {}, "wave2": {}, "default": {},
+	}
+	validConfigProviderKeys = map[string]struct{}{
+		"anthropic": {}, "openai": {}, "google": {}, "deepseek": {},
+		"xai": {}, "local": {}, "global": {},
+	}
+)
+
+func (e *Engine) handleSwarmConfigGet(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	if rejectQueryAuthToken(w, r) {
+		return
+	}
+	if !e.authorizedProjectAccess(r) {
+		writeDetailError(w, http.StatusUnauthorized, apperr.FromHTTPGuard(http.StatusUnauthorized, "admin token required (Authorization: Bearer)"))
+		return
+	}
+	cfg, err := e.hive.GetRuntimeConfig()
+	if err != nil {
+		writeDetailError(w, http.StatusInternalServerError, apperr.New(codeRuntimeConfigStorageError, err.Error(), "Inspect _global/swarm_config.json permissions and JSON syntax.", false))
+		return
+	}
+	spend := e.hive.ProviderSpendStatus(time.Now().UTC())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"config": cfg,
+		"spend":  spend,
+	})
+}
+
+func (e *Engine) handleSwarmConfigPut(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	if rejectQueryAuthToken(w, r) {
+		return
+	}
+	if !e.authorizedProjectAccess(r) {
+		writeDetailError(w, http.StatusUnauthorized, apperr.FromHTTPGuard(http.StatusUnauthorized, "admin token required (Authorization: Bearer)"))
+		return
+	}
+	if code, msg := e.checkJSONPostGuard(r); code != 0 {
+		writeDetailError(w, code, apperr.FromHTTPGuard(code, msg))
+		return
+	}
+
+	var envelope struct {
+		Config             *hive.RuntimeConfig `json:"config"`
+		RoleModels         map[string]string   `json:"role_models"`
+		ProviderHourlyCaps map[string]float64  `json:"provider_hourly_caps"`
+		EmergencyStop      *bool               `json:"emergency_stop"`
+	}
+	if err := decodeBoundedJSON(w, r, &envelope); err != nil {
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidJSON, "invalid JSON payload: "+err.Error(), "Send role_models, provider_hourly_caps, and emergency_stop.", false))
+		return
+	}
+
+	var in hive.RuntimeConfig
+	if envelope.Config != nil {
+		in = *envelope.Config
+	} else {
+		cur, curErr := e.hive.GetRuntimeConfig()
+		if curErr != nil {
+			writeDetailError(w, http.StatusInternalServerError, apperr.New(codeRuntimeConfigStorageError, curErr.Error(), "Inspect _global/swarm_config.json permissions and JSON syntax.", false))
+			return
+		}
+		if envelope.RoleModels != nil {
+			in.RoleModels = envelope.RoleModels
+		} else {
+			in.RoleModels = cur.RoleModels
+		}
+		if envelope.ProviderHourlyCaps != nil {
+			in.ProviderHourlyCaps = envelope.ProviderHourlyCaps
+		} else {
+			in.ProviderHourlyCaps = cur.ProviderHourlyCaps
+		}
+		if envelope.EmergencyStop != nil {
+			in.EmergencyStop = *envelope.EmergencyStop
+		} else {
+			in.EmergencyStop = cur.EmergencyStop
+		}
+	}
+	if err := validateRuntimeConfigInput(in); err != nil {
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "Use canonical role keys (scout, forager, alchemist, critic, guard, wave1, wave2, default) and non-negative provider caps.", false))
+		return
+	}
+
+	updated, err := e.hive.UpdateRuntimeConfig(in)
+	if err != nil {
+		writeDetailError(w, http.StatusInternalServerError, apperr.New(codeRuntimeConfigStorageError, err.Error(), "Check _global/swarm_config.json storage permissions.", false))
+		return
+	}
+	spend := e.hive.ProviderSpendStatus(time.Now().UTC())
+	payload := map[string]any{
+		"config": updated,
+		"spend":  spend,
+	}
+	e.publishSwarmEvent("config_updated", payload)
+	writeJSON(w, http.StatusOK, payload)
+}
+
+func validateRuntimeConfigInput(in hive.RuntimeConfig) error {
+	for rawKey, val := range in.RoleModels {
+		key := strings.ToLower(strings.TrimSpace(rawKey))
+		if _, ok := validConfigRoleKeys[key]; !ok {
+			return errors.New("unsupported role_models key: " + rawKey)
+		}
+		if len(strings.TrimSpace(val)) > 128 {
+			return errors.New("role model identifier exceeds 128 characters")
+		}
+	}
+	for rawProv, capUSD := range in.ProviderHourlyCaps {
+		prov := strings.ToLower(strings.TrimSpace(rawProv))
+		if _, ok := validConfigProviderKeys[prov]; !ok {
+			return errors.New("unsupported provider_hourly_caps key: " + rawProv)
+		}
+		if math.IsNaN(capUSD) || math.IsInf(capUSD, 0) || capUSD < 0 || capUSD > 1_000_000 {
+			return errors.New("provider_hourly_caps values must be finite numbers in [0, 1000000]")
+		}
+	}
+	return nil
 }

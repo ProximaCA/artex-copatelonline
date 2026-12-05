@@ -125,9 +125,11 @@
           : (ov.operator ? Number(ov.operator.total_cost_usd || 0) : 0);
         var budgetUSD = s0 && s0.plan && Number(s0.plan.total_budget_usd) > 0 ? Number(s0.plan.total_budget_usd) : 12;
         var prevLive = appState.snapshot && appState.snapshot.mode === 'live' ? appState.snapshot : null;
-        var existingProofs = prevLive && Array.isArray(prevLive.proofs) ? prevLive.proofs : [];
-        var existingGraph = prevLive && prevLive.graph ? prevLive.graph : { nodes: [], edges: [] };
-        var existingSpark = prevLive && Array.isArray(prevLive.sparkline) ? prevLive.sparkline.slice() : [{ cost: 0, ev: 0, lambda: 0 }];
+        var nextSlug = activeSlug || 'no-project';
+        var sameProject = Boolean(prevLive && prevLive.projectSlug === nextSlug);
+        var existingProofs = (sameProject && Array.isArray(prevLive.proofs)) ? prevLive.proofs : [];
+        var existingGraph = (sameProject && prevLive.graph) ? prevLive.graph : { nodes: [], edges: [] };
+        var existingSpark = (sameProject && Array.isArray(prevLive.sparkline)) ? prevLive.sparkline.slice() : [{ cost: 0, ev: 0, lambda: 0 }];
         var operatorEV = ov.operator && Number(ov.operator.total_ev_usd) > 0 ? Number(ov.operator.total_ev_usd) : 0;
         var verifiedEV = operatorEV > 0 ? operatorEV : sumAcceptedProofEV(existingProofs);
         var shadowPrice = s0 && Number(s0.shadow_price) > 0 ? Number(s0.shadow_price) : 0;
@@ -167,11 +169,12 @@
   function refreshProofs(slug) {
     if (!appState.token || !slug || slug === 'demo-arena' || slug === 'no-project') return Promise.resolve();
     return window.fetch('/api/v1/projects/' + encodeURIComponent(slug) + '/proofs', { headers: authHeaders() })
-      .then(function (resp) { return resp.ok ? resp.json() : null; })
+      .then(function (resp) { return resp.ok ? resp.json() : { receipts: [] }; })
       .then(function (data) {
-        if (!data || !Array.isArray(data.receipts) || !appState.snapshot) return;
-        appState.snapshot.proofs = data.receipts;
-        var proofEV = sumAcceptedProofEV(data.receipts);
+        if (!appState.snapshot || appState.mode !== 'live' || appState.snapshot.projectSlug !== slug) return;
+        var receipts = (data && Array.isArray(data.receipts)) ? data.receipts : [];
+        appState.snapshot.proofs = receipts;
+        var proofEV = sumAcceptedProofEV(receipts);
         if (proofEV > appState.snapshot.verifiedEV) appState.snapshot.verifiedEV = proofEV;
         if (!replayActive()) window.CopatelColony.renderDeck(appState.snapshot, appState.sseFrames);
       })
@@ -183,7 +186,7 @@
     return window.fetch('/api/v1/projects/' + encodeURIComponent(slug) + '/graph', { headers: authHeaders() })
       .then(function (resp) { return resp.ok ? resp.json() : null; })
       .then(function (data) {
-        if (!appState.snapshot || appState.mode !== 'live') return;
+        if (!appState.snapshot || appState.mode !== 'live' || appState.snapshot.projectSlug !== slug) return;
         var g = (data && data.snapshot) ? data.snapshot : { nodes: [], edges: [] };
         appState.snapshot.graph = g;
         if (data && data.summary && Number(data.summary.max_expected_impact_usd) >= 0) {
@@ -195,10 +198,13 @@
   }
 
   function applySSEDelta(evType, rawJSON) {
-    var payload = null;
+    var envelope = null;
     if (rawJSON) {
-      try { payload = JSON.parse(rawJSON); } catch (_) { payload = null; }
+      try { envelope = JSON.parse(rawJSON); } catch (_) { envelope = null; }
     }
+    var payload = (envelope && typeof envelope === 'object' && envelope.payload && typeof envelope.payload === 'object')
+      ? envelope.payload
+      : envelope;
     if (evType === 'config_updated' && payload && payload.config && window.CopatelControls) {
       window.CopatelControls.applyConfigState(payload.config, payload.spend);
       return;
@@ -216,7 +222,7 @@
       if (!found) tasks.push(t);
       snap.tasks = tasks;
       if (payload.project_slug) snap.projectSlug = payload.project_slug;
-      window.CopatelColony.renderDeck(snap, appState.sseFrames);
+      if (!replayActive()) window.CopatelColony.renderDeck(snap, appState.sseFrames);
       return;
     }
 
@@ -224,7 +230,7 @@
       var evAdd = Number(payload.expected_value_usd) || 0;
       if (payload.accepted && evAdd > 0) snap.verifiedEV = (Number(snap.verifiedEV) || 0) + evAdd;
       appendSparklinePoint(snap, snap.costUSD, snap.verifiedEV, snap.shadowPrice);
-      window.CopatelColony.renderDeck(snap, appState.sseFrames);
+      if (!replayActive()) window.CopatelColony.renderDeck(snap, appState.sseFrames);
       refreshProofs(payload.project_slug || appState.projectSlug);
       return;
     }
@@ -234,7 +240,7 @@
       snap.verifiedEV = payload.ev_usd;
       if (typeof payload.shadow_price === 'number') snap.shadowPrice = payload.shadow_price;
       appendSparklinePoint(snap, snap.costUSD, snap.verifiedEV, snap.shadowPrice);
-      window.CopatelColony.renderDeck(snap, appState.sseFrames);
+      if (!replayActive()) window.CopatelColony.renderDeck(snap, appState.sseFrames);
       return;
     }
 

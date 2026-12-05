@@ -14,6 +14,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -636,6 +637,17 @@ func normalizeVerdict(v VerdictInput) VerdictInput {
 		out.SignalsMatched = nil
 	}
 	return out
+}
+
+func isCanonicalVerdict(v VerdictInput, ruleset string) bool {
+	if ruleset != strings.TrimSpace(ruleset) {
+		return false
+	}
+	norm := normalizeVerdict(v)
+	return v.Reason == norm.Reason &&
+		v.ResolvedAssetTier == norm.ResolvedAssetTier &&
+		v.CriticalityConfidence == norm.CriticalityConfidence &&
+		slices.Equal(v.SignalsMatched, norm.SignalsMatched)
 }
 
 func computeReqHashFromChunks(chunks []EvidenceChunk) ([32]byte, error) {

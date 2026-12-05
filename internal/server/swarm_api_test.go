@@ -589,8 +589,16 @@ func TestMeshRoutesDisabledAndAttachedCoordinator(t *testing.T) {
 		t.Fatalf("mesh rpc stale complete expected 409 MESH_EPOCH_STALE, got %d %s", recStale.Code, recStale.Body.String())
 	}
 
-	// 2. Proof append -> list -> redacted export over mesh RPC.
-	recProofAppend := callRPC(`{"op":"proof.append","project":"mesh-proj","payload":{"append":{"evidence":{"target_url":"https://mesh.example/api","layer":"L2_BACKEND","method":"M1_AUTH","http_method":"GET","status_code":200,"request_raw":"GET /api HTTP/1.1\r\nAuthorization: Bearer TOPSECRET\r\n","response_body":"{\"leak\":true}"},"verdict":{"accepted":true,"resolved_asset_tier":"A2_MED","calibrated_loss_usd":5000,"expected_value_usd":5000,"goodhart_ratio":1.0}}}}`)
+	// 2. CR-06: Forged proof.append verdicts and invalid wire_witness are rejected with 400; valid verifiable evidence seals and redacts cleanly.
+	recForgedProof := callRPC(`{"op":"proof.append","project":"mesh-proj","payload":{"append":{"evidence":{"target_url":"https://mesh.example/api","layer":"L2_BACKEND","method":"M1_AUTH","http_method":"GET","status_code":200,"request_raw":"GET /api HTTP/1.1\r\n","response_body":"{\"leak\":true}"},"verdict":{"accepted":true,"resolved_asset_tier":"A2_MED","calibrated_loss_usd":5000,"expected_value_usd":5000,"goodhart_ratio":1.0}}}}`)
+	if recForgedProof.Code != http.StatusBadRequest || !strings.Contains(recForgedProof.Body.String(), "MESH_FORGED_VERDICT") {
+		t.Fatalf("CR-06: forged proof.append expected 400 MESH_FORGED_VERDICT, got %d: %s", recForgedProof.Code, recForgedProof.Body.String())
+	}
+	recBadWire := callRPC(`{"op":"proof.append","project":"mesh-proj","payload":{"append":{"evidence":{"target_url":"https://mesh.example/api","layer":"L2_BACKEND","method":"M1_KNOWN_SIG","http_method":"GET","status_code":200,"request_raw":"GET /api HTTP/1.1\r\n","response_body":"{\"AccessKeyId\":\"AKIAIOSFODNN7EXAMPLE\",\"SecretAccessKey\":\"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\"}"},"wire_witness":{"capture_source":"forged_agent","wire_req_sha256":"short"}}}}`)
+	if recBadWire.Code != http.StatusBadRequest || !strings.Contains(recBadWire.Body.String(), "MESH_INVALID_WIRE_WITNESS") {
+		t.Fatalf("CR-06: invalid wire_witness expected 400 MESH_INVALID_WIRE_WITNESS, got %d: %s", recBadWire.Code, recBadWire.Body.String())
+	}
+	recProofAppend := callRPC(`{"op":"proof.append","project":"mesh-proj","payload":{"append":{"evidence":{"target_url":"https://mesh.example/api","layer":"L2_BACKEND","method":"M1_KNOWN_SIG","http_method":"GET","status_code":200,"request_raw":"GET /api HTTP/1.1\r\nAuthorization: Bearer TOPSECRET\r\n","response_body":"{\"AccessKeyId\":\"AKIAIOSFODNN7EXAMPLE\",\"SecretAccessKey\":\"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY\"}"},"verdict":{"accepted":true}}}}`)
 	if recProofAppend.Code != http.StatusOK {
 		t.Fatalf("mesh rpc proof.append = %d: %s", recProofAppend.Code, recProofAppend.Body.String())
 	}
@@ -1244,9 +1252,25 @@ func TestV4SwarmConfigRoleModelsAndStopCockHTTP(t *testing.T) {
 		t.Fatalf("PUT /api/v1/swarm/config = %d: %s", recPut.Code, recPut.Body.String())
 	}
 
-	// 4. POST /api/v1/plan auto-applies stored RoleModels without clobbering caller override.
+	// 4. WR-03: Unauthenticated POST /api/v1/plan MUST NOT leak stored RoleModels; authenticated plan merges without clobbering caller overrides.
+	reqPlanUnauth := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/plan", strings.NewReader(`{"target_url":"https://cfg.example","budget_usd":12,"role_models":{"scout":"custom-scout"}}`))
+	reqPlanUnauth.Header.Set("Content-Type", "application/json")
+	recPlanUnauth := httptest.NewRecorder()
+	h.ServeHTTP(recPlanUnauth, reqPlanUnauth)
+	if recPlanUnauth.Code != http.StatusOK {
+		t.Fatalf("unauth POST /api/v1/plan = %d: %s", recPlanUnauth.Code, recPlanUnauth.Body.String())
+	}
+	var planUnauthEnv struct {
+		Plan planner.SwarmPlan `json:"plan"`
+	}
+	_ = json.Unmarshal(recPlanUnauth.Body.Bytes(), &planUnauthEnv)
+	if planUnauthEnv.Plan.RoleModels["alchemist"] != "" {
+		t.Fatalf("WR-03: unauthenticated POST /api/v1/plan leaked stored role_models: %+v", planUnauthEnv.Plan.RoleModels)
+	}
+
 	reqPlan := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/plan", strings.NewReader(`{"target_url":"https://cfg.example","budget_usd":12,"role_models":{"scout":"custom-scout"}}`))
 	reqPlan.Header.Set("Content-Type", "application/json")
+	reqPlan.Header.Set("Authorization", "Bearer v4-admin")
 	recPlan := httptest.NewRecorder()
 	h.ServeHTTP(recPlan, reqPlan)
 	if recPlan.Code != http.StatusOK {
@@ -1257,10 +1281,10 @@ func TestV4SwarmConfigRoleModelsAndStopCockHTTP(t *testing.T) {
 	}
 	_ = json.Unmarshal(recPlan.Body.Bytes(), &planEnv)
 	if planEnv.Plan.RoleModels["scout"] != "custom-scout" || planEnv.Plan.RoleModels["alchemist"] != "claude-sonnet-4" {
-		t.Fatalf("expected merged role_models on plan, got %+v", planEnv.Plan.RoleModels)
+		t.Fatalf("expected merged role_models on authenticated plan, got %+v", planEnv.Plan.RoleModels)
 	}
 
-	// 5. Launch session, then confirm unauthenticated /authorize MUST NOT record provider spend or exhaust caps.
+	// 5. CR-03: Unauthenticated /authorize MUST fail closed (401) when hourly caps are active AND never create _global/provider_budget.json.
 	reqLaunch := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/launch", strings.NewReader(`{"target_url":"https://cfg.example","project":"cfg-proj","budget_usd":20,"provider":"anthropic"}`))
 	reqLaunch.Header.Set("Content-Type", "application/json")
 	reqLaunch.Header.Set("Authorization", "Bearer v4-admin")
@@ -1277,14 +1301,14 @@ func TestV4SwarmConfigRoleModelsAndStopCockHTTP(t *testing.T) {
 	reqUnauthAuth.Header.Set("Content-Type", "application/json")
 	recUnauthAuth := httptest.NewRecorder()
 	h.ServeHTTP(recUnauthAuth, reqUnauthAuth)
-	if recUnauthAuth.Code != http.StatusOK {
-		t.Fatalf("unauthenticated authorize expected 200 without mutating global ledger, got %d %s", recUnauthAuth.Code, recUnauthAuth.Body.String())
+	if recUnauthAuth.Code != http.StatusUnauthorized {
+		t.Fatalf("CR-03: unauthenticated /authorize while hourly caps active expected 401, got %d %s", recUnauthAuth.Code, recUnauthAuth.Body.String())
 	}
 	if _, statErr := os.Stat(filepath.Join(dir, "_global", "provider_budget.json")); !os.IsNotExist(statErr) {
 		t.Fatalf("unauthenticated /authorize must not create _global/provider_budget.json on disk")
 	}
 
-	// 6. Authenticated authorize enforces 429 PROVIDER_HOURLY_BUDGET_EXCEEDED + Retry-After header.
+	// 6. Authenticated authorize enforces 429 PROVIDER_HOURLY_BUDGET_EXCEEDED + Retry-After header, and 100% cap blocks new /launch (CR-03).
 	authProbe := func(cost string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/sessions/"+launched.SessionID+"/authorize",
 			strings.NewReader(`{"wave":1,"method":"M1_KNOWN_SIG","provider":"anthropic","cost_usd":`+cost+`,"estimated_ev_usd":5000}`))
@@ -1301,10 +1325,21 @@ func TestV4SwarmConfigRoleModelsAndStopCockHTTP(t *testing.T) {
 	if rec429.Code != http.StatusTooManyRequests || !strings.Contains(rec429.Body.String(), codeProviderHourlyBudgetExceeded) || rec429.Header().Get("Retry-After") == "" {
 		t.Fatalf("second probe exceeding $1/hr cap expected 429 + Retry-After, got %d hdr=%q body=%s", rec429.Code, rec429.Header().Get("Retry-After"), rec429.Body.String())
 	}
+	if recExact := authProbe("0.40"); recExact.Code != http.StatusOK {
+		t.Fatalf("probe reaching exact $1.00/hr cap expected 200, got %d %s", recExact.Code, recExact.Body.String())
+	}
+	reqLaunchCap := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/launch", strings.NewReader(`{"target_url":"https://cfg.example","budget_usd":12,"provider":"anthropic"}`))
+	reqLaunchCap.Header.Set("Content-Type", "application/json")
+	reqLaunchCap.Header.Set("Authorization", "Bearer v4-admin")
+	recLaunchCap := httptest.NewRecorder()
+	h.ServeHTTP(recLaunchCap, reqLaunchCap)
+	if recLaunchCap.Code != http.StatusTooManyRequests || !strings.Contains(recLaunchCap.Body.String(), codeProviderHourlyBudgetExceeded) {
+		t.Fatalf("CR-03: launch at 100%% provider cap expected 429 PROVIDER_HOURLY_BUDGET_EXCEEDED, got %d %s", recLaunchCap.Code, recLaunchCap.Body.String())
+	}
 
-	// 6. Emergency stop immediately blocks both /authorize and /launch with 503 EMERGENCY_STOP_ACTIVE.
-	if recES := putConfig(`{"emergency_stop":true}`); recES.Code != http.StatusOK {
-		t.Fatalf("PUT emergency_stop=true = %d: %s", recES.Code, recES.Body.String())
+	// 7. Emergency stop toggle preserves existing RoleModels & ProviderHourlyCaps (WR-04) and blocks both /authorize and /launch with 503.
+	if recES := putConfig(`{"emergency_stop":true}`); recES.Code != http.StatusOK || !strings.Contains(recES.Body.String(), `"claude-sonnet-4"`) || !strings.Contains(recES.Body.String(), `"anthropic":1`) {
+		t.Fatalf("WR-04: PUT emergency_stop=true must preserve role_models and caps, got %d: %s", recES.Code, recES.Body.String())
 	}
 	if rec503Auth := authProbe("0.01"); rec503Auth.Code != http.StatusServiceUnavailable || !strings.Contains(rec503Auth.Body.String(), codeEmergencyStopActive) {
 		t.Fatalf("authorize under E-STOP expected 503 EMERGENCY_STOP_ACTIVE, got %d %s", rec503Auth.Code, rec503Auth.Body.String())
@@ -1552,6 +1587,23 @@ func TestV4SwarmCinemaStrictCSPAndControlsAsset(t *testing.T) {
 			if strings.Contains(body, banned) {
 				t.Fatalf("asset %s contains forbidden pattern %q", asset, banned)
 			}
+		}
+		if asset == "swarm-export.js" {
+			for _, want := range []string{"envelope.payload", "if (!replayActive())", "sameProject"} {
+				if !strings.Contains(body, want) {
+					t.Fatalf("CR-08/IN-02: swarm-export.js missing %q", want)
+				}
+			}
+		}
+		if asset == "swarm-controls.js" {
+			for _, want := range []string{"emergency_stop: estop", "savedRoles", "hasValidWireWitness"} {
+				if !strings.Contains(body, want) {
+					t.Fatalf("WR-04/WR-09: swarm-controls.js missing %q", want)
+				}
+			}
+		}
+		if asset == "swarm-colony.js" && !strings.Contains(body, "isValidProxyWireWitness") {
+			t.Fatalf("WR-09: swarm-colony.js missing isValidProxyWireWitness")
 		}
 	}
 }

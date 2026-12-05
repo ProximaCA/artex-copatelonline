@@ -11,6 +11,9 @@ import (
 	"time"
 )
 
+// ErrInvalidWitnessPayload indicates a submitted receipt or bundle failed cryptographic verification before witness co-signing.
+var ErrInvalidWitnessPayload = errors.New("invalid witness payload")
+
 // SyncRequest carries an authenticated mesh synchronization RPC payload from a worker node.
 type SyncRequest struct {
 	NodeID     string          `json:"node_id,omitempty"`
@@ -202,6 +205,10 @@ func (c *Coordinator) handleWitness(w http.ResponseWriter, r *http.Request) {
 
 	sig, err := witnessFn(r.Context(), nodeID, json.RawMessage(trimmed))
 	if err != nil {
+		if errors.Is(err, ErrInvalidWitnessPayload) {
+			writeMeshJSON(w, http.StatusBadRequest, apiError{Code: "MESH_INVALID_WITNESS", Error: err.Error()})
+			return
+		}
 		writeMeshJSON(w, http.StatusInternalServerError, apiError{Code: "MESH_WITNESS_SIGN_FAILED", Error: err.Error()})
 		return
 	}

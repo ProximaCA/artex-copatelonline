@@ -3,13 +3,17 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/apperr"
 	"github.com/ProximaCA/artex-copatelonline/internal/bridge"
 	"github.com/ProximaCA/artex-copatelonline/internal/hive"
+	"github.com/ProximaCA/artex-copatelonline/internal/mesh"
+	"github.com/ProximaCA/artex-copatelonline/internal/proof"
 	"github.com/ProximaCA/artex-copatelonline/internal/validator"
 )
 
@@ -269,5 +273,149 @@ func TestHTTPRestoreBridgedProfilesPersistedSpendRCIAndAuthOrdering(t *testing.T
 	recBadRestoreURL := postJSON(h1, "/api/v1/sessions/restore", `{"target_url":"javascript:alert(1)","exploration_id":"exp-http-wr","restore_token":"`+l1.RestoreToken+`"}`, true)
 	if recBadRestoreURL.Code != http.StatusBadRequest {
 		t.Fatalf("WR-06: invalid target_url on /api/v1/sessions/restore = %d, want 400", recBadRestoreURL.Code)
+	}
+}
+
+func TestDeepReview09ServerSecurityFixes(t *testing.T) {
+	store, err := hive.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	eng := NewWithOptions(Options{Version: "4.0.0-test", AdminToken: "rev09-admin", Hive: store})
+	defer eng.Close()
+	coord := mesh.NewCoordinator(mesh.CoordinatorConfig{JoinSecret: "rev09-join", Broker: eng.Broker()})
+	eng.AttachMeshCoordinator(coord)
+	h := eng.Handler()
+
+	// 1. WR-05: HTTP /api/v1/launch accepts repo:// in task_mode="improve"; task-only restore without project/target_url returns 400.
+	reqImp := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/launch", strings.NewReader(`{"target_url":"repo://artex-copatelonline","task_mode":"improve","budget_usd":10}`))
+	reqImp.Header.Set("Content-Type", "application/json")
+	reqImp.Header.Set("Authorization", "Bearer rev09-admin")
+	recImp := httptest.NewRecorder()
+	h.ServeHTTP(recImp, reqImp)
+	if recImp.Code != http.StatusCreated {
+		t.Fatalf("WR-05: /api/v1/launch repo:// in improve mode expected 201, got %d: %s", recImp.Code, recImp.Body.String())
+	}
+
+	reqTaskOnly := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/sessions/restore", strings.NewReader(`{"task_id":"TSK-1"}`))
+	reqTaskOnly.Header.Set("Content-Type", "application/json")
+	reqTaskOnly.Header.Set("Authorization", "Bearer rev09-admin")
+	recTaskOnly := httptest.NewRecorder()
+	h.ServeHTTP(recTaskOnly, reqTaskOnly)
+	if recTaskOnly.Code != http.StatusBadRequest || !strings.Contains(recTaskOnly.Body.String(), "project or target_url is required") {
+		t.Fatalf("WR-05: task-only restore without project/target_url expected 400, got %d: %s", recTaskOnly.Code, recTaskOnly.Body.String())
+	}
+
+	// Join mesh worker for CR-06 & WR-08 tests.
+	reqJoin := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/mesh/join", strings.NewReader(`{"node_id":"worker-rev09"}`))
+	reqJoin.Header.Set("Content-Type", "application/json")
+	reqJoin.Header.Set("Authorization", "Bearer rev09-join")
+	recJoin := httptest.NewRecorder()
+	h.ServeHTTP(recJoin, reqJoin)
+	var joinOut mesh.JoinResponse
+	_ = json.Unmarshal(recJoin.Body.Bytes(), &joinOut)
+
+	postWitness := func(body []byte) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/mesh/witness", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+joinOut.NodeToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 2. CR-06: /api/v1/mesh/witness rejects forged/tampered receipts & bundles with 400 and signs valid bundles.
+	if rec := postWitness([]byte(`{"receipt_hash":"deadbeef","chain_merkle_root":"cafebabe","seq":1}`)); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "MESH_INVALID_WITNESS") {
+		t.Fatalf("CR-06: forged witness receipt expected 400 MESH_INVALID_WITNESS, got %d: %s", rec.Code, rec.Body.String())
+	}
+	vault, err := store.OpenProofVault("wit-proj")
+	if err != nil {
+		t.Fatalf("OpenProofVault: %v", err)
+	}
+	goodHex := strings.Repeat("ab", 32)
+	goodHex2 := strings.Repeat("cd", 32)
+	rec1, err := vault.Append(proof.AppendInput{
+		Evidence:    proof.EvidenceInput{TargetURL: "https://wit.example/api", Layer: "L2_BACKEND", Method: "M1_KNOWN_SIG", HTTPMethod: "GET", StatusCode: 200, RequestRaw: "GET /api HTTP/1.1\r\n", ResponseBody: `{"ok":true}`},
+		Verdict:     proof.VerdictInput{Accepted: true, ResolvedAssetTier: "A2_MED", CalibratedLossUSD: 5000, ExpectedValueUSD: 5000, GoodhartRatio: 1.0},
+		WireWitness: &proof.WireWitness{CaptureSource: proof.CaptureSourceProxyWire, CaptureID: "cap-ok", WireReqSHA256: goodHex, WireRespSHA256: goodHex2},
+	})
+	if err != nil {
+		t.Fatalf("vault.Append #1: %v", err)
+	}
+	tampered := rec1
+	tampered.Verdict.ExpectedValueUSD = 999999
+	rawTampered, _ := json.Marshal(tampered)
+	if rec := postWitness(rawTampered); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "MESH_INVALID_WITNESS") {
+		t.Fatalf("CR-06: tampered receipt expected 400 MESH_INVALID_WITNESS, got %d: %s", rec.Code, rec.Body.String())
+	}
+	bundle, err := store.ExportProofBundle("wit-proj", false)
+	if err != nil {
+		t.Fatalf("ExportProofBundle: %v", err)
+	}
+	badBundle := bundle
+	badBundle.ChainMerkleRoot = strings.Repeat("00", 32)
+	rawBadBundle, _ := json.Marshal(map[string]any{"bundle": badBundle})
+	if rec := postWitness(rawBadBundle); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "MESH_INVALID_WITNESS") {
+		t.Fatalf("CR-06: tampered bundle expected 400 MESH_INVALID_WITNESS, got %d: %s", rec.Code, rec.Body.String())
+	}
+	rawGoodBundle, _ := json.Marshal(map[string]any{"bundle": bundle})
+	recGoodBundle := postWitness(rawGoodBundle)
+	if recGoodBundle.Code != http.StatusOK {
+		t.Fatalf("CR-06: valid bundle witness expected 200, got %d: %s", recGoodBundle.Code, recGoodBundle.Body.String())
+	}
+	var witResp mesh.WitnessSignResponse
+	_ = json.Unmarshal(recGoodBundle.Body.Bytes(), &witResp)
+	var bAtt proof.WitnessAttestation
+	if err := json.Unmarshal(witResp.Signature, &bAtt); err != nil || !proof.VerifyBundleWitness(bundle, bAtt) {
+		t.Fatalf("CR-06: valid bundle witness failed offline verify: err=%v att=%+v", err, bAtt)
+	}
+
+	// 3. WR-09: /timeline reports WireAttested=true ONLY for valid proxy_wire receipts with 64-hex digests.
+	if _, err := vault.Append(proof.AppendInput{
+		Evidence:    proof.EvidenceInput{TargetURL: "https://wit.example/fake", Layer: "L2_BACKEND", Method: "M1_KNOWN_SIG", HTTPMethod: "GET", StatusCode: 200, RequestRaw: "GET /fake HTTP/1.1\r\n", ResponseBody: `{"ok":true}`},
+		Verdict:     proof.VerdictInput{Accepted: true, ResolvedAssetTier: "A2_MED", CalibratedLossUSD: 2000, ExpectedValueUSD: 2000, GoodhartRatio: 1.0},
+		WireWitness: &proof.WireWitness{CaptureSource: "self_reported", CaptureID: "cap-bogus"},
+	}); err != nil {
+		t.Fatalf("vault.Append #2: %v", err)
+	}
+	reqTL := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/v1/projects/wit-proj/timeline", nil)
+	reqTL.Header.Set("Authorization", "Bearer rev09-admin")
+	recTL := httptest.NewRecorder()
+	h.ServeHTTP(recTL, reqTL)
+	if recTL.Code != http.StatusOK {
+		t.Fatalf("GET /timeline = %d: %s", recTL.Code, recTL.Body.String())
+	}
+	var tl ProjectTimeline
+	_ = json.Unmarshal(recTL.Body.Bytes(), &tl)
+	if tl.WireAttested != 1 {
+		t.Fatalf("WR-09: expected wire_attested_count=1 (ignoring bogus self_reported witness), got %d", tl.WireAttested)
+	}
+
+	// 4. WR-08: Bounded CRDT project FIFO and per-project entry cap.
+	callRPC := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/mesh/rpc", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+joinOut.NodeToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	for i := range maxCRDTProjects + 5 {
+		slug := fmt.Sprintf("crdt-p-%03d", i)
+		if rec := callRPC(fmt.Sprintf(`{"op":"crdt.merge","project":%q,"payload":{"project":%q,"tasks":{"T1":{"id":"T1","status":"done","fence_epoch":1}}}}`, slug, slug)); rec.Code != http.StatusOK {
+			t.Fatalf("crdt.merge %s = %d: %s", slug, rec.Code, rec.Body.String())
+		}
+	}
+	if got := eng.crdtStates.Len(); got != maxCRDTProjects {
+		t.Fatalf("WR-08: expected bounded CRDT FIFO len=%d, got %d", maxCRDTProjects, got)
+	}
+	oversized := make(map[string]mesh.CRDTTask, maxCRDTEntriesPerProject+1)
+	for i := range maxCRDTEntriesPerProject + 1 {
+		id := fmt.Sprintf("T-%04d", i)
+		oversized[id] = mesh.CRDTTask{ID: id, Status: "todo", FenceEpoch: 1}
+	}
+	rawOver, _ := json.Marshal(mesh.CRDTState{Project: "crdt-big", Tasks: oversized})
+	if recOver := callRPC(`{"op":"crdt.merge","project":"crdt-big","payload":` + string(rawOver) + `}`); recOver.Code != http.StatusBadRequest || !strings.Contains(recOver.Body.String(), "MESH_CRDT_LIMIT_EXCEEDED") {
+		t.Fatalf("WR-08: oversized CRDT payload expected 400 MESH_CRDT_LIMIT_EXCEEDED, got %d: %s", recOver.Code, recOver.Body.String())
 	}
 }

@@ -1684,3 +1684,187 @@ func TestV4WarmRestoreDedupRejectBucketsBrainstormAndRCIBundle(t *testing.T) {
 		t.Fatalf("expected word-boundary truncated RCI title, got %q", b.Title)
 	}
 }
+
+func TestDeepReviewCR02CR03CR04(t *testing.T) {
+	// CR-02: Concurrent -race stress mixing RecordProviderSpend, CheckProviderBudget, and ProviderSpendStatus.
+	raceDir := t.TempDir()
+	raceStore, err := NewStore(raceDir)
+	if err != nil {
+		t.Fatalf("NewStore race: %v", err)
+	}
+	defer func() { _ = raceStore.Close() }()
+	if _, err := raceStore.UpdateRuntimeConfig(RuntimeConfig{
+		ProviderHourlyCaps: map[string]float64{"anthropic": 500.0, "openai": 500.0, "global": 1000.0},
+	}); err != nil {
+		t.Fatalf("UpdateRuntimeConfig race: %v", err)
+	}
+	var wg sync.WaitGroup
+	now := time.Now().UTC()
+	for i := range 16 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for j := range 10 {
+				switch idx % 3 {
+				case 0:
+					_ = raceStore.RecordProviderSpend("anthropic", 0.05, now.Add(time.Duration(j)*time.Millisecond))
+				case 1:
+					_ = raceStore.CheckProviderBudget("anthropic", 0.10, now)
+				default:
+					_ = raceStore.ProviderSpendStatus(now)
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// CR-03: "global" stays distinct from "local" AND two sibling Stores stay coherent across disk writes.
+	sharedDir := t.TempDir()
+	storeA, err := NewStore(sharedDir)
+	if err != nil {
+		t.Fatalf("NewStore A: %v", err)
+	}
+	defer func() { _ = storeA.Close() }()
+	storeB, err := NewStore(sharedDir)
+	if err != nil {
+		t.Fatalf("NewStore B: %v", err)
+	}
+	defer func() { _ = storeB.Close() }()
+
+	// Warm storeB cache before storeA mutates disk.
+	if chk := storeB.CheckProviderBudget("global", 1.0, now); !chk.Allowed {
+		t.Fatalf("expected initial storeB check allowed, got %+v", chk)
+	}
+	if _, err := storeA.UpdateRuntimeConfig(RuntimeConfig{
+		ProviderHourlyCaps: map[string]float64{"local": 0.50, "global": 5.00},
+	}); err != nil {
+		t.Fatalf("storeA UpdateRuntimeConfig: %v", err)
+	}
+	// "global" call for $1.00 MUST NOT trip the $0.50 "local" cap!
+	if chk, err := storeB.CheckProviderBudgetErr("global", 1.00, now); err != nil || !chk.Allowed || chk.Provider != "global" {
+		t.Fatalf("expected global call allowed despite $0.50 local cap, got chk=%+v err=%v", chk, err)
+	}
+	// Explicit "local" call for $1.00 MUST trip the $0.50 "local" cap!
+	if chk, err := storeB.CheckProviderBudgetErr("local", 1.00, now); !errors.Is(err, ErrProviderHourlyBudgetExceeded) || chk.Provider != "local" {
+		t.Fatalf("expected local call denied by $0.50 local cap, got chk=%+v err=%v", chk, err)
+	}
+	// Sibling spend writes merge cleanly instead of clobbering each other.
+	if err := storeA.RecordProviderSpend("global", 2.00, now); err != nil {
+		t.Fatalf("storeA RecordProviderSpend: %v", err)
+	}
+	if err := storeB.RecordProviderSpend("anthropic", 2.50, now); err != nil {
+		t.Fatalf("storeB RecordProviderSpend: %v", err)
+	}
+	if chk, err := storeA.CheckProviderBudgetErr("global", 1.00, now); !errors.Is(err, ErrProviderHourlyBudgetExceeded) || chk.GlobalSpentUSD < 4.49 {
+		t.Fatalf("expected merged cross-process global spend $4.50 to reject +$1.00 under $5.00 cap, got chk=%+v err=%v", chk, err)
+	}
+	// storeA toggles EmergencyStop -> storeB observes immediately!
+	if _, err := storeA.UpdateRuntimeConfig(RuntimeConfig{EmergencyStop: true}); err != nil {
+		t.Fatalf("storeA enable emergency stop: %v", err)
+	}
+	if _, err := storeB.CheckProviderBudgetErr("global", 0.01, now); !errors.Is(err, ErrEmergencyStopActive) {
+		t.Fatalf("expected storeB to observe storeA EmergencyStop immediately, got %v", err)
+	}
+
+	// CR-04 (a): Concurrent brand-new board adds never lose tasks via out-of-order WAL enqueue.
+	walDir := t.TempDir()
+	walStore, err := NewStore(walDir)
+	if err != nil {
+		t.Fatalf("NewStore wal: %v", err)
+	}
+	var addWG sync.WaitGroup
+	for i := range 24 {
+		addWG.Add(1)
+		go func(idx int) {
+			defer addWG.Done()
+			_, _ = walStore.SwarmBoardOp(BoardInput{
+				Project: "order-proj", Action: "add",
+				Title: fmt.Sprintf("Task %02d", idx), Priority: "P1", Role: RoleScout,
+			})
+		}(i)
+	}
+	addWG.Wait()
+	_ = walStore.Close()
+	reloadedWAL, err := NewStore(walDir)
+	if err != nil {
+		t.Fatalf("reload walStore: %v", err)
+	}
+	defer func() { _ = reloadedWAL.Close() }()
+	stWAL, err := reloadedWAL.SwarmBoardStatus("", "order-proj")
+	if err != nil || len(stWAL.Tasks) != 24 {
+		t.Fatalf("expected all 24 concurrent tasks durable after WAL reload, got %d (err=%v)", len(stWAL.Tasks), err)
+	}
+
+	// CR-04 (b): claim after linked lead resolution persists synced done transition across reload!
+	syncDir := t.TempDir()
+	syncStore, err := NewStore(syncDir)
+	if err != nil {
+		t.Fatalf("NewStore sync: %v", err)
+	}
+	rec1, err := syncStore.Record(RecordInput{
+		TargetURL: "https://sync-done.example", Project: "sync-done",
+		Endpoint: "/api/v1/orders", Severity: "medium", Category: "idor_read", Summary: "order leak",
+	})
+	if err != nil || len(rec1.NewLeads) == 0 {
+		t.Fatalf("seed lead failed: %+v err=%v", rec1, err)
+	}
+	if _, err := syncStore.SwarmBoardOp(BoardInput{Project: "sync-done", Action: "sync"}); err != nil {
+		t.Fatalf("initial sync failed: %v", err)
+	}
+	if _, err := syncStore.SwarmBoardOp(BoardInput{Project: "sync-done", Action: "add", Title: "Extra task", Priority: "P0", Role: RoleGuard}); err != nil {
+		t.Fatalf("add extra task: %v", err)
+	}
+	leadID := rec1.NewLeads[0].ID
+	if _, err := syncStore.Record(RecordInput{Project: "sync-done", ResolveID: leadID, Resolution: "verified"}); err != nil {
+		t.Fatalf("resolve lead: %v", err)
+	}
+	if _, err := syncStore.SwarmBoardOp(BoardInput{Project: "sync-done", Action: "claim", AgentID: "guard-1", Role: RoleGuard}); err != nil {
+		t.Fatalf("claim with synced done transition: %v", err)
+	}
+	_ = syncStore.Close()
+	reSync, err := NewStore(syncDir)
+	if err != nil {
+		t.Fatalf("reload syncStore: %v", err)
+	}
+	defer func() { _ = reSync.Close() }()
+	reBoard, err := reSync.SwarmBoardStatus("", "sync-done")
+	if err != nil {
+		t.Fatalf("SwarmBoardStatus sync-done: %v", err)
+	}
+	foundDone := false
+	for _, tk := range reBoard.Tasks {
+		if strings.EqualFold(tk.LinkedItemID, leadID) && tk.Column == "done" {
+			foundDone = true
+		}
+	}
+	if !foundDone {
+		t.Fatalf("expected synced done transition for %s persisted across reload, got tasks=%+v", leadID, reBoard.Tasks)
+	}
+
+	// CR-04 (c): Symlinked WAL file rejected before os.Truncate during compaction without truncating target!
+	symDir := t.TempDir()
+	symStore, err := NewStore(symDir)
+	if err != nil {
+		t.Fatalf("NewStore sym: %v", err)
+	}
+	defer func() { _ = symStore.Close() }()
+	seedRes, err := symStore.SwarmBoardOp(BoardInput{Project: "sym-proj", Action: "add", Title: "seed", Priority: "P1"})
+	if err != nil {
+		t.Fatalf("seed sym-proj: %v", err)
+	}
+	victim := filepath.Join(t.TempDir(), "victim.txt")
+	if err := os.WriteFile(victim, []byte("precious-data"), 0o600); err != nil {
+		t.Fatalf("write victim: %v", err)
+	}
+	walPath := filepath.Join(symDir, seedRes.ProjectSlug, walFileName)
+	_ = os.Remove(walPath)
+	if err := os.Symlink(victim, walPath); err != nil {
+		t.Fatalf("symlink WAL: %v", err)
+	}
+	if cErr := symStore.boardWAL.compactSlug(seedRes.ProjectSlug, nil); !errors.Is(cErr, ErrBoardStorage) {
+		t.Fatalf("expected ErrBoardStorage on symlinked WAL compaction, got %v", cErr)
+	}
+	if raw, _ := os.ReadFile(victim); string(raw) != "precious-data" {
+		t.Fatalf("symlink target was truncated! got %q", string(raw))
+	}
+}

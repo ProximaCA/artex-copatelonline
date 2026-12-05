@@ -1,6 +1,7 @@
 package mesh
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -230,8 +231,62 @@ func (c *Coordinator) RevokeNode(nodeID, reason string) (RevocationEntry, error)
 	}
 	c.mu.Unlock()
 
+	c.cancelNodeSSEStreams(entry.NodeID)
 	c.broker.Publish("mesh", "node.revoked", entry)
 	return entry, nil
+}
+
+func (c *Coordinator) registerSSECancel(nodeID string, cancel context.CancelFunc) (uint64, bool) {
+	c.sseMu.Lock()
+	defer c.sseMu.Unlock()
+	if c.IsRevoked(nodeID) {
+		return 0, false
+	}
+	c.sseNextID++
+	id := c.sseNextID
+	if c.sseCancels == nil {
+		c.sseCancels = make(map[string]map[uint64]context.CancelFunc)
+	}
+	byNode := c.sseCancels[nodeID]
+	if byNode == nil {
+		byNode = make(map[uint64]context.CancelFunc)
+		c.sseCancels[nodeID] = byNode
+	}
+	byNode[id] = cancel
+	return id, true
+}
+
+func (c *Coordinator) unregisterSSECancel(nodeID string, id uint64) {
+	c.sseMu.Lock()
+	if byNode := c.sseCancels[nodeID]; byNode != nil {
+		delete(byNode, id)
+		if len(byNode) == 0 {
+			delete(c.sseCancels, nodeID)
+		}
+	}
+	c.sseMu.Unlock()
+}
+
+func (c *Coordinator) cancelNodeSSEStreams(nodeID string) {
+	c.sseMu.Lock()
+	byNode := c.sseCancels[nodeID]
+	delete(c.sseCancels, nodeID)
+	c.sseMu.Unlock()
+	for _, cancel := range byNode {
+		cancel()
+	}
+}
+
+func (c *Coordinator) cancelAllSSEStreams() {
+	c.sseMu.Lock()
+	all := c.sseCancels
+	c.sseCancels = make(map[string]map[uint64]context.CancelFunc)
+	c.sseMu.Unlock()
+	for _, byNode := range all {
+		for _, cancel := range byNode {
+			cancel()
+		}
+	}
 }
 
 // IsRevoked reports whether nodeID has been revoked on this Coordinator.

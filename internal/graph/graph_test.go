@@ -801,3 +801,90 @@ func TestCachedDenseGraphSyncsOnFuseObservationX05(t *testing.T) {
 		t.Fatalf("expected Propagate after FuseObservation to reflect updated posterior: r1=%.4f r2=%.4f", r1.Posteriors["b"], r2.Posteriors["b"])
 	}
 }
+
+func TestTarjanPruningPreservesUnprunedParentsAndDiamondsCR05(t *testing.T) {
+	// 1. 4-node counterexample: D1 -> A, F -> A, A -> T.
+	// Pruning D1 must NOT freeze A, so ComputeBanzhafCredit(T) and RankProbes(F) stay exact!
+	g1 := New()
+	mustAddNode(t, g1, Node{ID: "D1", Kind: KindDisclosure, LogOdds: -0.5})
+	mustAddNode(t, g1, Node{ID: "F", Kind: KindDisclosure, LogOdds: 0.0})
+	mustAddNode(t, g1, Node{ID: "A", Kind: KindAccess, LogOdds: -6.0})
+	mustAddNode(t, g1, Node{ID: "T", Kind: KindImpact, LogOdds: -6.0, ImpactUSD: 40_000})
+	mustAddEdge(t, g1, Hyperedge{ID: "e_d1_a", TailIDs: []string{"D1"}, HeadID: "A", Weight: 0.6, LeakProb: 0.0})
+	mustAddEdge(t, g1, Hyperedge{ID: "e_f_a", TailIDs: []string{"F"}, HeadID: "A", Weight: 0.8, LeakProb: 0.0})
+	mustAddEdge(t, g1, Hyperedge{ID: "e_a_t", TailIDs: []string{"A"}, HeadID: "T", Weight: 0.9, LeakProb: 0.0})
+
+	res1 := g1.Propagate()
+	pD1 := sigmoid(-0.5)
+	// Exact P(T=1 | F=1) vs P(T=1 | F=0) via closed-form enumeration over D1 in {0,1}:
+	evalTGivenF := func(fVal float64) float64 {
+		var acc float64
+		for _, d1 := range []float64{0, 1} {
+			wD1 := pD1
+			if d1 == 0 {
+				wD1 = 1 - pD1
+			}
+			pA := 1 - (1-0.6*d1)*(1-0.8*fVal)
+			pT := 0.9 * pA
+			acc += wD1 * pT
+		}
+		return acc
+	}
+	wantT1 := 0.5*evalTGivenF(0) + 0.5*evalTGivenF(1)
+	if math.Abs(res1.Posteriors["T"]-wantT1) > 1e-12 {
+		t.Fatalf("g1 P(T) mismatch: got %.12f want %.12f", res1.Posteriors["T"], wantT1)
+	}
+
+	credit := g1.ComputeBanzhafCredit("T")
+	if credit["F"] <= 0.1 {
+		t.Fatalf("CR-05 regression: ComputeBanzhafCredit severed F -> A -> T, got credit=%+v", credit)
+	}
+	scores := g1.RankProbes([]ProbeCandidate{{
+		NodeID:        "F",
+		TargetNodeID:  "T",
+		ProbeCostUSD:  0.10,
+		VerifyCostUSD: 0.50,
+	}}, 40_000.0)
+	if len(scores) != 1 || !scores[0].ShouldProbe || scores[0].PostPosCritProb-scores[0].PostNegCritProb <= 0.4 || scores[0].DeltaEVRiskUSD <= 100.0 {
+		t.Fatalf("CR-05 regression: RankProbes severed F -> A -> T, got %+v", scores)
+	}
+
+	// 2. 5-node diamond counterexample: D1 -> A, U -> A, U -> B, A -> T, B -> T.
+	// Pruning D1 must NOT freeze A so shared ancestor U stays in the exact cutset!
+	g2 := New()
+	mustAddNode(t, g2, Node{ID: "D1", Kind: KindDisclosure, LogOdds: -0.4})
+	mustAddNode(t, g2, Node{ID: "U", Kind: KindDisclosure, LogOdds: 0.2})
+	mustAddNode(t, g2, Node{ID: "A", Kind: KindAccess, LogOdds: -5.0})
+	mustAddNode(t, g2, Node{ID: "B", Kind: KindAccess, LogOdds: -5.0})
+	mustAddNode(t, g2, Node{ID: "T", Kind: KindImpact, LogOdds: -5.0, ImpactUSD: 50_000})
+	mustAddEdge(t, g2, Hyperedge{ID: "e_d1_a", TailIDs: []string{"D1"}, HeadID: "A", Weight: 0.5, LeakProb: 0.0})
+	mustAddEdge(t, g2, Hyperedge{ID: "e_u_a", TailIDs: []string{"U"}, HeadID: "A", Weight: 0.85, LeakProb: 0.0})
+	mustAddEdge(t, g2, Hyperedge{ID: "e_u_b", TailIDs: []string{"U"}, HeadID: "B", Weight: 0.85, LeakProb: 0.0})
+	mustAddEdge(t, g2, Hyperedge{ID: "e_a_t", TailIDs: []string{"A"}, HeadID: "T", Weight: 0.9, LeakProb: 0.0})
+	mustAddEdge(t, g2, Hyperedge{ID: "e_b_t", TailIDs: []string{"B"}, HeadID: "T", Weight: 0.9, LeakProb: 0.0})
+
+	res2 := g2.Propagate()
+	pU := sigmoid(0.2)
+	pD := sigmoid(-0.4)
+	wantT2 := 0.0
+	for _, uVal := range []float64{0, 1} {
+		wU := pU
+		if uVal == 0 {
+			wU = 1 - pU
+		}
+		for _, dVal := range []float64{0, 1} {
+			wD := pD
+			if dVal == 0 {
+				wD = 1 - pD
+			}
+			pA := 1 - (1-0.5*dVal)*(1-0.85*uVal)
+			pB := 0.85 * uVal
+			// Given U and D1, A and B are conditionally independent.
+			pT := 1 - (1-0.9*pA)*(1-0.9*pB)
+			wantT2 += wU * wD * pT
+		}
+	}
+	if math.Abs(res2.Posteriors["T"]-wantT2) > 1e-12 {
+		t.Fatalf("CR-05 diamond exactness mismatch: got %.12f want %.12f (diff=%.3e)", res2.Posteriors["T"], wantT2, math.Abs(res2.Posteriors["T"]-wantT2))
+	}
+}

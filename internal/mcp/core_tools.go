@@ -293,6 +293,15 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			}
 			return okTool(dec)
 		}
+		if costUSD > 0 && s.cfg.Hive != nil {
+			activeCaps, capErr := s.cfg.Hive.HasActiveHourlyCaps()
+			if capErr != nil {
+				return errToolDetail(apperr.New("RUNTIME_CONFIG_STORAGE_ERROR", "runtime config or provider budget ledger is unreadable", "Repair _global/swarm_config.json or _global/provider_budget.json.", false))
+			}
+			if activeCaps {
+				return errToolDetail(apperr.New(apperr.CodeUnauthorized, "admin token required to authorize paid probes while provider hourly caps are active", "Provide header Authorization: Bearer <COPATEL_ADMIN_TOKEN>.", false))
+			}
+		}
 		var pctx validator.ProbeContext
 		applyAuthorizeProbeOverrides(&pctx, req)
 		dec := sess.AuthorizeWithContext(req.Wave, req.Method, req.AssetTier, branch, costUSD, req.resolvedEV(), req.Tokens, req.MadeProgress, req.Hypothesis, pctx)

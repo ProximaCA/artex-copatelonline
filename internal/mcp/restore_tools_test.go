@@ -785,4 +785,20 @@ func TestV4TaskBodyResumeBoardAndSessionRestore(t *testing.T) {
 	if !missingTask.IsError || !strings.Contains(string(rawMissing), apperr.CodeTaskNotFound) {
 		t.Fatalf("expected TASK_NOT_FOUND for unknown task_id, got %s", string(rawMissing))
 	}
+
+	// WR-05: task-only restore with empty project AND target_url MUST return MISSING_TARGET_URL (never query "default-project").
+	noTargetTask := srv.executeTool(context.Background(), "copatel_session_restore", json.RawMessage(`{"task_id":"`+claimed.Task.ID+`"}`), nil)
+	rawNoTarget, _ := json.Marshal(noTargetTask.StructuredContent)
+	if !noTargetTask.IsError || !strings.Contains(string(rawNoTarget), apperr.CodeMissingTargetURL) {
+		t.Fatalf("expected MISSING_TARGET_URL when task_id restore omits project & target_url, got %s", string(rawNoTarget))
+	}
+	// WR-05: copatel_session_restore inputSchema must not hard-require exploration_id/restore_token.
+	for _, def := range restoreToolDefinitions() {
+		if def["name"] == "copatel_session_restore" {
+			schema := def["inputSchema"].(map[string]any)
+			if _, hasReq := schema["required"]; hasReq {
+				t.Fatalf("expected copatel_session_restore schema to omit hard required array, got %+v", schema["required"])
+			}
+		}
+	}
 }

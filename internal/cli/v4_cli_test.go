@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ProximaCA/artex-copatelonline/internal/bridge"
 	"github.com/ProximaCA/artex-copatelonline/internal/cli/arena"
 	"github.com/ProximaCA/artex-copatelonline/internal/hive"
 	"github.com/ProximaCA/artex-copatelonline/internal/mesh"
@@ -402,6 +403,11 @@ func TestCLIServeV4PricingFileAndHourlyCaps(t *testing.T) {
 	merged, n, err := loadServePricingCatalog(pricingPath)
 	if err != nil || n != 1 || len(merged) == 0 {
 		t.Fatalf("loadServePricingCatalog failed: n=%d len=%d err=%v", n, len(merged), err)
+	}
+	t.Cleanup(func() { bridge.SetActivePricingCatalog(nil) })
+	bridge.SetActivePricingCatalog(merged)
+	if prof, ok := bridge.ResolveProfile("custom-fast"); !ok || prof.InputPerMillion != 0.12 || prof.OutPerMillion != 0.48 {
+		t.Fatalf("WR-01: expected active pricing catalog to serve --pricing-file override, ok=%v prof=%+v", ok, prof)
 	}
 
 	// `copatel serve --pricing-file <missing>` fails fast before binding any port.

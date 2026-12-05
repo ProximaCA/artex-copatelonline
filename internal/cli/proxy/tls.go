@@ -86,14 +86,9 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	targetHost := authority
-	if innerReq.Host != "" {
-		if !sameAuthorityHost(innerReq.Host, authority) && !p.isHostInScope(innerReq.Host) {
-			writeConnError(tlsConn, http.StatusForbidden, "SCOPE_BLOCKED", ErrScopeBlocked.Error())
-			return
-		}
-		if strings.Contains(innerReq.Host, ":") {
-			targetHost = innerReq.Host
-		}
+	if innerReq.Host != "" && !sameAuthorityHost(innerReq.Host, authority) {
+		writeConnError(tlsConn, http.StatusForbidden, "SCOPE_BLOCKED", ErrScopeBlocked.Error())
+		return
 	}
 	if !p.isHostInScope(targetHost) {
 		writeConnError(tlsConn, http.StatusForbidden, "SCOPE_BLOCKED", ErrScopeBlocked.Error())

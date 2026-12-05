@@ -61,14 +61,15 @@ type FleetManager struct {
 	lastPersistErr error
 
 	// Leader-follower batching decouples _global/agents.json fsyncs from concurrent board & tool writes.
-	flushMu      sync.Mutex
-	batchWindow  time.Duration
-	pending      []*fleetCommitReq
-	flushing     bool
-	flushNow     chan struct{}
-	flushWaiters []chan struct{}
-	ioMu         sync.Mutex
-	needsSync    bool
+	flushMu        sync.Mutex
+	batchWindow    time.Duration
+	pending        []*fleetCommitReq
+	flushing       bool
+	flushNow       chan struct{}
+	flushWaiters   []chan struct{}
+	ioMu           sync.Mutex
+	lastWrittenSeq uint64
+	needsSync      bool
 }
 
 // NewFleetManager creates a decoupled, thread-safe FleetManager optionally backed by baseDir.
@@ -359,9 +360,20 @@ func (f *FleetManager) runLeaderLoop() {
 				}
 			}
 			f.ioMu.Lock()
-			err := persistFleetRecord(f.baseDir, latest.snap, wantSync)
-			if err == nil {
-				f.needsSync = !wantSync
+			var err error
+			if latest.seq > f.lastWrittenSeq {
+				err = persistFleetRecord(f.baseDir, latest.snap, wantSync)
+				if err == nil {
+					f.lastWrittenSeq = latest.seq
+					f.needsSync = !wantSync
+				}
+			} else if wantSync && f.needsSync {
+				path := filepath.Join(f.baseDir, lessons.GlobalDirName, "agents.json")
+				if fd, oErr := os.Open(path); oErr == nil {
+					_ = fd.Sync()
+					_ = fd.Close()
+					f.needsSync = false
+				}
 			}
 			f.ioMu.Unlock()
 			for _, req := range batch {

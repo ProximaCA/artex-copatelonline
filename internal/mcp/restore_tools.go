@@ -129,10 +129,11 @@ func (s *Server) executeSessionRestoreTool(ctx context.Context, rawArgs json.Raw
 	tok := req.resolvedRestoreToken()
 	taskID := req.resolvedTaskID()
 	if expID == "" && tok == "" && taskID != "" {
-		proj := firstNonEmpty(req.resolvedProject(), hive.SlugifyTarget(targetURL, ""))
-		if proj == "" {
+		rawProj := req.resolvedProject()
+		if rawProj == "" && targetURL == "" {
 			return errToolDetail(apperr.New(apperr.CodeMissingTargetURL, "project or target_url is required with task_id", "Provide project/slug or target_url alongside task_id.", false))
 		}
+		proj := firstNonEmpty(rawProj, hive.SlugifyTarget(targetURL, ""))
 		if s.cfg.Hive == nil {
 			return errToolDetail(apperr.New(apperr.CodeInternalError, "hive store is not configured", "", false))
 		}
@@ -761,11 +762,10 @@ func restoreToolDefinitions() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "copatel_session_restore",
-			"description": "Validate a short-lived restore_token bound to exploration_id to restore warm campaign context, optionally hydrating a Kanban task's ResumeBody via task_id.",
+			"description": "Restore warm campaign context using exploration_id+restore_token (with optional task_id hydration), or restore a single task's ResumeBody using task_id+project/target_url.",
 			"annotations": statefulAnnotations(),
 			"inputSchema": map[string]any{
-				"type":     "object",
-				"required": []string{"exploration_id", "restore_token"},
+				"type": "object",
 				"properties": map[string]any{
 					"exploration_id": map[string]any{"type": "string"},
 					"restore_token":  map[string]any{"type": "string", "description": "Short-lived HMAC crt1.* token"},

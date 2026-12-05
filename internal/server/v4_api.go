@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"maps"
 	"math"
 	"net/http"
 	"os"
@@ -30,22 +32,26 @@ const (
 	codeEmergencyStopActive          = "EMERGENCY_STOP_ACTIVE"
 	codeRuntimeConfigStorageError    = "RUNTIME_CONFIG_STORAGE_ERROR"
 	maxTimelineEvents                = 500
-)
-
-var (
-	validConfigRoleKeys = map[string]struct{}{
-		"scout": {}, "forager": {}, "alchemist": {}, "critic": {},
-		"guard": {}, "wave1": {}, "wave2": {}, "default": {},
-	}
-	validConfigProviderKeys = map[string]struct{}{
-		"anthropic": {}, "openai": {}, "google": {}, "deepseek": {},
-		"xai": {}, "local": {}, "global": {},
-	}
+	maxCRDTProjects                  = 64
+	maxCRDTEntriesPerProject         = 512
+	minLaunchReserveUSD              = 1e-6
 )
 
 type launchRequest struct {
 	planner.PlanRequest
 	Provider string `json:"provider"`
+}
+
+func (l *launchRequest) UnmarshalJSON(data []byte) error {
+	if err := json.Unmarshal(data, &l.PlanRequest); err != nil {
+		return err
+	}
+	var extra struct {
+		Provider string `json:"provider"`
+	}
+	_ = json.Unmarshal(data, &extra)
+	l.Provider = extra.Provider
+	return nil
 }
 
 // TimelineEvent represents one chronological Flight-Recorder event reconstructed read-only from project artifacts.
@@ -97,103 +103,6 @@ func rejectQueryAuthToken(w http.ResponseWriter, r *http.Request) bool {
 	return false
 }
 
-func (e *Engine) handleSwarmConfigGet(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Referrer-Policy", "no-referrer")
-	if rejectQueryAuthToken(w, r) {
-		return
-	}
-	if !e.authorizedProjectAccess(r) {
-		writeDetailError(w, http.StatusUnauthorized, apperr.FromHTTPGuard(http.StatusUnauthorized, "admin token required (Authorization: Bearer)"))
-		return
-	}
-	cfg, err := e.hive.GetRuntimeConfig()
-	if err != nil {
-		writeDetailError(w, http.StatusInternalServerError, apperr.New(codeRuntimeConfigStorageError, err.Error(), "Inspect _global/swarm_config.json permissions and JSON syntax.", false))
-		return
-	}
-	spend := e.hive.ProviderSpendStatus(time.Now().UTC())
-	writeJSON(w, http.StatusOK, map[string]any{
-		"config": cfg,
-		"spend":  spend,
-	})
-}
-
-func (e *Engine) handleSwarmConfigPut(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Referrer-Policy", "no-referrer")
-	if rejectQueryAuthToken(w, r) {
-		return
-	}
-	if !e.authorizedProjectAccess(r) {
-		writeDetailError(w, http.StatusUnauthorized, apperr.FromHTTPGuard(http.StatusUnauthorized, "admin token required (Authorization: Bearer)"))
-		return
-	}
-	if code, msg := e.checkJSONPostGuard(r); code != 0 {
-		writeDetailError(w, code, apperr.FromHTTPGuard(code, msg))
-		return
-	}
-
-	var envelope struct {
-		Config             *hive.RuntimeConfig `json:"config"`
-		RoleModels         map[string]string   `json:"role_models"`
-		ProviderHourlyCaps map[string]float64  `json:"provider_hourly_caps"`
-		EmergencyStop      *bool               `json:"emergency_stop"`
-	}
-	if err := decodeBoundedJSON(w, r, &envelope); err != nil {
-		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidJSON, "invalid JSON payload: "+err.Error(), "Send role_models, provider_hourly_caps, and emergency_stop.", false))
-		return
-	}
-
-	var in hive.RuntimeConfig
-	if envelope.Config != nil {
-		in = *envelope.Config
-	} else {
-		in.RoleModels = envelope.RoleModels
-		in.ProviderHourlyCaps = envelope.ProviderHourlyCaps
-		if envelope.EmergencyStop != nil {
-			in.EmergencyStop = *envelope.EmergencyStop
-		}
-	}
-	if err := validateRuntimeConfigInput(in); err != nil {
-		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "Use canonical role keys (scout, forager, alchemist, critic, guard, wave1, wave2, default) and non-negative provider caps.", false))
-		return
-	}
-
-	updated, err := e.hive.UpdateRuntimeConfig(in)
-	if err != nil {
-		writeDetailError(w, http.StatusInternalServerError, apperr.New(codeRuntimeConfigStorageError, err.Error(), "Check _global/swarm_config.json storage permissions.", false))
-		return
-	}
-	spend := e.hive.ProviderSpendStatus(time.Now().UTC())
-	payload := map[string]any{
-		"config": updated,
-		"spend":  spend,
-	}
-	e.publishSwarmEvent("config_updated", payload)
-	writeJSON(w, http.StatusOK, payload)
-}
-
-func validateRuntimeConfigInput(in hive.RuntimeConfig) error {
-	for rawKey, val := range in.RoleModels {
-		key := strings.ToLower(strings.TrimSpace(rawKey))
-		if _, ok := validConfigRoleKeys[key]; !ok {
-			return errors.New("unsupported role_models key: " + rawKey)
-		}
-		if len(strings.TrimSpace(val)) > 128 {
-			return errors.New("role model identifier exceeds 128 characters")
-		}
-	}
-	for rawProv, capUSD := range in.ProviderHourlyCaps {
-		prov := strings.ToLower(strings.TrimSpace(rawProv))
-		if _, ok := validConfigProviderKeys[prov]; !ok {
-			return errors.New("unsupported provider_hourly_caps key: " + rawProv)
-		}
-		if math.IsNaN(capUSD) || math.IsInf(capUSD, 0) || capUSD < 0 || capUSD > 1_000_000 {
-			return errors.New("provider_hourly_caps values must be finite numbers in [0, 1000000]")
-		}
-	}
-	return nil
-}
-
 func (e *Engine) applyStoredRoleModels(req *planner.PlanRequest) {
 	if e == nil || e.hive == nil || req == nil {
 		return
@@ -202,14 +111,68 @@ func (e *Engine) applyStoredRoleModels(req *planner.PlanRequest) {
 	if err != nil || len(cfg.RoleModels) == 0 {
 		return
 	}
-	if req.RoleModels == nil {
-		req.RoleModels = make(map[string]string, len(cfg.RoleModels))
+	explicitRoutine := strings.TrimSpace(req.RoutineProfileID) != "" && !strings.EqualFold(strings.TrimSpace(req.RoutineProfileID), "auto")
+	explicitFlagship := strings.TrimSpace(req.FlagshipProfileID) != "" && !strings.EqualFold(strings.TrimSpace(req.FlagshipProfileID), "auto")
+	merged := make(map[string]string, len(cfg.RoleModels)+len(req.RoleModels))
+	defaultModel := ""
+	for rawRole, rawModel := range cfg.RoleModels {
+		role := strings.ToLower(strings.TrimSpace(rawRole))
+		model := strings.TrimSpace(rawModel)
+		if role == "" || model == "" {
+			continue
+		}
+		if role == "default" {
+			defaultModel = model
+			continue
+		}
+		if explicitRoutine && (role == "wave1" || role == hive.RoleScout || role == hive.RoleForager || role == hive.RoleGuard) {
+			continue
+		}
+		if explicitFlagship && (role == "wave2" || role == hive.RoleAlchemist || role == hive.RoleCritic) {
+			continue
+		}
+		merged[role] = model
 	}
-	for role, model := range cfg.RoleModels {
-		if strings.TrimSpace(req.RoleModels[role]) == "" && strings.TrimSpace(model) != "" {
-			req.RoleModels[role] = model
+	if defaultModel != "" {
+		if !explicitRoutine && !explicitFlagship {
+			merged["default"] = defaultModel
+		} else {
+			if !explicitRoutine && merged["wave1"] == "" && merged[hive.RoleScout] == "" && merged[hive.RoleForager] == "" && merged[hive.RoleGuard] == "" {
+				merged["wave1"] = defaultModel
+			}
+			if !explicitFlagship && merged["wave2"] == "" && merged[hive.RoleAlchemist] == "" && merged[hive.RoleCritic] == "" {
+				merged["wave2"] = defaultModel
+			}
 		}
 	}
+	maps.Copy(merged, req.RoleModels)
+	if len(merged) > 0 {
+		req.RoleModels = merged
+	}
+}
+
+func (e *Engine) enforceUnauthAuthorizeBudgetGuard(w http.ResponseWriter) bool {
+	if e == nil || e.hive == nil {
+		return true
+	}
+	cfg, err := e.hive.GetRuntimeConfig()
+	if err != nil {
+		writeDetailError(w, http.StatusInternalServerError, apperr.New(codeRuntimeConfigStorageError, err.Error(), "Inspect _global/swarm_config.json permissions and JSON syntax.", false))
+		return false
+	}
+	if cfg.EmergencyStop {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+			"error": apperr.New(codeEmergencyStopActive, hive.ErrEmergencyStopActive.Error(), "Disable emergency_stop via PUT /api/v1/swarm/config to resume.", false),
+		})
+		return false
+	}
+	for _, capUSD := range cfg.ProviderHourlyCaps {
+		if capUSD > 0 {
+			writeDetailError(w, http.StatusUnauthorized, apperr.FromHTTPGuard(http.StatusUnauthorized, "admin token required while provider hourly budget caps are active"))
+			return false
+		}
+	}
+	return true
 }
 
 func resolveHTTPProvider(explicit string, req *planner.PlanRequest) string {
@@ -355,7 +318,7 @@ func (e *Engine) handleProjectTimelineGet(w http.ResponseWriter, r *http.Request
 		if rec.ChainMerkleRoot != "" {
 			latestMerkle = rec.ChainMerkleRoot
 		}
-		wire := rec.WireWitness != nil
+		wire := isValidProxyWireWitness(rec.WireWitness)
 		if wire {
 			wireCount++
 		}
@@ -659,6 +622,15 @@ func (e *Engine) syncMeshLesson(op string, req mesh.SyncRequest) mesh.SyncRespon
 	return mesh.SyncResponse{OK: true, Data: raw, HTTPStatus: http.StatusOK}
 }
 
+func crdtExceedsLimit(s mesh.CRDTState) bool {
+	return len(s.Tasks) > maxCRDTEntriesPerProject ||
+		len(s.Findings) > maxCRDTEntriesPerProject ||
+		len(s.Lessons) > maxCRDTEntriesPerProject ||
+		len(s.GraphNodes) > maxCRDTEntriesPerProject ||
+		len(s.ProofRoots) > maxCRDTEntriesPerProject ||
+		len(s.ProofSeqs) > maxCRDTEntriesPerProject
+}
+
 func (e *Engine) syncMeshCRDT(req mesh.SyncRequest) mesh.SyncResponse {
 	var incoming mesh.CRDTState
 	if len(req.Payload) > 0 {
@@ -666,15 +638,23 @@ func (e *Engine) syncMeshCRDT(req mesh.SyncRequest) mesh.SyncResponse {
 			return mesh.SyncResponse{OK: false, Code: "MESH_INVALID_JSON", Error: "invalid crdt.merge payload", HTTPStatus: http.StatusBadRequest}
 		}
 	}
+	if crdtExceedsLimit(incoming) {
+		return mesh.SyncResponse{OK: false, Code: "MESH_CRDT_LIMIT_EXCEEDED", Error: "crdt state exceeds per-project entry limit", HTTPStatus: http.StatusBadRequest}
+	}
 	proj := firstNonEmptyHTTP(incoming.Project, req.Project, "default")
 	incoming.Project = proj
 
 	e.crdtMu.Lock()
 	if e.crdtStates == nil {
-		e.crdtStates = make(map[string]mesh.CRDTState)
+		e.crdtStates = apperr.NewFIFO[string, mesh.CRDTState](maxCRDTProjects)
 	}
-	merged, changed := mesh.MergeCRDT(e.crdtStates[proj], incoming)
-	e.crdtStates[proj] = merged
+	current, _ := e.crdtStates.Get(proj)
+	merged, changed := mesh.MergeCRDT(current, incoming)
+	if crdtExceedsLimit(merged) {
+		e.crdtMu.Unlock()
+		return mesh.SyncResponse{OK: false, Code: "MESH_CRDT_LIMIT_EXCEEDED", Error: "merged crdt state exceeds per-project entry limit", HTTPStatus: http.StatusBadRequest}
+	}
+	e.crdtStates.Set(proj, merged)
 	e.crdtMu.Unlock()
 
 	if changed {
@@ -703,6 +683,9 @@ func (e *Engine) handleDefaultMeshWitness(_ context.Context, _ string, payload j
 	if err := json.Unmarshal(payload, &env); err == nil {
 		kind := firstNonEmptyHTTP(env.Kind, "coordinator_witness")
 		if env.Receipt != nil && env.Receipt.ReceiptHash != "" {
+			if verr := e.verifyWitnessReceipt(*env.Receipt); verr != nil {
+				return nil, verr
+			}
 			att, signErr := proof.SignReceiptWitness(priv, *env.Receipt, kind, "coordinator", time.Now().UTC())
 			if signErr != nil {
 				return nil, signErr
@@ -710,6 +693,10 @@ func (e *Engine) handleDefaultMeshWitness(_ context.Context, _ string, payload j
 			return json.Marshal(att)
 		}
 		if env.Bundle != nil && env.Bundle.ChainMerkleRoot != "" {
+			rep := proof.VerifyBundleWithOptions(*env.Bundle, proof.VerifyOptions{})
+			if !rep.Verified {
+				return nil, fmt.Errorf("%w: bundle verification failed (%s: %s)", mesh.ErrInvalidWitnessPayload, rep.Code, strings.Join(rep.Errors, "; "))
+			}
 			att, signErr := proof.SignBundleWitness(priv, *env.Bundle, kind, "coordinator", time.Now().UTC())
 			if signErr != nil {
 				return nil, signErr
@@ -719,13 +706,16 @@ func (e *Engine) handleDefaultMeshWitness(_ context.Context, _ string, payload j
 	}
 	var rawRec proof.Receipt
 	if err := json.Unmarshal(payload, &rawRec); err == nil && rawRec.ReceiptHash != "" {
+		if verr := e.verifyWitnessReceipt(rawRec); verr != nil {
+			return nil, verr
+		}
 		att, signErr := proof.SignReceiptWitness(priv, rawRec, "coordinator_witness", "coordinator", time.Now().UTC())
 		if signErr != nil {
 			return nil, signErr
 		}
 		return json.Marshal(att)
 	}
-	return nil, errors.New("witness payload must contain a sealed cpr1 receipt or bundle")
+	return nil, fmt.Errorf("%w: witness payload must contain a verified cpr1 receipt or bundle", mesh.ErrInvalidWitnessPayload)
 }
 
 func (e *Engine) loadOrCreateWitnessKey() (ed25519.PrivateKey, error) {

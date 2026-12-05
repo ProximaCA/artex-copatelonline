@@ -342,10 +342,15 @@ func (s *Server) applyRuntimeRoleModels(req *planner.PlanRequest, httpReq *http.
 	explicitFlagship := strings.TrimSpace(req.FlagshipProfileID) != "" && !strings.EqualFold(strings.TrimSpace(req.FlagshipProfileID), "auto")
 
 	merged := make(map[string]string, len(cfg.RoleModels)+len(req.RoleModels))
+	defaultModel := ""
 	for k, v := range cfg.RoleModels {
 		nk := strings.ToLower(strings.TrimSpace(k))
 		nv := strings.TrimSpace(v)
 		if nk == "" || nv == "" {
+			continue
+		}
+		if nk == "default" {
+			defaultModel = nv
 			continue
 		}
 		if explicitRoutine && (nk == "wave1" || nk == hive.RoleScout || nk == hive.RoleForager || nk == hive.RoleGuard) {
@@ -354,18 +359,21 @@ func (s *Server) applyRuntimeRoleModels(req *planner.PlanRequest, httpReq *http.
 		if explicitFlagship && (nk == "wave2" || nk == hive.RoleAlchemist || nk == hive.RoleCritic) {
 			continue
 		}
-		if nk == "default" && (explicitRoutine || explicitFlagship) {
-			if !explicitRoutine && merged["wave1"] == "" {
-				merged["wave1"] = nv
-			}
-			if !explicitFlagship && merged["wave2"] == "" {
-				merged["wave2"] = nv
-			}
-			continue
-		}
 		merged[nk] = nv
 	}
 	maps.Copy(merged, req.RoleModels)
+	if defaultModel != "" && strings.TrimSpace(merged["default"]) == "" {
+		hasRoutineKey := merged["wave1"] != "" || merged[hive.RoleScout] != "" || merged[hive.RoleForager] != "" || merged[hive.RoleGuard] != ""
+		hasFlagshipKey := merged["wave2"] != "" || merged[hive.RoleAlchemist] != "" || merged[hive.RoleCritic] != ""
+		switch {
+		case !explicitRoutine && !explicitFlagship:
+			merged["default"] = defaultModel
+		case !explicitRoutine && !hasRoutineKey:
+			merged["wave1"] = defaultModel
+		case !explicitFlagship && !hasFlagshipKey:
+			merged["wave2"] = defaultModel
+		}
+	}
 	if len(merged) > 0 {
 		req.RoleModels = merged
 	}

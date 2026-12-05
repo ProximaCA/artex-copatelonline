@@ -413,6 +413,205 @@ func TestExportSARIFHackerOneAndGHSAX07(t *testing.T) {
 	}
 }
 
+func TestWitnessQuorumRejectsSelfWitnessAndEmptyTrustedListCR07(t *testing.T) {
+	v, err := OpenVault("", "cr07-quorum", "exp-cr07")
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+	baseTS := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	if _, err := v.Append(sampleAppendInput(0, baseTS)); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	b, err := v.ExportBundle(false)
+	if err != nil {
+		t.Fatalf("ExportBundle: %v", err)
+	}
+
+	// 1. Self-witnessing with the vault's own signing key must be rejected even if trusted list contains it.
+	selfAtt, err := SignBundleWitness(v.privKey, b, "self-witness", "signer-self", baseTS)
+	if err != nil {
+		t.Fatalf("SignBundleWitness self: %v", err)
+	}
+	bSelf := b
+	bSelf.WitnessSigs = []WitnessAttestation{selfAtt}
+	if rep := VerifyBundleWithOptions(bSelf, VerifyOptions{
+		MinWitnesses:          1,
+		TrustedWitnessPubKeys: []string{b.SignerPubKey},
+	}); rep.Verified {
+		t.Fatalf("CR-07: self-witnessing by bundle signer must be rejected, got %+v", rep)
+	}
+
+	// 2. MinWitnesses > 0 with empty TrustedWitnessPubKeys must fail closed even with a valid external witness.
+	wPub, wPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	extAtt, err := SignBundleWitness(wPriv, b, "mesh-witness", "coord-1", baseTS)
+	if err != nil {
+		t.Fatalf("SignBundleWitness external: %v", err)
+	}
+	bExt := b
+	bExt.WitnessSigs = []WitnessAttestation{extAtt}
+	if rep := VerifyBundleWithOptions(bExt, VerifyOptions{MinWitnesses: 1}); rep.Verified {
+		t.Fatalf("CR-07: MinWitnesses>0 with empty TrustedWitnessPubKeys must fail closed, got %+v", rep)
+	}
+	if rep := VerifyBundleWithOptions(bExt, VerifyOptions{
+		MinWitnesses:          1,
+		TrustedWitnessPubKeys: []string{hex.EncodeToString(wPub)},
+	}); !rep.Verified || rep.WitnessCount != 1 {
+		t.Fatalf("expected trusted independent witness to pass, got %+v", rep)
+	}
+
+	// 3. Same CR-07 invariants apply to single-finding FindingProof excerpts.
+	fp, err := v.ExportFindingProof(1, false)
+	if err != nil {
+		t.Fatalf("ExportFindingProof: %v", err)
+	}
+	fp.WitnessSigs = []WitnessAttestation{extAtt}
+	if rep := VerifyFindingProofWithOptions(fp, VerifyOptions{MinWitnesses: 1}); rep.Verified {
+		t.Fatalf("CR-07: FindingProof with MinWitnesses>0 and empty trusted list must fail closed")
+	}
+	fpSelf := fp
+	fpSelf.WitnessSigs = []WitnessAttestation{selfAtt}
+	if rep := VerifyFindingProofWithOptions(fpSelf, VerifyOptions{
+		MinWitnesses:          1,
+		TrustedWitnessPubKeys: []string{b.SignerPubKey},
+	}); rep.Verified {
+		t.Fatalf("CR-07: FindingProof self-witnessing must be rejected")
+	}
+}
+
+func TestFindingProofReEvalGenesisAndNonCanonicalRejectionWR07(t *testing.T) {
+	v, err := OpenVault("", "wr07-canon", "exp-wr07")
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+	baseTS := time.Date(2026, 12, 5, 12, 30, 0, 0, time.UTC)
+	in := sampleAppendInput(0, baseTS)
+	in.Verdict.SignalsMatched = []string{"alpha", "beta"}
+	in.WireWitness = &WireWitness{
+		CaptureSource:     CaptureSourceProxyWire,
+		CaptureID:         "cap-0123456789abcdef",
+		TLSSNI:            "api.example.com",
+		TLSPeerCertSHA256: strings.Repeat("a", 64),
+		PeerIP:            "203.0.113.10",
+		WireReqSHA256:     strings.Repeat("b", 64),
+		WireRespSHA256:    strings.Repeat("c", 64),
+	}
+	if _, err := v.Append(in); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	b, err := v.ExportBundle(false)
+	if err != nil {
+		t.Fatalf("ExportBundle: %v", err)
+	}
+	fp, err := v.ExportFindingProof(1, false)
+	if err != nil {
+		t.Fatalf("ExportFindingProof: %v", err)
+	}
+
+	// 1. FindingProof enforces opts.ReEval.
+	reEvalCalled := false
+	repFail := VerifyFindingProofWithOptions(fp, VerifyOptions{
+		ReEval: func(rec Receipt) (VerdictInput, error) {
+			reEvalCalled = true
+			bad := rec.Verdict
+			bad.Accepted = !bad.Accepted
+			return bad, nil
+		},
+	})
+	if !reEvalCalled || repFail.Verified || repFail.ExitCode != ExitTamper {
+		t.Fatalf("WR-07: FindingProof must invoke opts.ReEval and reject disagreement, called=%v rep=%+v", reEvalCalled, repFail)
+	}
+
+	// 2. FindingProof verifies Seq==1 PrevReceiptHash == GenesisHash.
+	fpBadGen := fp
+	fpBadGen.Receipt.PrevReceiptHash = strings.Repeat("0", 64)
+	if rep := VerifyFindingProof(fpBadGen, b.SignerPubKey); rep.Verified || rep.ExitCode != ExitBrokenChain {
+		t.Fatalf("WR-07: Seq==1 mismatched PrevReceiptHash must fail with ExitBrokenChain, got %+v", rep)
+	}
+
+	// 3. Non-canonical receipt fields (unsorted SignalsMatched, padded Reason, uppercase WireReqSHA256) fail closed.
+	bUnsorted := b
+	bUnsorted.Receipts = []Receipt{cloneReceipt(b.Receipts[0], false)}
+	bUnsorted.Receipts[0].Verdict.SignalsMatched = []string{"beta", "alpha"}
+	if rep := VerifyBundle(bUnsorted, b.SignerPubKey); rep.Verified || rep.ExitCode != ExitTamper {
+		t.Fatalf("WR-07: unsorted SignalsMatched must fail with ExitTamper, got %+v", rep)
+	}
+
+	bPadded := b
+	bPadded.Receipts = []Receipt{cloneReceipt(b.Receipts[0], false)}
+	bPadded.Receipts[0].Verdict.Reason = " " + bPadded.Receipts[0].Verdict.Reason + " "
+	if rep := VerifyBundle(bPadded, b.SignerPubKey); rep.Verified || rep.ExitCode != ExitTamper {
+		t.Fatalf("WR-07: padded Verdict.Reason must fail with ExitTamper, got %+v", rep)
+	}
+
+	bUpperWire := b
+	bUpperWire.Receipts = []Receipt{cloneReceipt(b.Receipts[0], false)}
+	bUpperWire.Receipts[0].WireWitness.WireReqSHA256 = strings.ToUpper(bUpperWire.Receipts[0].WireWitness.WireReqSHA256)
+	if rep := VerifyBundle(bUpperWire, b.SignerPubKey); rep.Verified || rep.ExitCode != ExitTamper {
+		t.Fatalf("WR-07: uppercase WireReqSHA256 must fail with ExitTamper, got %+v", rep)
+	}
+}
+
+func TestExportReportTierAlignmentAndDynamicMarkdownFenceWR11(t *testing.T) {
+	v, err := OpenVault("", "wr11-export", "exp-wr11")
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+	in := sampleAppendInput(0, time.Date(2026, 12, 5, 13, 0, 0, 0, time.UTC))
+	in.Evidence.ResponseBody = "payload ```\n# Injected Heading\n``` end"
+	in.Verdict.ResolvedAssetTier = "UNKNOWN_TIER"
+	if _, err := v.Append(in); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	b, err := v.ExportBundle(false)
+	if err != nil {
+		t.Fatalf("ExportBundle: %v", err)
+	}
+
+	// Unknown tier must align as "note" in SARIF and "Info" in Markdown (never "High").
+	sarifRaw, err := ExportSARIF(b)
+	if err != nil {
+		t.Fatalf("ExportSARIF: %v", err)
+	}
+	if !strings.Contains(string(sarifRaw), `"level": "note"`) {
+		t.Fatalf("expected SARIF level note for unknown tier, got:\n%s", string(sarifRaw))
+	}
+	h1 := ExportHackerOneMarkdown(b)
+	if !strings.Contains(h1, "(Info)") || strings.Contains(h1, "(High)") {
+		t.Fatalf("WR-11: expected Info (not High) for unknown tier in H1 markdown:\n%s", h1)
+	}
+	if !strings.Contains(h1, "````json\n") {
+		t.Fatalf("WR-11: expected 4-backtick dynamic fence guarding triple-backtick content:\n%s", h1)
+	}
+}
+
+func TestRFC8785UTF16KeyOrderAndUnescapedLineSeparatorsIN01(t *testing.T) {
+	// RFC 8785 §3.2.3: U+1F600 (UTF-16 0xD83D 0xDE00) MUST sort BEFORE U+E000 (UTF-16 0xE000).
+	raw, err := CanonicalJSON(map[string]any{
+		"\uE000":     1,
+		"\U0001F600": 2,
+	})
+	if err != nil {
+		t.Fatalf("CanonicalJSON UTF-16 order: %v", err)
+	}
+	wantOrder := "{\"😀\":2,\"\uE000\":1}"
+	if string(raw) != wantOrder {
+		t.Fatalf("IN-01 UTF-16 sort order mismatch: got %q want %q", string(raw), wantOrder)
+	}
+
+	// RFC 8785 §3.2.2.2: U+2028 and U+2029 MUST NOT be escaped as \u2028 / \u2029.
+	rawSep, err := CanonicalJSON(map[string]any{"s": "a\u2028b\u2029c"})
+	if err != nil {
+		t.Fatalf("CanonicalJSON line separators: %v", err)
+	}
+	wantSep := "{\"s\":\"a\u2028b\u2029c\"}"
+	if string(rawSep) != wantSep {
+		t.Fatalf("IN-01 U+2028/U+2029 escaping mismatch: got %q want %q", string(rawSep), wantSep)
+	}
+}
+
 func BenchmarkAppend1000ReceiptsDisk(b *testing.B) {
 	baseTS := time.Date(2026, 12, 5, 11, 0, 0, 0, time.UTC)
 	b.ReportAllocs()

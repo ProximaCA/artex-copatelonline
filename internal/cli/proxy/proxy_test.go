@@ -261,9 +261,11 @@ func TestProxySecurityGuardrailsAndStopCock(t *testing.T) {
 	}
 	for _, ssrfURL := range []string{
 		upstream.URL + "/loopback",
+		"http://0.0.0.1/this-network",
 		"http://169.254.169.254/latest/meta-data/",
 		"http://10.0.0.1/admin",
 		"http://100.64.0.1/cgnat",
+		"http://240.0.0.1/reserved",
 	} {
 		rr := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodGet, ssrfURL, nil)
@@ -319,7 +321,7 @@ func TestProxySecurityGuardrailsAndStopCock(t *testing.T) {
 	if rrScope.Code != http.StatusForbidden {
 		t.Fatalf("out-of-scope host: expected 403, got %d", rrScope.Code)
 	}
-	if !pGuard.isHostInScope("api.allowed.test:443") || pGuard.isHostInScope("allowed.test:443") {
+	if !pGuard.isHostInScope("api.allowed.test:443") || pGuard.isHostInScope("allowed.test:443") || pGuard.isHostInScope("evil.com:443/x:.allowed.test") {
 		t.Fatalf("unexpected wildcard scope matching behavior")
 	}
 
@@ -412,6 +414,10 @@ func TestProxyHTTPSConnectRejectsAbsoluteURIScopeEscape(t *testing.T) {
 		{
 			name:   "origin_uri_with_evil_host_header",
 			rawReq: "GET /x HTTP/1.1\r\nHost: blocked.evil:443\r\nConnection: close\r\n\r\n",
+		},
+		{
+			name:   "url_authority_injection_wildcard_bypass",
+			rawReq: "GET /x HTTP/1.1\r\nHost: evil.com:443/x:.127.0.0.1\r\nConnection: close\r\n\r\n",
 		},
 	}
 

@@ -1609,3 +1609,146 @@ func TestSanitizeNodeID(t *testing.T) {
 		}
 	}
 }
+
+func TestRevokeNodeCancelsActiveSSEStream(t *testing.T) {
+	coord := NewCoordinator(CoordinatorConfig{
+		JoinSecret: "sse-revoke-secret",
+		Broker:     NewBroker(BrokerConfig{DisableKeepalive: true}),
+	})
+	baseURL, cleanup := startTestServer(t, coord.Handler(), false, 5*time.Second)
+	defer cleanup()
+	defer coord.Close()
+
+	joinWorker := func(nodeID string) string {
+		cl, err := NewClient(ClientConfig{CoordinatorURL: baseURL, JoinSecret: "sse-revoke-secret", NodeID: nodeID})
+		if err != nil {
+			t.Fatalf("NewClient(%s): %v", nodeID, err)
+		}
+		res, err := cl.Join(context.Background())
+		if err != nil {
+			t.Fatalf("Join(%s): %v", nodeID, err)
+		}
+		return res.NodeToken
+	}
+	tok1 := joinWorker("worker-sse-1")
+	tok2 := joinWorker("worker-sse-2")
+
+	openSSE := func(ctx context.Context, tok string) (*http.Response, *bufio.Scanner) {
+		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/v1/mesh/events", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("open SSE: %v", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("open SSE status = %d", resp.StatusCode)
+		}
+		sc := bufio.NewScanner(resp.Body)
+		if !sc.Scan() || sc.Text() != ": connected" {
+			t.Fatalf("expected initial SSE connected comment, got %q err=%v", sc.Text(), sc.Err())
+		}
+		return resp, sc
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	resp1, sc1 := openSSE(ctx, tok1)
+	defer func() { _ = resp1.Body.Close() }()
+	resp2, sc2 := openSSE(ctx, tok2)
+	defer func() { _ = resp2.Body.Close() }()
+
+	stream1Closed := make(chan struct{})
+	go func() {
+		defer close(stream1Closed)
+		for sc1.Scan() {
+		}
+	}()
+
+	if _, err := coord.RevokeNode("worker-sse-1", "compromised"); err != nil {
+		t.Fatalf("RevokeNode: %v", err)
+	}
+
+	select {
+	case <-stream1Closed:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("WR-02: active SSE stream for revoked node worker-sse-1 did not close immediately")
+	}
+
+	// Unrevoked worker-sse-2 must still receive published events.
+	coord.Broker().Publish("mesh", "post.revoke.ping", map[string]string{"ok": "yes"})
+	gotPing := make(chan bool, 1)
+	go func() {
+		for sc2.Scan() {
+			if strings.Contains(sc2.Text(), "post.revoke.ping") {
+				gotPing <- true
+				return
+			}
+		}
+		gotPing <- false
+	}()
+	select {
+	case ok := <-gotPing:
+		if !ok {
+			t.Fatalf("unrevoked worker-sse-2 stream closed unexpectedly")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("unrevoked worker-sse-2 did not receive live event")
+	}
+}
+
+func TestMergeCRDTIdempotentOnNaNAndInf(t *testing.T) {
+	s := CRDTState{
+		Project: "nan-proj",
+		GraphNodes: map[string]CRDTNode{
+			"n-nan":  {ID: "n-nan", ObservedAt: 10, Posterior: math.NaN()},
+			"n-inf":  {ID: "n-inf", ObservedAt: 10, Posterior: math.Inf(1)},
+			"n-ninf": {ID: "n-ninf", ObservedAt: 10, Posterior: math.Inf(-1)},
+		},
+	}
+	merged, changed := MergeCRDT(s, s)
+	if changed {
+		t.Fatalf("WR-08: MergeCRDT(s, s) with NaN/Inf posteriors must be idempotent (changed=false)")
+	}
+	for id, node := range merged.GraphNodes {
+		if math.IsNaN(node.Posterior) || math.IsInf(node.Posterior, 0) || node.Posterior != 0 {
+			t.Fatalf("expected sanitized 0 posterior for %s, got %v", id, node.Posterior)
+		}
+	}
+	other := CRDTState{
+		Project: "nan-proj",
+		GraphNodes: map[string]CRDTNode{
+			"n-nan": {ID: "n-nan", ObservedAt: 10, Posterior: 0.75},
+		},
+	}
+	ab, _ := MergeCRDT(s, other)
+	ba, _ := MergeCRDT(other, s)
+	if !reflect.DeepEqual(ab, ba) || ab.GraphNodes["n-nan"].Posterior != 0.75 {
+		t.Fatalf("WR-08: expected commutative merge with NaN/Inf, ab=%+v ba=%+v", ab, ba)
+	}
+}
+
+func TestWitnessHandlerInvalidPayloadReturns400(t *testing.T) {
+	coord := NewCoordinator(CoordinatorConfig{
+		JoinSecret: "wit-400-secret",
+		OnWitnessSign: func(_ context.Context, _ string, _ json.RawMessage) (json.RawMessage, error) {
+			return nil, fmt.Errorf("%w: tampered receipt signature", ErrInvalidWitnessPayload)
+		},
+	})
+	defer coord.Close()
+	h := coord.Handler()
+
+	joinReq := httptest.NewRequest(http.MethodPost, "/api/v1/mesh/join", strings.NewReader(`{"node_id":"w-400"}`))
+	joinReq.Header.Set("Authorization", "Bearer wit-400-secret")
+	joinRec := httptest.NewRecorder()
+	h.ServeHTTP(joinRec, joinReq)
+	var joinOut JoinResponse
+	_ = json.Unmarshal(joinRec.Body.Bytes(), &joinOut)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/mesh/witness", strings.NewReader(`{"receipt_hash":"forged"}`))
+	req.Header.Set("Authorization", "Bearer "+joinOut.NodeToken)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "MESH_INVALID_WITNESS") {
+		t.Fatalf("expected 400 MESH_INVALID_WITNESS, got %d %s", rec.Code, rec.Body.String())
+	}
+}

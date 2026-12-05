@@ -86,7 +86,7 @@ type Engine struct {
 	meshCoord    *mesh.Coordinator
 	meshHandler  http.Handler
 	crdtMu       sync.Mutex
-	crdtStates   map[string]mesh.CRDTState
+	crdtStates   *apperr.FIFO[string, mesh.CRDTState]
 	witnessMu    sync.Mutex
 	witnessKey   ed25519.PrivateKey
 }
@@ -145,6 +145,7 @@ func NewWithOptions(opts Options) *Engine {
 		broker:       broker,
 		meshCoord:    opts.MeshCoordinator,
 		meshHandler:  meshHandler,
+		crdtStates:   apperr.NewFIFO[string, mesh.CRDTState](maxCRDTProjects),
 	}
 	eng.attachMCPServer(opts)
 	if opts.MeshCoordinator != nil {

@@ -224,19 +224,16 @@ func (w *boardWAL) setSnapshotReady(slug string, ready bool) {
 	w.mu.Unlock()
 }
 
-func (w *boardWAL) commit(slug string, seq uint64, op string, delta *walBoardDelta, snap *SwarmBoard) error {
+type walCommitHandle struct {
+	req        *walCommitReq
+	shouldLead bool
+}
+
+func (w *boardWAL) enqueue(slug string, seq uint64, op string, delta *walBoardDelta, snap *SwarmBoard) *walCommitHandle {
 	if w == nil || w.baseDir == "" {
 		return nil
 	}
-	req := &walCommitReq{
-		slug:  slug,
-		seq:   seq,
-		op:    op,
-		delta: delta,
-		board: snap,
-		done:  make(chan error, 1),
-	}
-
+	req := &walCommitReq{slug: slug, seq: seq, op: op, delta: delta, board: snap, done: make(chan error, 1)}
 	w.mu.Lock()
 	w.pending = append(w.pending, req)
 	shouldLead := !w.flushing
@@ -249,11 +246,21 @@ func (w *boardWAL) commit(slug string, seq uint64, op string, delta *walBoardDel
 		}
 	}
 	w.mu.Unlock()
+	return &walCommitHandle{req: req, shouldLead: shouldLead}
+}
 
-	if shouldLead {
+func (w *boardWAL) wait(h *walCommitHandle) error {
+	if w == nil || h == nil || h.req == nil {
+		return nil
+	}
+	if h.shouldLead {
 		w.runLeaderLoop()
 	}
-	return <-req.done
+	return <-h.req.done
+}
+
+func (s *Store) commitBoardWAL(slug string, seq uint64, op string, delta *walBoardDelta, snap *SwarmBoard) error {
+	return s.waitBoardWAL(slug, s.boardWAL.enqueue(slug, seq, op, delta, snap))
 }
 
 func (w *boardWAL) runLeaderLoop() {
@@ -374,7 +381,7 @@ func (w *boardWAL) appendSlugBatchLocked(slug string, reqs []*walCommitReq) erro
 				if base.LastWALSeq > w.lastCompactedSeq[slug] {
 					w.lastCompactedSeq[slug] = base.LastWALSeq
 				}
-				w.latestBoards[slug] = *base
+				w.latestBoards[slug] = cloneSwarmBoard(base)
 				w.hasSnapshot[slug] = true
 				w.setSnapshotReady(slug, true)
 			}
@@ -423,6 +430,9 @@ func (w *boardWAL) appendSlugBatchLocked(slug string, reqs []*walCommitReq) erro
 	var buf bytes.Buffer
 	nowUTC := time.Now().UTC().Format(time.RFC3339Nano)
 	latestBoard, hasLatest := w.latestBoards[slug]
+	if hasLatest {
+		latestBoard = cloneSwarmBoard(&latestBoard)
+	}
 	var latestSeq uint64
 	for _, req := range active {
 		var rec walRecord
@@ -434,10 +444,10 @@ func (w *boardWAL) appendSlugBatchLocked(slug string, reqs []*walCommitReq) erro
 			}
 			applyWALDelta(&latestBoard, slug, req.seq, req.delta)
 		} else if req.board != nil {
-			snap := *req.board
+			snap := cloneSwarmBoard(req.board)
 			snap.LastWALSeq = req.seq
 			rec = walRecord{Seq: req.seq, Op: req.op, RecordedAt: nowUTC, Board: &snap}
-			latestBoard = snap
+			latestBoard = cloneSwarmBoard(&snap)
 			hasLatest = true
 		} else if req.delta != nil {
 			latestBoard = emptySwarmBoard(slug, req.delta.TargetURL)
@@ -587,11 +597,14 @@ func (w *boardWAL) compactSlugLocked(slug string, snap SwarmBoard) error {
 	if snap.LastWALSeq > w.lastCompactedSeq[slug] {
 		w.lastCompactedSeq[slug] = snap.LastWALSeq
 	}
-	w.latestBoards[slug] = snap
+	w.latestBoards[slug] = cloneSwarmBoard(&snap)
 	w.hasSnapshot[slug] = true
 	w.setSnapshotReady(slug, true)
 	walPath := filepath.Join(projDir, walFileName)
-	if _, err := os.Lstat(walPath); err == nil {
+	if info, err := os.Lstat(walPath); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return safeStorageErr(ErrBoardStorage, "compact", slug+"/"+walFileName, errors.New("non-regular WAL file"))
+		}
 		if err := os.Truncate(walPath, 0); err != nil {
 			return safeStorageErr(ErrBoardStorage, "compact", slug+"/"+walFileName, err)
 		}

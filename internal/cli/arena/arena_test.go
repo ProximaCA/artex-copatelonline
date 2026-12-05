@@ -218,7 +218,7 @@ func TestArenaStrictBudgetCapAndTightBudgetLookaheadRecall(t *testing.T) {
 func TestArenaScorecardSignatureTamperAndBYOA(t *testing.T) {
 	rep, err := RunArena(context.Background(), Options{
 		Seed:      99,
-		Pack:      PackFull,
+		Pack:      PackCore,
 		BudgetUSD: 12.0,
 		AgentCmd:  "echo byoa-ok",
 	})
@@ -242,5 +242,12 @@ func TestArenaScorecardSignatureTamperAndBYOA(t *testing.T) {
 	}
 	if rep.BYOA == nil || rep.BYOA.ExitCode != 0 || !strings.Contains(rep.BYOA.Output, "byoa-ok") {
 		t.Fatalf("expected BYOA command success, got %+v", rep.BYOA)
+	}
+
+	// WR-10: unsupported --pack names must fail closed instead of signing unexecuted coverage.
+	for _, badPack := range []string{PackFull, "extended", "unknown"} {
+		if _, perr := RunArena(context.Background(), Options{Seed: 42, Pack: badPack, BudgetUSD: 6.0}); perr == nil {
+			t.Fatalf("WR-10: expected RunArena with unsupported pack %q to fail closed", badPack)
+		}
 	}
 }

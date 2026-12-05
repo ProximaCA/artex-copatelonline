@@ -114,7 +114,7 @@ func extractReceiptSummaryMeta(rec Receipt) receiptSummaryMeta {
 
 func sarifLevelForTier(tier string) string {
 	switch strings.ToUpper(strings.TrimSpace(tier)) {
-	case "A3_CRITICAL":
+	case "A3_CRITICAL", "A2_HIGH":
 		return "error"
 	case "A2_MED":
 		return "warning"
@@ -127,13 +127,30 @@ func humanSeverityForTier(tier string) string {
 	switch strings.ToUpper(strings.TrimSpace(tier)) {
 	case "A3_CRITICAL":
 		return "Critical"
+	case "A2_HIGH":
+		return "High"
 	case "A2_MED":
 		return "Medium"
 	case "A1_LOW":
 		return "Low"
 	default:
-		return "High"
+		return "Info"
 	}
+}
+
+func markdownCodeFence(content string) string {
+	longest, cur := 0, 0
+	for i := range len(content) {
+		if content[i] == '`' {
+			cur++
+			if cur > longest {
+				longest = cur
+			}
+		} else {
+			cur = 0
+		}
+	}
+	return strings.Repeat("`", max(3, longest+1))
 }
 
 func sarifRuleID(layer, reason string) string {
@@ -178,7 +195,7 @@ func ExportSARIF(bundle Bundle) ([]byte, error) {
 			})
 		}
 
-		wireAttested := rec.WireWitness != nil && isValidProxyWireWitness(*rec.WireWitness)
+		wireAttested := rec.WireWitness != nil && IsValidProxyWireWitness(*rec.WireWitness)
 		wireSource := ""
 		if rec.WireWitness != nil {
 			wireSource = rec.WireWitness.CaptureSource
@@ -310,7 +327,8 @@ func ExportHackerOneMarkdown(bundle Bundle) string {
 			if ch.Redacted {
 				fmt.Fprintf(&b, "- `%s`: **[REDACTED — selective opening via leaf `%s`]**\n", ch.Label, ch.LeafHash)
 			} else {
-				fmt.Fprintf(&b, "- `%s` (leaf `%s`):\n```json\n%s\n```\n", ch.Label, ch.LeafHash, ch.Content)
+				fence := markdownCodeFence(ch.Content)
+				fmt.Fprintf(&b, "- `%s` (leaf `%s`):\n%sjson\n%s\n%s\n", ch.Label, ch.LeafHash, fence, ch.Content, fence)
 			}
 		}
 		b.WriteByte('\n')
@@ -362,7 +380,7 @@ func summarizeAcceptedBundle(bundle Bundle) (accepted, wireAttested int, totalEV
 		}
 		accepted++
 		totalEV += rec.Verdict.ExpectedValueUSD
-		if rec.WireWitness != nil && isValidProxyWireWitness(*rec.WireWitness) {
+		if rec.WireWitness != nil && IsValidProxyWireWitness(*rec.WireWitness) {
 			wireAttested++
 		}
 	}

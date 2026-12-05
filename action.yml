@@ -21,7 +21,7 @@ inputs:
     required: false
     default: '0'
   trusted-witnesses:
-    description: 'Optional comma-separated Ed25519 hex public keys of trusted witnesses'
+    description: 'Comma-separated Ed25519 hex public keys of trusted witnesses (required when min-witnesses > 0)'
     required: false
     default: ''
   go-version:

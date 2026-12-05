@@ -132,6 +132,14 @@ func RunArena(ctx context.Context, opts Options) (Report, error) {
 		budget = 10_000.0
 	}
 
+	pack := strings.ToLower(strings.TrimSpace(opts.Pack))
+	if pack == "" {
+		pack = PackCore
+	}
+	if pack != PackCore {
+		return Report{}, fmt.Errorf("unsupported arena --pack %q (only %q is supported)", opts.Pack, PackCore)
+	}
+
 	cluster, err := StartTargets()
 	if err != nil {
 		return Report{}, err
@@ -146,11 +154,6 @@ func RunArena(ctx context.Context, opts Options) (Report, error) {
 		if opts.OnEvent != nil {
 			opts.OnEvent(ev)
 		}
-	}
-
-	pack := strings.ToLower(strings.TrimSpace(opts.Pack))
-	if pack != PackFull {
-		pack = PackCore
 	}
 
 	unq, err := runUnquotedSwarm(ctx, client, ep, seed, budget, emit)

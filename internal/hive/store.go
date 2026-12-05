@@ -96,8 +96,10 @@ type Store struct {
 	fleetMgr          *rpg.FleetManager
 	runtimeCfg        *RuntimeConfig
 	runtimeCfgLoaded  bool
+	runtimeCfgStat    globalFileStat
 	spendLedger       *ProviderSpendLedger
 	spendLedgerLoaded bool
+	spendLedgerStat   globalFileStat
 	lastPersistErr    error
 }
 

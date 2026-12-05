@@ -6,6 +6,7 @@ import (
 	"maps"
 	"math"
 	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
@@ -34,6 +35,30 @@ var (
 )
 
 var canonicalProviders = []string{"anthropic", "openai", "google", "deepseek", "xai", "local", "global"}
+
+type globalFileStat struct {
+	exists   bool
+	modUnixN int64
+	size     int64
+}
+
+func statGlobalFile(baseDir, fileName string) (globalFileStat, error) {
+	if baseDir == "" {
+		return globalFileStat{}, nil
+	}
+	path := filepath.Join(baseDir, lessons.GlobalDirName, fileName)
+	info, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return globalFileStat{}, nil
+		}
+		return globalFileStat{}, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return globalFileStat{}, errors.New("non-regular runtime config file")
+	}
+	return globalFileStat{exists: true, modUnixN: info.ModTime().UnixNano(), size: info.Size()}, nil
+}
 
 // RuntimeConfig persists global per-role model overrides, provider $/hour spend stop-cocks, and the emergency kill-switch.
 type RuntimeConfig struct {
@@ -154,7 +179,30 @@ func (s *Store) UpdateRuntimeConfig(in RuntimeConfig) (RuntimeConfig, error) {
 	}
 	cp := RuntimeConfig{RoleModels: maps.Clone(cleaned.RoleModels), ProviderHourlyCaps: maps.Clone(cleaned.ProviderHourlyCaps), EmergencyStop: cleaned.EmergencyStop, UpdatedUTC: cleaned.UpdatedUTC}
 	s.runtimeCfg, s.runtimeCfgLoaded = &cp, true
+	if st, sErr := statGlobalFile(s.baseDir, runtimeConfigFileName); sErr == nil {
+		s.runtimeCfgStat = st
+	}
 	return RuntimeConfig{RoleModels: maps.Clone(cleaned.RoleModels), ProviderHourlyCaps: maps.Clone(cleaned.ProviderHourlyCaps), EmergencyStop: cleaned.EmergencyStop, UpdatedUTC: cleaned.UpdatedUTC}, nil
+}
+
+// HasActiveHourlyCaps reports whether emergency stop or any positive provider/global hourly cap is configured (strictly read-only).
+func (s *Store) HasActiveHourlyCaps() (bool, error) {
+	if s == nil {
+		return false, nil
+	}
+	cfg, err := s.GetRuntimeConfig()
+	if err != nil {
+		return true, err
+	}
+	if cfg.EmergencyStop {
+		return true, nil
+	}
+	for _, capUSD := range cfg.ProviderHourlyCaps {
+		if capUSD > 0 {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // RecordProviderSpend appends a USD spend entry to the rolling 60-minute ledger, pruning expired entries and persisting atomically.
@@ -172,22 +220,27 @@ func (s *Store) RecordProviderSpend(provider string, costUSD float64, now time.T
 	prov, cost := spendProviderKey(provider), roundMicroUSD(min(costUSD, maxProviderHourlyCapUSD))
 	s.runtimeMu.Lock()
 	defer s.runtimeMu.Unlock()
+	if s.baseDir != "" {
+		// Always reload disk state before merging so sibling processes never overwrite each other's spend.
+		s.spendLedgerLoaded = false
+	}
 	ledger, err := s.loadSpendLedgerReadOnlyLocked()
 	if err != nil {
 		return err
 	}
-	backup := &ProviderSpendLedger{Entries: slices.Clone(ledger.Entries), UpdatedUTC: ledger.UpdatedUTC}
 	_, _, pruned, _ := summarizeRollingSpend(ledger.Entries, now.Unix()-providerBudgetWindowSec)
 	pruned = append(pruned, ProviderSpendEntry{TimestampUnix: now.Unix(), Provider: prov, CostUSD: cost})
 	if len(pruned) > maxProviderSpendEntries {
 		pruned = compactOldestSpendEntries(pruned, maxProviderSpendEntries)
 	}
-	ledger.Entries, ledger.UpdatedUTC = pruned, now.Format(time.RFC3339)
-	if err := lessons.WriteGlobalJSONAtomic(s.baseDir, providerBudgetFileName, ErrRuntimeConfigStorage, ledger); err != nil {
-		s.spendLedger = backup
+	updated := &ProviderSpendLedger{Entries: slices.Clone(pruned), UpdatedUTC: now.Format(time.RFC3339)}
+	if err := lessons.WriteGlobalJSONAtomic(s.baseDir, providerBudgetFileName, ErrRuntimeConfigStorage, updated); err != nil {
 		return err
 	}
-	s.spendLedger, s.spendLedgerLoaded = ledger, true
+	s.spendLedger, s.spendLedgerLoaded = updated, true
+	if st, sErr := statGlobalFile(s.baseDir, providerBudgetFileName); sErr == nil {
+		s.spendLedgerStat = st
+	}
 	return nil
 }
 
@@ -205,13 +258,21 @@ func (s *Store) CheckProviderBudget(provider string, estCostUSD float64, now tim
 	s.runtimeMu.Lock()
 	cfg, cfgErr := s.loadRuntimeConfigReadOnlyLocked()
 	ledger, ledgerErr := s.loadSpendLedgerReadOnlyLocked()
+	var entries []ProviderSpendEntry
+	if ledger != nil && len(ledger.Entries) > 0 {
+		entries = slices.Clone(ledger.Entries)
+	}
 	s.runtimeMu.Unlock()
 	if cfgErr != nil || ledgerErr != nil {
 		return ProviderBudgetCheck{Allowed: false, Provider: prov, Code: "RUNTIME_CONFIG_STORAGE_ERROR"}
 	}
 
-	spentByProv, _, active, globalSpent := summarizeRollingSpend(ledger.Entries, now.Unix()-providerBudgetWindowSec)
-	provSpent, provCap, globalCap := roundMicroUSD(spentByProv[prov]), cfg.ProviderHourlyCaps[prov], cfg.ProviderHourlyCaps["global"]
+	spentByProv, _, active, globalSpent := summarizeRollingSpend(entries, now.Unix()-providerBudgetWindowSec)
+	var provSpent, provCap float64
+	if prov != "global" {
+		provSpent, provCap = roundMicroUSD(spentByProv[prov]), cfg.ProviderHourlyCaps[prov]
+	}
+	globalCap := cfg.ProviderHourlyCaps["global"]
 	out := ProviderBudgetCheck{
 		Allowed: true, EmergencyStop: cfg.EmergencyStop, Provider: prov,
 		HourlySpentUSD: provSpent, HourlyCapUSD: provCap, GlobalSpentUSD: globalSpent, GlobalCapUSD: globalCap,
@@ -219,7 +280,7 @@ func (s *Store) CheckProviderBudget(provider string, estCostUSD float64, now tim
 	switch {
 	case cfg.EmergencyStop:
 		out.Allowed, out.Code = false, "EMERGENCY_STOP_ACTIVE"
-	case provCap > 0 && provSpent+est > provCap+1e-9:
+	case prov != "global" && provCap > 0 && provSpent+est > provCap+1e-9:
 		out.Allowed, out.Code = false, "PROVIDER_HOURLY_BUDGET_EXCEEDED"
 		out.RetryAfterSec = computeRetryAfterSec(active, prov, provSpent+est-provCap, now.Unix())
 	case globalCap > 0 && globalSpent+est > globalCap+1e-9:
@@ -256,8 +317,12 @@ func (s *Store) ProviderSpendStatus(now time.Time) ProviderBudgetStatus {
 	s.runtimeMu.Lock()
 	cfg, _ := s.loadRuntimeConfigReadOnlyLocked()
 	ledger, _ := s.loadSpendLedgerReadOnlyLocked()
+	var entries []ProviderSpendEntry
+	if ledger != nil && len(ledger.Entries) > 0 {
+		entries = slices.Clone(ledger.Entries)
+	}
 	s.runtimeMu.Unlock()
-	spentByProv, countByProv, _, globalSpent := summarizeRollingSpend(ledger.Entries, now.Unix()-providerBudgetWindowSec)
+	spentByProv, countByProv, _, globalSpent := summarizeRollingSpend(entries, now.Unix()-providerBudgetWindowSec)
 	summaries := make([]ProviderSpendSummary, 0, len(canonicalProviders)-1)
 	for _, prov := range canonicalProviders[:len(canonicalProviders)-1] {
 		spent, capUSD := roundMicroUSD(spentByProv[prov]), cfg.ProviderHourlyCaps[prov]
@@ -274,43 +339,79 @@ func (s *Store) ProviderSpendStatus(now time.Time) ProviderBudgetStatus {
 }
 
 func (s *Store) loadRuntimeConfigReadOnlyLocked() (RuntimeConfig, error) {
-	if s.runtimeCfgLoaded && s.runtimeCfg != nil {
-		return *s.runtimeCfg, nil
-	}
 	envCaps := parseEnvProviderCaps(os.Getenv(envProviderHourlyCapsName))
 	def := RuntimeConfig{ProviderHourlyCaps: envCaps}
-	cp := RuntimeConfig{ProviderHourlyCaps: maps.Clone(envCaps)}
 	if s.baseDir == "" {
+		if s.runtimeCfgLoaded && s.runtimeCfg != nil {
+			return *s.runtimeCfg, nil
+		}
+		cp := RuntimeConfig{ProviderHourlyCaps: maps.Clone(envCaps)}
 		s.runtimeCfg, s.runtimeCfgLoaded = &cp, true
+		return def, nil
+	}
+	curStat, sErr := statGlobalFile(s.baseDir, runtimeConfigFileName)
+	if sErr != nil {
+		s.runtimeCfg, s.runtimeCfgLoaded = nil, false
+		return def, ErrRuntimeConfigStorage
+	}
+	if s.runtimeCfgLoaded && s.runtimeCfg != nil && curStat == s.runtimeCfgStat {
+		return *s.runtimeCfg, nil
+	}
+	if !curStat.exists {
+		cp := RuntimeConfig{ProviderHourlyCaps: maps.Clone(envCaps)}
+		s.runtimeCfg, s.runtimeCfgLoaded, s.runtimeCfgStat = &cp, true, curStat
 		return def, nil
 	}
 	var loaded RuntimeConfig
 	found, err := lessons.ReadGlobalJSONReadOnly(s.baseDir, runtimeConfigFileName, ErrRuntimeConfigStorage, &loaded)
-	if err != nil || !found {
+	if err != nil {
+		s.runtimeCfg, s.runtimeCfgLoaded = nil, false
 		return def, err
+	}
+	if !found {
+		cp := RuntimeConfig{ProviderHourlyCaps: maps.Clone(envCaps)}
+		s.runtimeCfg, s.runtimeCfgLoaded, s.runtimeCfgStat = &cp, true, globalFileStat{}
+		return def, nil
 	}
 	cleaned := sanitizeRuntimeConfig(loaded)
 	if len(cleaned.ProviderHourlyCaps) == 0 && len(envCaps) > 0 {
 		cleaned.ProviderHourlyCaps = envCaps
 	}
-	cp = RuntimeConfig{RoleModels: maps.Clone(cleaned.RoleModels), ProviderHourlyCaps: maps.Clone(cleaned.ProviderHourlyCaps), EmergencyStop: cleaned.EmergencyStop, UpdatedUTC: cleaned.UpdatedUTC}
-	s.runtimeCfg, s.runtimeCfgLoaded = &cp, true
+	cp := RuntimeConfig{RoleModels: maps.Clone(cleaned.RoleModels), ProviderHourlyCaps: maps.Clone(cleaned.ProviderHourlyCaps), EmergencyStop: cleaned.EmergencyStop, UpdatedUTC: cleaned.UpdatedUTC}
+	s.runtimeCfg, s.runtimeCfgLoaded, s.runtimeCfgStat = &cp, true, curStat
 	return cleaned, nil
 }
 
 func (s *Store) loadSpendLedgerReadOnlyLocked() (*ProviderSpendLedger, error) {
-	if s.spendLedgerLoaded && s.spendLedger != nil {
-		return s.spendLedger, nil
-	}
 	empty := &ProviderSpendLedger{Entries: []ProviderSpendEntry{}}
 	if s.baseDir == "" {
+		if s.spendLedgerLoaded && s.spendLedger != nil {
+			return s.spendLedger, nil
+		}
 		s.spendLedger, s.spendLedgerLoaded = empty, true
+		return empty, nil
+	}
+	curStat, sErr := statGlobalFile(s.baseDir, providerBudgetFileName)
+	if sErr != nil {
+		s.spendLedger, s.spendLedgerLoaded = nil, false
+		return empty, ErrRuntimeConfigStorage
+	}
+	if s.spendLedgerLoaded && s.spendLedger != nil && curStat == s.spendLedgerStat {
+		return s.spendLedger, nil
+	}
+	if !curStat.exists {
+		s.spendLedger, s.spendLedgerLoaded, s.spendLedgerStat = empty, true, curStat
 		return empty, nil
 	}
 	var loaded ProviderSpendLedger
 	found, err := lessons.ReadGlobalJSONReadOnly(s.baseDir, providerBudgetFileName, ErrRuntimeConfigStorage, &loaded)
-	if err != nil || !found {
+	if err != nil {
+		s.spendLedger, s.spendLedgerLoaded = nil, false
 		return empty, err
+	}
+	if !found {
+		s.spendLedger, s.spendLedgerLoaded, s.spendLedgerStat = empty, true, globalFileStat{}
+		return empty, nil
 	}
 	valid := make([]ProviderSpendEntry, 0, len(loaded.Entries))
 	for _, e := range loaded.Entries {
@@ -318,9 +419,9 @@ func (s *Store) loadSpendLedgerReadOnlyLocked() (*ProviderSpendLedger, error) {
 			valid = append(valid, ProviderSpendEntry{TimestampUnix: e.TimestampUnix, Provider: spendProviderKey(e.Provider), CostUSD: roundMicroUSD(min(e.CostUSD, maxProviderHourlyCapUSD))})
 		}
 	}
-	loaded.Entries = valid
-	s.spendLedger, s.spendLedgerLoaded = &loaded, true
-	return &loaded, nil
+	fresh := &ProviderSpendLedger{Entries: valid, UpdatedUTC: loaded.UpdatedUTC}
+	s.spendLedger, s.spendLedgerLoaded, s.spendLedgerStat = fresh, true, curStat
+	return fresh, nil
 }
 
 func summarizeRollingSpend(entries []ProviderSpendEntry, cutoff int64) (map[string]float64, map[string]int, []ProviderSpendEntry, float64) {
@@ -340,10 +441,10 @@ func summarizeRollingSpend(entries []ProviderSpendEntry, cutoff int64) (map[stri
 }
 
 func spendProviderKey(raw string) string {
-	if p := NormalizeProvider(raw); p != "global" {
-		return p
+	if strings.TrimSpace(raw) == "" {
+		return "global"
 	}
-	return "local"
+	return NormalizeProvider(raw)
 }
 
 func normalizeRoleModelKey(raw string) string {

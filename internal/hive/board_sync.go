@@ -111,17 +111,22 @@ func (s *Store) boardSlugsReadOnly() []string {
 	return out
 }
 
-func (s *Store) prepareBoardCommitLocked(slug string, board *SwarmBoard, delta *walBoardDelta) (uint64, *SwarmBoard) {
+func (s *Store) enqueueBoardCommitLocked(slug, op string, board *SwarmBoard, delta *walBoardDelta) *walCommitHandle {
 	if s.boardSeqs == nil {
 		s.boardSeqs = make(map[string]uint64)
 	}
 	s.boardSeqs[slug]++
-	board.LastWALSeq = s.boardSeqs[slug]
-	if delta != nil && s.boardWAL != nil && s.boardWAL.hasSnapshotHint(slug) {
-		return s.boardSeqs[slug], nil
+	seq := s.boardSeqs[slug]
+	board.LastWALSeq = seq
+	if s.baseDir == "" || s.boardWAL == nil {
+		return nil
 	}
-	cp := cloneSwarmBoard(board)
-	return s.boardSeqs[slug], &cp
+	var snap *SwarmBoard
+	if delta == nil || !s.boardWAL.hasSnapshotHint(slug) {
+		cp := cloneSwarmBoard(board)
+		snap = &cp
+	}
+	return s.boardWAL.enqueue(slug, seq, op, delta, snap)
 }
 
 func (s *Store) invalidateBoardCacheLocked(slug string) {
@@ -134,8 +139,11 @@ func (s *Store) invalidateBoardCacheLocked(slug string) {
 	}
 }
 
-func (s *Store) commitBoardWAL(slug string, seq uint64, op string, delta *walBoardDelta, snap *SwarmBoard) error {
-	if err := s.boardWAL.commit(slug, seq, op, delta, snap); err != nil {
+func (s *Store) waitBoardWAL(slug string, h *walCommitHandle) error {
+	if h == nil {
+		return nil
+	}
+	if err := s.boardWAL.wait(h); err != nil {
 		s.boardMu.Lock()
 		s.invalidateBoardCacheLocked(slug)
 		s.boardMu.Unlock()

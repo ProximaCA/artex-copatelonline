@@ -63,6 +63,18 @@ func TestLoadPricingOverridesFormatsAndMerge(t *testing.T) {
 	if merged[2].ID != "claude-sonnet-4" {
 		t.Fatalf("expected new profile appended, got %+v", merged[2])
 	}
+
+	// 4. WR-01: SetActivePricingCatalog makes overrides active in DefaultProfiles, ResolveProfile, and standalone Client.
+	t.Cleanup(func() { SetActivePricingCatalog(nil) })
+	SetActivePricingCatalog(merged)
+	if prof, ok := ResolveProfile("fast-tier"); !ok || prof.InputPerMillion != 0.15 {
+		t.Fatalf("WR-01: ResolveProfile missed active pricing override: ok=%v prof=%+v", ok, prof)
+	}
+	standalone := NewClient("", "")
+	cached := standalone.FetchProfilesCached(t.Context())
+	if len(cached) != 3 || cached[0].InputPerMillion != 0.15 {
+		t.Fatalf("WR-01: standalone FetchProfilesCached did not return active pricing catalog: %+v", cached)
+	}
 }
 
 func TestLoadPricingOverridesValidationAndSymlinkRejection(t *testing.T) {

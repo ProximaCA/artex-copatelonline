@@ -6,6 +6,7 @@
   var SPEEDS = [1, 2, 4, 8];
 
   var ctrlState = {
+    configLoaded: false,
     runtimeConfig: { role_models: {}, provider_hourly_caps: {}, emergency_stop: false },
     providerSpend: null,
     replay: {
@@ -94,7 +95,12 @@
     }
   }
 
+  function hasValidWireWitness(rec) {
+    return Boolean(rec && window.CopatelColony && window.CopatelColony.isValidProxyWireWitness && window.CopatelColony.isValidProxyWireWitness(rec.wire_witness));
+  }
+
   function applyConfigState(cfg, spend) {
+    ctrlState.configLoaded = true;
     ctrlState.runtimeConfig = cfg || { role_models: {}, provider_hourly_caps: {}, emergency_stop: false };
     ctrlState.providerSpend = spend || null;
     var roles = ctrlState.runtimeConfig.role_models || {};
@@ -127,30 +133,50 @@
       setText('config-save-status', 'Enter Bearer Admin Token and connect first.');
       return;
     }
-    var roleModels = {};
-    for (var i = 0; i < ROLE_KEYS.length; i++) {
-      var rk = ROLE_KEYS[i];
-      var inp = byID('role-' + rk);
-      if (inp && inp.value.trim()) roleModels[rk] = inp.value.trim();
-    }
-    var caps = {};
-    for (var p = 0; p < PROVIDER_KEYS.length; p++) {
-      var pk = PROVIDER_KEYS[p];
-      var cinp = byID('cap-' + pk);
-      if (cinp && cinp.value.trim() !== '') {
-        var val = Number(cinp.value);
-        if (!isFinite(val) || val < 0) {
-          setText('config-save-status', 'Invalid negative cap for ' + pk);
-          return;
-        }
-        caps[pk] = val;
-      }
-    }
     var estop = typeof emergencyOverride === 'boolean' ? emergencyOverride : Boolean(ctrlState.runtimeConfig.emergency_stop);
+    var bodyObj;
+    if (typeof emergencyOverride === 'boolean') {
+      // E-STOP toggle sends an emergency-stop-only update so unloaded config or unedited keys (e.g. guard) are never wiped.
+      bodyObj = { emergency_stop: estop };
+    } else {
+      var roleModels = {};
+      var savedRoles = (ctrlState.runtimeConfig && ctrlState.runtimeConfig.role_models) || {};
+      Object.keys(savedRoles).forEach(function (k) {
+        if (savedRoles[k]) roleModels[k] = savedRoles[k];
+      });
+      for (var i = 0; i < ROLE_KEYS.length; i++) {
+        var rk = ROLE_KEYS[i];
+        var inp = byID('role-' + rk);
+        if (!inp) continue;
+        if (inp.value.trim()) roleModels[rk] = inp.value.trim();
+        else delete roleModels[rk];
+      }
+      var caps = {};
+      var savedCaps = (ctrlState.runtimeConfig && ctrlState.runtimeConfig.provider_hourly_caps) || {};
+      Object.keys(savedCaps).forEach(function (k) {
+        if (typeof savedCaps[k] === 'number' && isFinite(savedCaps[k]) && savedCaps[k] >= 0) caps[k] = savedCaps[k];
+      });
+      for (var p = 0; p < PROVIDER_KEYS.length; p++) {
+        var pk = PROVIDER_KEYS[p];
+        var cinp = byID('cap-' + pk);
+        if (!cinp) continue;
+        if (cinp.value.trim() !== '') {
+          var val = Number(cinp.value);
+          if (!isFinite(val) || val < 0) {
+            setText('config-save-status', 'Invalid negative cap for ' + pk);
+            return;
+          }
+          caps[pk] = val;
+        } else {
+          delete caps[pk];
+        }
+      }
+      bodyObj = { role_models: roleModels, provider_hourly_caps: caps, emergency_stop: estop };
+    }
     window.fetch('/api/v1/swarm/config', {
       method: 'PUT',
       headers: authHeadersFn({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ role_models: roleModels, provider_hourly_caps: caps, emergency_stop: estop })
+      body: JSON.stringify(bodyObj)
     })
       .then(function (resp) {
         if (!resp.ok) throw new Error('HTTP ' + resp.status);
@@ -224,7 +250,8 @@
     if (!rec) return;
     var cur = snap || window.CopatelColony.createDemoSnapshot();
     var v = rec.verdict || {};
-    var wire = rec.wire_witness || null;
+    var validWire = hasValidWireWitness(rec);
+    var wire = validWire ? rec.wire_witness : null;
     var lines = [];
     if (Array.isArray(rec.evidence_chunks)) {
       for (var i = 0; i < rec.evidence_chunks.length; i++) {
@@ -274,7 +301,7 @@
         title: proofs[p].endpoint || 'cpr2 receipt',
         zone: 'vault',
         receipt_hash: proofs[p].receipt_hash,
-        wire_attested: Boolean(proofs[p].wire_witness),
+        wire_attested: hasValidWireWitness(proofs[p]),
         cumulative_cost_usd: Number(cumCost.toFixed(2)),
         cumulative_ev_usd: cumEV
       });

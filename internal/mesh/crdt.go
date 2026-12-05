@@ -155,25 +155,29 @@ func mergeCRDTNodes(local, remote map[string]CRDTNode) (map[string]CRDTNode, boo
 	if len(local) == 0 && len(remote) == 0 {
 		return nil, false
 	}
+	sanitize := func(v float64) float64 {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return 0
+		}
+		return v
+	}
 	out := make(map[string]CRDTNode, max(len(local), len(remote)))
 	for k, v := range local {
-		v.EvidenceRefs = normalizeStringSet(v.EvidenceRefs)
+		v.EvidenceRefs, v.Posterior = normalizeStringSet(v.EvidenceRefs), sanitize(v.Posterior)
 		out[k] = v
 	}
 	changed := false
 	for k, rv := range remote {
-		rv.EvidenceRefs = normalizeStringSet(rv.EvidenceRefs)
+		rv.EvidenceRefs, rv.Posterior = normalizeStringSet(rv.EvidenceRefs), sanitize(rv.Posterior)
 		lv, exists := out[k]
 		if !exists {
 			out[k], changed = rv, true
 			continue
 		}
 		joined := lv
-		joined.ObservedAt = max(lv.ObservedAt, rv.ObservedAt)
-		joined.Label = joinStringMax(lv.Label, rv.Label)
-		joined.ID = joinStringMax(lv.ID, rv.ID)
+		joined.ObservedAt, joined.Label, joined.ID = max(lv.ObservedAt, rv.ObservedAt), joinStringMax(lv.Label, rv.Label), joinStringMax(lv.ID, rv.ID)
 		joined.Verified = lv.Verified || rv.Verified
-		if !math.IsNaN(rv.Posterior) && (math.IsNaN(lv.Posterior) || rv.Posterior > lv.Posterior) {
+		if rv.Posterior > lv.Posterior {
 			joined.Posterior = rv.Posterior
 		}
 		joined.EvidenceRefs = normalizeStringSet(append(slices.Clone(lv.EvidenceRefs), rv.EvidenceRefs...))

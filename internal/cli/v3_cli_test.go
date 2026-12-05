@@ -434,15 +434,18 @@ func TestCLIArenaSwarmCinemaAuthToken(t *testing.T) {
 		t.Fatalf("expected 200 with printed Bearer token, got %d", respAuth.StatusCode)
 	}
 
-	// Verify explicit COPATEL_ADMIN_TOKEN override is honored.
-	t.Setenv("COPATEL_ADMIN_TOKEN", "explicit-arena-token-v4")
+	// Verify explicit COPATEL_ADMIN_TOKEN override (including % and & chars) is URL-encoded in #key= (IN-02).
+	t.Setenv("COPATEL_ADMIN_TOKEN", "tok%25&v4=secret")
 	cinema2, err := startArenaSwarmCinema("v4.0.0")
 	if err != nil {
 		t.Fatalf("startArenaSwarmCinema with env token: %v", err)
 	}
 	t.Cleanup(cinema2.Close)
-	if cinema2.Token() != "explicit-arena-token-v4" {
+	if cinema2.Token() != "tok%25&v4=secret" {
 		t.Fatalf("expected explicit env admin token, got %q", cinema2.Token())
+	}
+	if !strings.HasSuffix(cinema2.SwarmURL(), "/swarm#key=tok%2525%26v4%3Dsecret") {
+		t.Fatalf("IN-02: expected URL-escaped #key= token, got %q", cinema2.SwarmURL())
 	}
 }
 

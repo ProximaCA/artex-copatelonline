@@ -13,9 +13,12 @@ import (
 	"io"
 	"math"
 	"math/bits"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 )
 
 const (
@@ -186,6 +189,10 @@ func normalizeWireWitness(w WireWitness) WireWitness {
 	}
 }
 
+func isCanonicalWireWitness(w WireWitness) bool {
+	return w == normalizeWireWitness(w)
+}
+
 func computeWireWitnessHash(w WireWitness) ([32]byte, error) {
 	norm := normalizeWireWitness(w)
 	var buf bytes.Buffer
@@ -308,7 +315,7 @@ func writeCanonicalValue(buf *bytes.Buffer, v any) error {
 		for k := range x {
 			keys = append(keys, k)
 		}
-		sort.Strings(keys)
+		slices.SortFunc(keys, compareUTF16)
 		buf.WriteByte('{')
 		for i, k := range keys {
 			if i > 0 {
@@ -383,18 +390,74 @@ func stripExpLeadingZero(s string) string {
 	return mant + "e" + sign + exp
 }
 
+func compareUTF16(a, b string) int {
+	if a == b {
+		return 0
+	}
+	ua := utf16.Encode([]rune(a))
+	ub := utf16.Encode([]rune(b))
+	n := min(len(ua), len(ub))
+	for i := range n {
+		if ua[i] < ub[i] {
+			return -1
+		}
+		if ua[i] > ub[i] {
+			return 1
+		}
+	}
+	if len(ua) < len(ub) {
+		return -1
+	}
+	if len(ua) > len(ub) {
+		return 1
+	}
+	return 0
+}
+
 func writeCanonicalString(buf *bytes.Buffer, s string) error {
-	var tmp bytes.Buffer
-	enc := json.NewEncoder(&tmp)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(s); err != nil {
-		return fmt.Errorf("%w: encode string", ErrCanonicalJSON)
+	const hexDigits = "0123456789abcdef"
+	buf.WriteByte('"')
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			switch b {
+			case '"':
+				buf.WriteString(`\"`)
+			case '\\':
+				buf.WriteString(`\\`)
+			case '\b':
+				buf.WriteString(`\b`)
+			case '\f':
+				buf.WriteString(`\f`)
+			case '\n':
+				buf.WriteString(`\n`)
+			case '\r':
+				buf.WriteString(`\r`)
+			case '\t':
+				buf.WriteString(`\t`)
+			default:
+				if b < 0x20 {
+					buf.WriteString(`\u00`)
+					buf.WriteByte(hexDigits[b>>4])
+					buf.WriteByte(hexDigits[b&0x0f])
+				} else {
+					buf.WriteByte(b)
+				}
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			buf.WriteRune(utf8.RuneError)
+			i++
+			continue
+		}
+		// RFC 8785 §3.2.2.2 emits U+2028, U+2029, and all non-control Unicode code points directly as UTF-8.
+		buf.WriteString(s[i : i+size])
+		i += size
 	}
-	b := tmp.Bytes()
-	if len(b) > 0 && b[len(b)-1] == '\n' {
-		b = b[:len(b)-1]
-	}
-	buf.Write(b)
+	buf.WriteByte('"')
 	return nil
 }
 

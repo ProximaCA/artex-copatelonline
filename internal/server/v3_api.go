@@ -1,11 +1,19 @@
 package server
 
 import (
+	"crypto/ed25519"
+	"crypto/sha256"
+	"crypto/subtle"
 	"embed"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -321,19 +329,24 @@ func (e *Engine) syncMeshProof(op string, req mesh.SyncRequest) mesh.SyncRespons
 
 	switch op {
 	case "proof.append", "proof.seal":
+		verifiedInput, badResp := e.reevaluateMeshProofAppend(slug, params.Append)
+		if badResp != nil {
+			return *badResp
+		}
 		vault, err := e.hive.OpenProofVault(slug)
 		if err != nil {
 			return proofErrToSyncResp(err)
 		}
-		rec, err := vault.Append(params.Append)
+		rec, err := vault.Append(verifiedInput)
 		if err != nil {
 			return proofErrToSyncResp(err)
 		}
 		e.publishSwarmEvent("proof_sealed", map[string]any{
-			"project_slug": slug,
-			"receipt_hash": rec.ReceiptHash,
-			"seq":          rec.Seq,
-			"accepted":     rec.Verdict.Accepted,
+			"project_slug":       slug,
+			"receipt_hash":       rec.ReceiptHash,
+			"seq":                rec.Seq,
+			"accepted":           rec.Verdict.Accepted,
+			"expected_value_usd": rec.Verdict.ExpectedValueUSD,
 		})
 		raw, _ := json.Marshal(rec)
 		return mesh.SyncResponse{OK: true, Data: raw, HTTPStatus: http.StatusOK}
@@ -597,4 +610,211 @@ func (e *Engine) evaluateValidateRequest(
 		return sess.EvaluateWithOptions(bundle, evalOpts), resolvedSID, sealSlug, true
 	}
 	return validator.EvaluateWithOptions(bundle, evalOpts), resolvedSID, sealSlug, true
+}
+
+func (e *Engine) reevaluateMeshProofAppend(slug string, in proof.AppendInput) (proof.AppendInput, *mesh.SyncResponse) {
+	if in.WireWitness != nil && !isValidProxyWireWitness(in.WireWitness) {
+		return proof.AppendInput{}, &mesh.SyncResponse{
+			OK:         false,
+			Code:       "MESH_INVALID_WIRE_WITNESS",
+			Error:      "wire_witness must declare capture_source=proxy_wire with valid 64-hex SHA-256 wire digests",
+			HTTPStatus: http.StatusBadRequest,
+		}
+	}
+	evBundle := validator.EvidenceBundle{
+		TargetURL:      in.Evidence.TargetURL,
+		Layer:          in.Evidence.Layer,
+		Method:         in.Evidence.Method,
+		HTTPMethod:     in.Evidence.HTTPMethod,
+		StatusCode:     in.Evidence.StatusCode,
+		RequestRaw:     in.Evidence.RequestRaw,
+		ResponseBody:   in.Evidence.ResponseBody,
+		ResponseHeader: in.Evidence.ResponseHeaders,
+	}
+	if in.Evidence.Baseline != nil {
+		evBundle.Baseline = &validator.ControlSample{
+			StatusCode:   in.Evidence.Baseline.StatusCode,
+			ResponseBody: in.Evidence.Baseline.ResponseBody,
+			PrincipalID:  in.Evidence.Baseline.PrincipalID,
+		}
+	}
+	var evalOpts validator.EvalOptions
+	if e.rci != nil {
+		if pol, ok := e.rci.ActivePolicy(slug); ok && pol.RequireBaselineProof {
+			evalOpts.RequireBaselineProof = true
+		}
+	}
+	v := validator.EvaluateWithOptions(evBundle, evalOpts)
+	if in.Verdict.Accepted && !v.Accepted {
+		return proof.AppendInput{}, &mesh.SyncResponse{
+			OK:         false,
+			Code:       "MESH_FORGED_VERDICT",
+			Error:      "coordinator validator rejected claimed accepted verdict: " + v.Reason,
+			HTTPStatus: http.StatusBadRequest,
+		}
+	}
+	out := in
+	out.Verdict = proof.VerdictInput{
+		Accepted:              v.Accepted,
+		Reason:                v.Reason,
+		ResolvedAssetTier:     v.ResolvedAssetTier,
+		CriticalityConfidence: v.CriticalityConfidence,
+		CalibratedLossUSD:     v.CalibratedLossUSD,
+		ExpectedValueUSD:      v.ExpectedValueUSD,
+		GoodhartRatio:         v.GoodhartRatio,
+		SignalsMatched:        slices.Clone(v.SignalsMatched),
+	}
+	return out, nil
+}
+
+func isValidProxyWireWitness(w *proof.WireWitness) bool {
+	return w != nil && proof.IsValidProxyWireWitness(*w)
+}
+
+func decodeHexDigest32(h string) ([32]byte, error) {
+	var out [32]byte
+	if len(h) != 64 {
+		return out, errors.New("invalid 32-byte hex digest")
+	}
+	raw, err := hex.DecodeString(h)
+	if err != nil || len(raw) != 32 {
+		return out, errors.New("invalid hex digest")
+	}
+	copy(out[:], raw)
+	return out, nil
+}
+
+func sha256TaggedProof(dst string, parts ...[]byte) [32]byte {
+	h := sha256.New()
+	_, _ = io.WriteString(h, dst)
+	var lenBuf [8]byte
+	for _, p := range parts {
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(p)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write(p)
+	}
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
+func (e *Engine) verifyWitnessReceipt(rec proof.Receipt) error {
+	if rec.Version != proof.ReceiptVersion || rec.Seq == 0 || rec.TimestampUnixNS > math.MaxInt64 {
+		return fmt.Errorf("%w: invalid receipt header or sequence", mesh.ErrInvalidWitnessPayload)
+	}
+	if rec.TimestampUTC != time.Unix(0, int64(rec.TimestampUnixNS)).UTC().Format(time.RFC3339Nano) {
+		return fmt.Errorf("%w: timestamp_utc mismatch", mesh.ErrInvalidWitnessPayload)
+	}
+	pubRaw, err := hex.DecodeString(strings.TrimSpace(rec.SignerPubKey))
+	if err != nil || len(pubRaw) != ed25519.PublicKeySize {
+		return fmt.Errorf("%w: invalid signer_pubkey", mesh.ErrInvalidWitnessPayload)
+	}
+	sigRaw, err := hex.DecodeString(strings.TrimSpace(rec.Signature))
+	if err != nil || len(sigRaw) != ed25519.SignatureSize {
+		return fmt.Errorf("%w: invalid ed25519 signature", mesh.ErrInvalidWitnessPayload)
+	}
+	evRoot, err := decodeHexDigest32(rec.EvidenceMerkleRoot)
+	if err != nil || len(rec.EvidenceChunks) != 4 {
+		return fmt.Errorf("%w: invalid evidence chunks or merkle root", mesh.ErrInvalidWitnessPayload)
+	}
+	labels := [4]string{proof.ChunkRequestLine, proof.ChunkHeaders, proof.ChunkStatusMeta, proof.ChunkBodyDiff}
+	var leaves [4][32]byte
+	for i, c := range rec.EvidenceChunks {
+		if c.Label != labels[i] {
+			return fmt.Errorf("%w: unexpected evidence chunk label %q", mesh.ErrInvalidWitnessPayload, c.Label)
+		}
+		leaf, lerr := decodeHexDigest32(c.LeafHash)
+		if lerr != nil {
+			return fmt.Errorf("%w: invalid chunk leaf hash", mesh.ErrInvalidWitnessPayload)
+		}
+		if !c.Redacted && !proof.VerifyChunkOpening(c, c.Content, c.SaltHex) {
+			return fmt.Errorf("%w: chunk %s opening verification failed", mesh.ErrInvalidWitnessPayload, c.Label)
+		}
+		path := make([][32]byte, len(c.MerklePath))
+		for j, p := range c.MerklePath {
+			d, perr := decodeHexDigest32(p)
+			if perr != nil {
+				return fmt.Errorf("%w: invalid chunk merkle audit path", mesh.ErrInvalidWitnessPayload)
+			}
+			path[j] = d
+		}
+		if !proof.VerifyMerkleAuditPath(leaf, i, 4, path, evRoot) {
+			return fmt.Errorf("%w: chunk %s merkle proof failed", mesh.ErrInvalidWitnessPayload, c.Label)
+		}
+		leaves[i] = leaf
+	}
+	if root := proof.ComputeMerkleRoot(leaves[:]); subtle.ConstantTimeCompare(root[:], evRoot[:]) != 1 {
+		return fmt.Errorf("%w: evidence_merkle_root mismatch", mesh.ErrInvalidWitnessPayload)
+	}
+	reqHash := sha256TaggedProof("cpr1:req:\x00", leaves[0][:], leaves[1][:])
+	respHash := sha256TaggedProof("cpr1:resp:\x00", evRoot[:])
+	baseHash, berr := decodeHexDigest32(rec.BaselineDiffHash)
+	prevHash, perr := decodeHexDigest32(rec.PrevReceiptHash)
+	chainRoot, cerr := decodeHexDigest32(rec.ChainMerkleRoot)
+	if berr != nil || perr != nil || cerr != nil || hex.EncodeToString(reqHash[:]) != rec.ReqHash || hex.EncodeToString(respHash[:]) != rec.RespDiffHash {
+		return fmt.Errorf("%w: receipt hash commitment mismatch", mesh.ErrInvalidWitnessPayload)
+	}
+	canonVerdict, verr := proof.CanonicalJSON(rec.Verdict)
+	if verr != nil {
+		return fmt.Errorf("%w: non-canonical verdict", mesh.ErrInvalidWitnessPayload)
+	}
+	verdictHash := sha256TaggedProof("cpr1:verdict:\x00", canonVerdict, []byte(strings.TrimSpace(rec.RulesetVersion)))
+	if hex.EncodeToString(verdictHash[:]) != rec.VerdictHash {
+		return fmt.Errorf("%w: verdict_hash mismatch", mesh.ErrInvalidWitnessPayload)
+	}
+	var wireHash *[32]byte
+	if rec.WireWitness != nil {
+		if !isValidProxyWireWitness(rec.WireWitness) {
+			return fmt.Errorf("%w: invalid wire_witness attestation", mesh.ErrInvalidWitnessPayload)
+		}
+		canonWire, werr := proof.CanonicalJSON(*rec.WireWitness)
+		if werr != nil {
+			return fmt.Errorf("%w: non-canonical wire_witness", mesh.ErrInvalidWitnessPayload)
+		}
+		wh := sha256TaggedProof("cpr1:wire:\x00", canonWire)
+		wireHash = &wh
+	}
+	if rec.Seq == 1 && rec.PrevReceiptHash != proof.GenesisHash(rec.ProjectSlug, rec.ExplorationID) {
+		return fmt.Errorf("%w: genesis prev_receipt_hash mismatch", mesh.ErrInvalidWitnessPayload)
+	}
+	var recBuf [len("cpr1:receipt:\x00") + 32*6 + 16]byte
+	n := copy(recBuf[:], "cpr1:receipt:\x00")
+	n += copy(recBuf[n:], prevHash[:])
+	binary.BigEndian.PutUint64(recBuf[n:], rec.Seq)
+	n += 8
+	n += copy(recBuf[n:], reqHash[:])
+	n += copy(recBuf[n:], respHash[:])
+	n += copy(recBuf[n:], baseHash[:])
+	binary.BigEndian.PutUint64(recBuf[n:], rec.TimestampUnixNS)
+	n += 8
+	n += copy(recBuf[n:], verdictHash[:])
+	if wireHash != nil {
+		n += copy(recBuf[n:], wireHash[:])
+	}
+	expRecHash := sha256.Sum256(recBuf[:n])
+	if hex.EncodeToString(expRecHash[:]) != rec.ReceiptHash {
+		return fmt.Errorf("%w: receipt_hash mismatch", mesh.ErrInvalidWitnessPayload)
+	}
+	if rec.Seq == 1 {
+		leaf0 := proof.MerkleLeafHash(expRecHash[:])
+		if subtle.ConstantTimeCompare(leaf0[:], chainRoot[:]) != 1 {
+			return fmt.Errorf("%w: seq=1 chain_merkle_root mismatch", mesh.ErrInvalidWitnessPayload)
+		}
+	}
+	var sigPayload [len("cpr1:sig:\x00") + 64]byte
+	sn := copy(sigPayload[:], "cpr1:sig:\x00")
+	sn += copy(sigPayload[sn:], expRecHash[:])
+	copy(sigPayload[sn:], chainRoot[:])
+	if !ed25519.Verify(ed25519.PublicKey(pubRaw), sigPayload[:], sigRaw) {
+		return fmt.Errorf("%w: receipt ed25519 signature verification failed", mesh.ErrInvalidWitnessPayload)
+	}
+	if e != nil && e.hive != nil && strings.TrimSpace(rec.ProjectSlug) != "" {
+		if existing, lerr := e.hive.ListProofReceipts(rec.ProjectSlug); lerr == nil && rec.Seq <= uint64(len(existing)) {
+			loc := existing[rec.Seq-1]
+			if loc.ReceiptHash != rec.ReceiptHash || loc.ChainMerkleRoot != rec.ChainMerkleRoot || loc.SignerPubKey != rec.SignerPubKey {
+				return fmt.Errorf("%w: receipt conflicts with coordinator vault chain", mesh.ErrInvalidWitnessPayload)
+			}
+		}
+	}
+	return nil
 }

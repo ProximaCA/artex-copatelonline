@@ -233,6 +233,10 @@ func VerifyBundleWithOptions(bundle Bundle, opts VerifyOptions) VerifyReport {
 
 		if len(rec.WitnessSigs) > 0 {
 			for _, att := range rec.WitnessSigs {
+				if _, self := matchPubKey(att.PubKeyHex, rec.SignerPubKey); self {
+					setFail(ExitBadSignature, CodeBadSignature, fmt.Sprintf("receipt %d self-witnessing by signer is forbidden", expectedSeq))
+					break
+				}
 				if !VerifyReceiptWitness(rec, att) {
 					setFail(ExitBadSignature, CodeBadSignature, fmt.Sprintf("receipt %d invalid witness co-signature", expectedSeq))
 					break
@@ -353,6 +357,9 @@ func verifySingleReceiptCore(rec Receipt, projectSlug, explorationID, bundlePubK
 		return receiptCoreResult{}, &coreVerifyErr{ExitTamper, CodeTamper, err.Error()}
 	}
 
+	if !isCanonicalVerdict(rec.Verdict, rec.RulesetVersion) {
+		return receiptCoreResult{}, &coreVerifyErr{ExitTamper, CodeTamper, "non-canonical verdict field"}
+	}
 	verdictHash, verr := computeVerdictHash(rec.Verdict, rec.RulesetVersion)
 	if verr != nil || !hexEqual32(verdictHash, rec.VerdictHash) {
 		return receiptCoreResult{}, &coreVerifyErr{ExitTamper, CodeTamper, "verdict_hash mismatch"}
@@ -363,12 +370,15 @@ func verifySingleReceiptCore(rec Receipt, projectSlug, explorationID, bundlePubK
 		wireAttested bool
 	)
 	if rec.WireWitness != nil {
+		if !isCanonicalWireWitness(*rec.WireWitness) {
+			return receiptCoreResult{}, &coreVerifyErr{ExitTamper, CodeTamper, "non-canonical wire_witness field"}
+		}
 		wh, werr := computeWireWitnessHash(*rec.WireWitness)
 		if werr != nil {
 			return receiptCoreResult{}, &coreVerifyErr{ExitTamper, CodeTamper, "invalid wire_witness"}
 		}
 		wireHash = &wh
-		if isValidProxyWireWitness(*rec.WireWitness) {
+		if IsValidProxyWireWitness(*rec.WireWitness) {
 			wireAttested = true
 		}
 	}
@@ -397,14 +407,15 @@ func verifySingleReceiptCore(rec Receipt, projectSlug, explorationID, bundlePubK
 	}, nil
 }
 
-func isValidProxyWireWitness(w WireWitness) bool {
-	if !strings.EqualFold(strings.TrimSpace(w.CaptureSource), CaptureSourceProxyWire) {
+// IsValidProxyWireWitness validates that w attests a proxy_wire capture with canonical 32-byte SHA-256 request/response digests.
+func IsValidProxyWireWitness(w WireWitness) bool {
+	if !isCanonicalWireWitness(w) || w.CaptureSource != CaptureSourceProxyWire {
 		return false
 	}
-	if _, err := decodeHash32(strings.ToLower(strings.TrimSpace(w.WireReqSHA256))); err != nil {
+	if _, err := decodeHash32(w.WireReqSHA256); err != nil {
 		return false
 	}
-	if _, err := decodeHash32(strings.ToLower(strings.TrimSpace(w.WireRespSHA256))); err != nil {
+	if _, err := decodeHash32(w.WireRespSHA256); err != nil {
 		return false
 	}
 	return true

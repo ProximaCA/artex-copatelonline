@@ -132,6 +132,10 @@ type Coordinator struct {
 
 	mu    sync.RWMutex
 	nodes map[string]*NodeInfo
+
+	sseMu      sync.Mutex
+	sseCancels map[string]map[uint64]context.CancelFunc
+	sseNextID  uint64
 }
 
 // ConfigureServerProtocols configures an http.Server for HTTP/1.1, HTTP/2 over TLS, and optional unencrypted HTTP/2 (h2c).
@@ -222,6 +226,7 @@ func NewCoordinator(cfg CoordinatorConfig) *Coordinator {
 		onCRDTMerge:    cfg.OnCRDTMerge,
 		onWitnessSign:  cfg.OnWitnessSign,
 		nodes:          make(map[string]*NodeInfo),
+		sseCancels:     make(map[string]map[uint64]context.CancelFunc),
 	}
 }
 
@@ -232,6 +237,7 @@ func (c *Coordinator) Broker() *Broker {
 
 // Close shuts down the Coordinator's Broker so active SSE streams terminate cleanly.
 func (c *Coordinator) Close() {
+	c.cancelAllSSEStreams()
 	if c.broker != nil {
 		c.broker.Close()
 	}
@@ -380,30 +386,30 @@ func (c *Coordinator) authenticateNode(r *http.Request) (string, time.Time, int,
 	return nodeID, exp, 0, apiError{}
 }
 
-func (c *Coordinator) authenticateNodeOrSecret(r *http.Request) (string, int, apiError) {
+func (c *Coordinator) authenticateNodeOrSecret(r *http.Request) (string, time.Time, int, apiError) {
 	if (c.auth == nil && !c.hasJoinSecret()) || c.revocationErr != nil {
-		return "", http.StatusUnauthorized, apiError{Code: "MESH_AUTH_FAILED", Error: ErrAuthDisabled.Error()}
+		return "", time.Time{}, http.StatusUnauthorized, apiError{Code: "MESH_AUTH_FAILED", Error: ErrAuthDisabled.Error()}
 	}
 	tok, err := ExtractRequestToken(r)
 	if err != nil {
-		return "", http.StatusUnauthorized, classifyAuthError(err)
+		return "", time.Time{}, http.StatusUnauthorized, classifyAuthError(err)
 	}
 	if c.auth != nil {
-		nodeID, verifyErr := c.auth.VerifyToken(tok, c.nowFn().UTC())
+		nodeID, exp, verifyErr := c.auth.VerifyTokenDetailed(tok, c.nowFn().UTC())
 		if verifyErr == nil {
 			if c.IsRevoked(nodeID) {
-				return "", http.StatusUnauthorized, classifyAuthError(ErrNodeRevoked)
+				return "", time.Time{}, http.StatusUnauthorized, classifyAuthError(ErrNodeRevoked)
 			}
-			return nodeID, 0, apiError{}
+			return nodeID, exp, 0, apiError{}
 		}
 		if errors.Is(verifyErr, ErrNodeRevoked) {
-			return "", http.StatusUnauthorized, classifyAuthError(verifyErr)
+			return "", time.Time{}, http.StatusUnauthorized, classifyAuthError(verifyErr)
 		}
 	}
 	if c.verifyJoinSecret(tok) {
-		return "coordinator-admin", 0, apiError{}
+		return "coordinator-admin", time.Time{}, 0, apiError{}
 	}
-	return "", http.StatusUnauthorized, apiError{Code: "MESH_AUTH_FAILED", Error: "invalid or expired mesh credentials"}
+	return "", time.Time{}, http.StatusUnauthorized, apiError{Code: "MESH_AUTH_FAILED", Error: "invalid or expired mesh credentials"}
 }
 
 func (c *Coordinator) handleJoin(w http.ResponseWriter, r *http.Request) {
@@ -575,7 +581,7 @@ func (c *Coordinator) touchNode(nodeID string, now time.Time, activeTasks int, a
 }
 
 func (c *Coordinator) handleStatus(w http.ResponseWriter, r *http.Request) {
-	if _, status, apiErr := c.authenticateNodeOrSecret(r); status != 0 {
+	if _, _, status, apiErr := c.authenticateNodeOrSecret(r); status != 0 {
 		writeMeshJSON(w, status, apiErr)
 		return
 	}
@@ -598,12 +604,37 @@ func (c *Coordinator) handleStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *Coordinator) handleEvents(w http.ResponseWriter, r *http.Request) {
-	if _, status, apiErr := c.authenticateNodeOrSecret(r); status != 0 {
+	nodeID, exp, status, apiErr := c.authenticateNodeOrSecret(r)
+	if status != 0 {
 		writeMeshJSON(w, status, apiErr)
 		return
 	}
+	ctx := r.Context()
+	if nodeID != "coordinator-admin" {
+		var cancel context.CancelFunc
+		if !exp.IsZero() {
+			remaining := exp.Sub(c.nowFn().UTC())
+			if remaining <= 0 {
+				writeMeshJSON(w, http.StatusUnauthorized, classifyAuthError(ErrTokenExpired))
+				return
+			}
+			ctx, cancel = context.WithTimeout(ctx, remaining)
+		} else {
+			ctx, cancel = context.WithCancel(ctx)
+		}
+		streamID, ok := c.registerSSECancel(nodeID, cancel)
+		if !ok {
+			cancel()
+			writeMeshJSON(w, http.StatusUnauthorized, classifyAuthError(ErrNodeRevoked))
+			return
+		}
+		defer func() {
+			c.unregisterSSECancel(nodeID, streamID)
+			cancel()
+		}()
+	}
 	topic := strings.TrimSpace(r.URL.Query().Get("topic"))
-	c.broker.ServeSSE(w, r, topic)
+	c.broker.ServeSSE(w, r.WithContext(ctx), topic)
 }
 
 func cloneNodeInfo(n *NodeInfo) NodeInfo {

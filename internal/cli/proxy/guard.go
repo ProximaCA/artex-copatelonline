@@ -67,6 +67,9 @@ func (p *Proxy) isHostInScope(hostPort string) bool {
 	if len(p.allowedHosts) == 0 {
 		return true
 	}
+	if strings.ContainsAny(hostPort, "/?#@ \t\r\n") {
+		return false
+	}
 	host := strings.ToLower(strings.TrimSpace(hostPort))
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
@@ -152,7 +155,7 @@ func (p *Proxy) validateAddr(addr netip.Addr) error {
 	}
 	if addr.Is4() {
 		b := addr.As4()
-		if b[0] == 100 && b[1] >= 64 && b[1] <= 127 {
+		if b[0] == 0 || b[0] >= 240 || (b[0] == 100 && b[1] >= 64 && b[1] <= 127) {
 			return ErrSSRFBlocked
 		}
 	}

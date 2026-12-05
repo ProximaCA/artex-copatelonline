@@ -334,6 +334,8 @@ func (dg *denseGraph) tarjanPrunedScope(target, forceInclude int) (localScope, b
 		disc[u], low[u] = timer, timer
 		dfsOrder[ordLen] = u
 		ordLen++
+		var biconnCand nodeBitset
+		hasBiconnCand := false
 		for _, e := range adj[u] {
 			if e.eid == parentEID {
 				continue
@@ -345,35 +347,60 @@ func (dg *denseGraph) tarjanPrunedScope(target, forceInclude int) (localScope, b
 				if low[v] < low[u] {
 					low[u] = low[v]
 				}
-				isSeparated := (u != target && low[v] >= disc[u]) || (u == target && low[v] > disc[u])
-				if isSeparated {
-					hasForced := false
-					if forceInclude >= 0 {
-						for k := subStart; k < ordLen; k++ {
-							if dfsOrder[k] == forceInclude {
-								hasForced = true
-								break
-							}
+				if low[v] < disc[u] {
+					continue
+				}
+				hasForced := false
+				if forceInclude >= 0 {
+					for k := subStart; k < ordLen; k++ {
+						if dfsOrder[k] == forceInclude {
+							hasForced = true
+							break
 						}
 					}
-					if !hasForced {
-						if u == target {
-							boundary.set(v)
-							for k := subStart; k < ordLen; k++ {
-								if dfsOrder[k] != v {
-									pruned.set(dfsOrder[k])
-								}
-							}
-						} else {
-							boundary.set(u)
-							for k := subStart; k < ordLen; k++ {
-								pruned.set(dfsOrder[k])
-							}
+				}
+				if hasForced {
+					continue
+				}
+				if low[v] > disc[u] {
+					// Bridge (u, v): v separates subtree dfsOrder[subStart:ordLen] from scope cleanly
+					// without freezing u (preserving all other unpruned parents of u).
+					boundary.set(v)
+					for k := subStart; k < ordLen; k++ {
+						if dfsOrder[k] != v {
+							pruned.set(dfsOrder[k])
 						}
+					}
+				} else if u != target && u != forceInclude {
+					// Multi-edge separated component attached at articulation point u:
+					// defer freezing u until we verify ALL incoming parents of u lie in separated components.
+					hasBiconnCand = true
+					for k := subStart; k < ordLen; k++ {
+						biconnCand.set(dfsOrder[k])
 					}
 				}
 			} else if disc[v] < low[u] {
 				low[u] = disc[v]
+			}
+		}
+		if hasBiconnCand {
+			allIncomingCovered := true
+			for _, edge := range dg.inEdges[u] {
+				for _, tail := range edge.tails {
+					if scope.has(tail) && !biconnCand.has(tail) {
+						allIncomingCovered = false
+						break
+					}
+				}
+				if !allIncomingCovered {
+					break
+				}
+			}
+			if allIncomingCovered {
+				boundary.set(u)
+				for w := range 8 {
+					pruned[w] |= biconnCand[w]
+				}
 			}
 		}
 	}

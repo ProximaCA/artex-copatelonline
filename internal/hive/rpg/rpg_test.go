@@ -247,3 +247,34 @@ func TestFleetClampingSanitizationEvictionAndCoalescedBatch(t *testing.T) {
 		t.Fatalf("expected 64 coalesced tasks claimed after reload, err=%v claimed=%d", err, bOp.TotalTasksClaimed)
 	}
 }
+
+func TestFleetManagerMonotonicLastWrittenSeqCR09(t *testing.T) {
+	dir := t.TempDir()
+	mgr := NewFleetManager(dir)
+	mgr.SetBatchWindow(0)
+
+	newer := defaultFleetRecord()
+	newer.OperatorName = "NewerOperator"
+	newer.Agents["bee-1"] = AgentProfile{AgentID: "bee-1", Role: "alchemist", XP: 500, Level: 4, TasksCompleted: 7}
+
+	stale := defaultFleetRecord()
+	stale.OperatorName = "StaleOperator"
+	stale.Agents["bee-1"] = AgentProfile{AgentID: "bee-1", Role: "alchemist", XP: 50, Level: 1, TasksCompleted: 1}
+
+	// Commit seq=2 first, then delayed lower-seq seq=1 in a subsequent batch -> disk MUST keep seq=2!
+	if err := mgr.commitSnapshot(2, newer, true); err != nil {
+		t.Fatalf("commit seq=2: %v", err)
+	}
+	if err := mgr.commitSnapshot(1, stale, true); err != nil {
+		t.Fatalf("commit stale seq=1: %v", err)
+	}
+
+	reloaded := NewFleetManager(dir)
+	res, err := reloaded.Query("bee-1", 0, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("Query reloaded: %v", err)
+	}
+	if res.Operator.OperatorName != "NewerOperator" || res.Agent == nil || res.Agent.XP != 500 || res.Agent.TasksCompleted != 7 {
+		t.Fatalf("stale seq=1 overwrote newer seq=2 on disk! got operator=%+v agent=%+v", res.Operator, res.Agent)
+	}
+}

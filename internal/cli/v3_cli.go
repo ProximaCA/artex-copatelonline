@@ -86,7 +86,7 @@ func runVerifyBundle(args []string, stdin io.Reader, stdout, stderr io.Writer) e
 	pubKeyHex := fs.String("pubkey", "", "optional hex-encoded Ed25519 public key pin")
 	requireWire := fs.Bool("require-wire-attested", false, "require every accepted receipt to carry a cpr2 proxy_wire WireWitness")
 	minWitnesses := fs.Int("min-witnesses", 0, "minimum distinct trusted external witness signatures required")
-	trustedWitnesses := fs.String("trusted-witnesses", "", "optional comma-separated hex-encoded trusted witness Ed25519 public keys")
+	trustedWitnesses := fs.String("trusted-witnesses", "", "comma-separated hex-encoded trusted witness Ed25519 public keys (required when --min-witnesses > 0)")
 	asJSON := fs.Bool("json", false, "output verification report as JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -140,7 +140,7 @@ func runArena(args []string, version string, stdout, stderr io.Writer) error {
 	_ = fs.Bool("compare", true, "run 3-way side-by-side comparison (unquoted vs v2.9 vs v4.0)")
 	seed := fs.Uint64("seed", arena.DefaultSeed, "deterministic RNG seed")
 	budget := fs.Float64("budget", arena.DefaultBudgetUSD, "campaign USD budget cap")
-	pack := fs.String("pack", arena.PackCore, "arena benchmark pack: core (4 targets) | full (10 targets)")
+	pack := fs.String("pack", arena.PackCore, "arena benchmark pack: core (4 loopback targets)")
 	byoa := fs.String("byoa", "", "optional external agent command benchmarked against live loopback arena targets")
 	agentCmd := fs.String("agent-cmd", "", "alias for --byoa")
 	outSVG := fs.String("out-svg", "", "optional output path for 1200x675 SVG chart")
@@ -287,7 +287,7 @@ func (c *arenaSwarmCinema) Addr() string { return c.addr }
 func (c *arenaSwarmCinema) Token() string { return c.token }
 
 func (c *arenaSwarmCinema) SwarmURL() string {
-	return fmt.Sprintf("http://%s/swarm#key=%s", c.addr, c.token)
+	return fmt.Sprintf("http://%s/swarm#key=%s", c.addr, url.QueryEscape(c.token))
 }
 
 func (c *arenaSwarmCinema) Publish(ev arena.Event) {

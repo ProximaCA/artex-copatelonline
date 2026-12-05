@@ -155,9 +155,12 @@ func runServe(args []string, version string, stdout, stderr io.Writer) error {
 	if err := applyServeProviderHourlyCaps(hv, *providerHourlyCaps); err != nil {
 		return err
 	}
-	_, pricingOverrideCount, err := loadServePricingCatalog(*pricingFile)
+	mergedPricing, pricingOverrideCount, err := loadServePricingCatalog(*pricingFile)
 	if err != nil {
 		return err
+	}
+	if pricingOverrideCount > 0 {
+		bridge.SetActivePricingCatalog(mergedPricing)
 	}
 
 	addr := net.JoinHostPort(*host, strconv.Itoa(*port))

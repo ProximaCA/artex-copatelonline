@@ -226,9 +226,8 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		linkedToResolve  string
 		linkedResStatus  string
 		dirty            bool
-		walSeq           uint64
 		walDelta         *walBoardDelta
-		walSnap          *SwarmBoard
+		walHandle        *walCommitHandle
 	)
 	res.Action = action
 	res.ProjectSlug = board.ProjectSlug
@@ -315,7 +314,7 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 			if dirty {
 				board.UpdatedUTC = nowUTC
 				recomputeBoardStats(board)
-				walSeq, walSnap = s.prepareBoardCommitLocked(slug, board, nil)
+				walHandle = s.enqueueBoardCommitLocked(slug, action, board, nil)
 			} else if !existedBefore {
 				rollback()
 			}
@@ -323,8 +322,8 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 			recomputeBoardStats(&snap)
 			res.Board = snap
 			s.boardMu.Unlock()
-			if dirty && s.baseDir != "" {
-				if pErr := s.commitBoardWAL(slug, walSeq, action, nil, walSnap); pErr != nil {
+			if walHandle != nil {
+				if pErr := s.waitBoardWAL(slug, walHandle); pErr != nil {
 					return BoardResult{}, pErr
 				}
 			}
@@ -358,7 +357,7 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		}
 		claimedCopy := cloneSwarmTask(*t)
 		res.Task = &claimedCopy
-		if res.SyncedTasks == 0 && existedBefore {
+		if !dirty && res.SyncedTasks == 0 && existedBefore {
 			tDelta := cloneSwarmTask(*t)
 			walDelta = &walBoardDelta{TargetURL: board.TargetURL, UpdatedUTC: nowUTC, UpsertTask: &tDelta}
 		}
@@ -777,7 +776,7 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 	if dirty {
 		board.UpdatedUTC = nowUTC
 		recomputeBoardStats(board)
-		walSeq, walSnap = s.prepareBoardCommitLocked(slug, board, walDelta)
+		walHandle = s.enqueueBoardCommitLocked(slug, action, board, walDelta)
 	} else if !existedBefore {
 		rollback()
 	}
@@ -788,8 +787,8 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 	res.Board = cloneSwarmBoard(board)
 	s.boardMu.Unlock()
 
-	if dirty && s.baseDir != "" {
-		if err := s.commitBoardWAL(slug, walSeq, action, walDelta, walSnap); err != nil {
+	if walHandle != nil {
+		if err := s.waitBoardWAL(slug, walHandle); err != nil {
 			return BoardResult{}, err
 		}
 	}

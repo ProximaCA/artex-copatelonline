@@ -999,4 +999,47 @@ func TestV4RoleModelsAndProviderHourlyStopCock(t *testing.T) {
 	if st := unauthStore.ProviderSpendStatus(time.Now().UTC()); st.GlobalSpentUSD != 0 {
 		t.Fatalf("expected unauthenticated HTTP session_authorize not to mutate provider spend ledger, got %+v", st)
 	}
+
+	// CR-03: Once ANY provider/global hourly cap is active, unauthenticated HTTP paid authorize MUST fail closed with UNAUTHORIZED (and still write no disk ledger!).
+	if _, err := unauthStore.UpdateRuntimeConfig(hive.RuntimeConfig{
+		ProviderHourlyCaps: map[string]float64{"global": 10.0},
+	}); err != nil {
+		t.Fatalf("unauthStore UpdateRuntimeConfig: %v", err)
+	}
+	unauthDenied := unauthSrv.executeTool(context.Background(), "copatel_session_authorize", json.RawMessage(fmt.Sprintf(`{"session_id":%q,"wave":1,"method":"M1_KNOWN_SIG","cost_usd":1.5,"estimated_ev_usd":50000,"provider":"anthropic"}`, unauthLaunch.SessionID)), httptest.NewRequest(http.MethodPost, "/mcp", nil))
+	uDenyRaw, _ := json.Marshal(unauthDenied.StructuredContent)
+	if !unauthDenied.IsError || !strings.Contains(string(uDenyRaw), apperr.CodeUnauthorized) {
+		t.Fatalf("expected UNAUTHORIZED on unauthenticated paid authorize while hourly caps active, got %s", string(uDenyRaw))
+	}
+	if _, statErr := os.Stat(filepath.Join(unauthDir, "_global", "provider_budget.json")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected denied unauthenticated HTTP authorize not to create provider_budget.json, statErr=%v", statErr)
+	}
+
+	// WR-03: Persisted "default" role model MUST NOT clobber explicit "scout" role model when caller overrides flagship_profile_id.
+	roleDir := t.TempDir()
+	roleStore, err := hive.NewStore(roleDir)
+	if err != nil {
+		t.Fatalf("NewStore role: %v", err)
+	}
+	if _, err := roleStore.UpdateRuntimeConfig(hive.RuntimeConfig{
+		RoleModels: map[string]string{
+			"default": "gemini-2.5-flash-lite",
+			"scout":   "gemini-2.5-flash",
+		},
+	}); err != nil {
+		t.Fatalf("roleStore UpdateRuntimeConfig: %v", err)
+	}
+	roleSrv := New(Config{Version: "v4.0.0", Hive: roleStore})
+	for range 50 {
+		pRes := roleSrv.executeTool(context.Background(), "copatel_plan", json.RawMessage(`{"budget_usd":100,"flagship_profile_id":"sonnet"}`), nil)
+		if pRes.IsError {
+			t.Fatalf("role plan failed: %+v", pRes)
+		}
+		var gotPlan planner.SwarmPlan
+		pRaw, _ := json.Marshal(pRes.StructuredContent)
+		_ = json.Unmarshal(pRaw, &gotPlan)
+		if gotPlan.RoutineModel != "gemini-2.5-flash" || gotPlan.FlagshipModel != "claude-sonnet-4" {
+			t.Fatalf("WR-03: default clobbered scout! got routine=%s flagship=%s", gotPlan.RoutineModel, gotPlan.FlagshipModel)
+		}
+	}
 }

@@ -51,19 +51,19 @@ copatel arena --compare --seed 42 --serve-swarm --open
 
 1. **Math Core v4 (`internal/bandit`, `internal/graph`, `internal/planner`, `internal/rci`)**:
    - **Empirical-Bayes Hierarchical Log-Odds Partial Pooling (`M1`)** + **Two-Sided Bernoulli CUSUM-LLR Changepoint Soft-Reset (`M4`)** for `~4×` faster WAF/hotfix adaptation.
-   - **Smith–Kadane $O(k \log k)$ Multi-Step Conjunctive Lookahead VoI (`M2`)** + **Tarjan Biconnected Cutset Pruning** (`512×256` hypergraph propagation cut **`20×`**, down to **`23.4 µs/op` / `16 allocs`**), eliminating premature halts on `$15k` 3-hop chains under tight `$6` budgets.
+   - **Smith–Kadane $O(k \log k)$ Multi-Step Conjunctive Lookahead VoI (`M2`)** + **Tarjan Biconnected Cutset Pruning** (`512×256` hypergraph propagation cut **`10.3×`**, down to **`44.1 µs/op` / `16 allocs`**), eliminating premature halts on `$15k` 3-hop chains under tight `$3–$6` budgets.
    - **Idempotent KL-Trust-Region Anchored RCI Priors (`M5`)** + unbiased Wave-1 share & smooth $C^\infty$ budget scaling (`M7`) + auto-volatile two-sample JSON diff (`0.0%` FP preserved).
 2. **Wire-Attested Intercept Proxy (`copatel proxy`) & Proof Vault v2 (`internal/proof`, `internal/cli/proxy`)**:
    - Pure-Go loopback HTTP/HTTPS intercept proxy (`--allow-hosts`, SSRF dialer guard, RPS limiter, `$/hr` stop-cock) hashing authentic upstream HTTP wire bytes + `tls_peer_cert_sha256` into `cpr2` `WireWitness` receipts.
    - **Explicit Trust-Boundary Distinction:** A local `copatel proxy` (`capture_source: "proxy_wire"`) cryptographically defeats **LLM prompt-injection & hallucinated evidence** (the model cannot fabricate upstream HTTP responses). Against an **adversarial host/prover**, add independent external coordinator witness co-signatures (`POST /api/v1/mesh/witness` verified via `--min-witnesses` & `--trusted-witnesses`).
-   - Replaced $O(N^2)$ vault rewrite with $O(1)$ `O_APPEND` + truncate-rollback (`1,000`-receipt append heap cut **`185×`**: `6,552 MB → 35.5 MB`), parallelized Ed25519 verification (**`1.17 ms`** for 100 receipts, **`5.5×` faster**), added compact `~4 KB` single-finding RFC 6962 `FindingProof` excerpts, and added `copatel export-report --format sarif|h1|ghsa`.
+   - Replaced $O(N^2)$ vault rewrite with $O(1)$ `O_APPEND` + truncate-rollback (`1,000`-receipt append heap cut **`206×`**: `6,552 MB → 31.8 MB`; `35.6 MB` in Go bench), parallelized Ed25519 verification (**`2.20 ms`** for 100 receipts / **`15.88 ms`** for 1,000 receipts, **`2.9–3.5×` faster**), added compact `~4 KB` single-finding RFC 6962 `FindingProof` excerpts, and added `copatel export-report --format sarif|h1|ghsa`.
 3. **Operator Control Plane — Task-Body Resume, Per-Role Models & Provider `$/hour` Stop-Cock**:
    - **Task-Body Session Resumption:** `copatel_swarm_board(action="checkpoint"|"reclaim"|"resume")` persists structured `resume_body` (`facts`, `leads`, `dead_ends`, `scratchpad`, `last_step`, `timeout_count`) directly on Kanban tasks, restorable via `copatel_session_restore(task_id=...)` so timed-out workers resume with zero cold re-discovery.
    - **Per-Role Model Config (Zero SQL):** Manage `scout`, `forager`, `alchemist`, `critic`, `wave1`, `wave2`, `default` models via `/swarm` v4 UI or `GET/PUT /api/v1/swarm/config` (atomic `0600` JSON, auto-applied on `/api/v1/plan`, `/api/v1/launch`, and MCP).
    - **Global Provider `$/hour` Stop-Cock:** Rolling 60-minute USD/hour spend caps (`COPATEL_PROVIDER_HOURLY_CAPS` or `/swarm` UI gauges) + instant 1-click **Emergency Stop** enforced fail-closed across MCP, HTTP (`429 Retry-After` / `503 EMERGENCY_STOP_ACTIVE`), and `copatel proxy`.
 4. **MCP Schema Diet (`-49.1%` Context Tax Every Turn) & Coalesced Delta WAL**:
-   - Serialized `tools/list` cut from `26,369 B` to **`13,433 B`** (strictly `16` tools, `0` advertised alias clutter, `100%` runtime alias acceptance, JSON Schema `enum`/`required` + MCP `2025-03-26` `annotations`).
-   - Compact delta WAL + 100% durable coalesced fleet persistence cut `N=1,000` concurrent board `p99` latency from `2,904 ms` to **`15.7 ms`** (`185×` tail reduction).
+   - Serialized `tools/list` cut from `26,369 B` to **`13,423 B`** (`13,467 B` wire; strictly `16` tools, `0` advertised alias clutter, `100%` runtime alias acceptance, JSON Schema `enum`/`required` + MCP `2025-03-26` `annotations`).
+   - Compact delta WAL + 100% durable coalesced fleet persistence boosted `N=1,000` concurrent board throughput **`35.2×`** (`338 → 11,911 ops/s`) and cut `p99` tail latency **`39.8×`** (`2,904 ms → 73.0 ms`; `18.5 ms` at `N=100`).
 5. **Mesh v2 (9-Domain RPC + CRDT + Revocation + Witness) & Flight-Recorder `/swarm` v4 Cinema**:
    - Commutative/associative/idempotent `MergeCRDT` (`crdt.merge`), atomic `0600` `revoked_nodes.json` (`401 MESH_NODE_REVOKED`, `copatel mesh revoke`), `POST /api/v1/mesh/witness`, and automatic `.local`/FQDN hostname sanitization on `copatel mesh join`.
    - `/swarm` v4 Cinema adds read-only `GET /api/v1/projects/{slug}/timeline` Flight-Recorder scrubber (`1x–8x`), pure-DOM Proof/VoI Inspector Drawer, 5-caste pixel sprites, live Cost-vs-EV sparkline, Role Models + `$/hr` Stop-Cock panels, zero-click `#key=` auto-connect, and honest `1200×675` PNG Proof Cards with real `ChainMerkleRoot` + `WIRE ATTESTED` badge.
@@ -97,7 +97,7 @@ Drop into any OSS security workflow or bounty intake pipeline to reject hallucin
 
 ## For Autonomous AI Agents — Direct Navigation
 
-> **AI Agents (Claude Code, Codex, Cursor, Antigravity, Windsurf, Cline):** tool count remains strictly **`16`** (`13,433 B` compact `tools/list`, `copatel-protocol/3.0`, 100% backward-compatible with `v1.0` & `v2.0`).
+> **AI Agents (Claude Code, Codex, Cursor, Antigravity, Windsurf, Cline):** tool count remains strictly **`16`** (`13,423 B` compact `tools/list`, `copatel-protocol/3.0`, 100% backward-compatible with `v1.0` & `v2.0`).
 
 | Resource for Agents | GitHub View | Raw Fetch URL (`curl -fsSL`) |
 |---|---|---|
@@ -113,7 +113,32 @@ Drop into any OSS security workflow or bounty intake pipeline to reject hallucin
 ## Empirical Benchmarks (Theory Tested in Practice)
 
 <!-- V4_BENCHMARK_TABLE -->
-*(Wave 4 live 4-way release evolution table `v2.2.2` vs. `v2.9.0` vs. `v3.0.0` vs. `v4.0.0` populated from live stripped static binaries.)*
+### Live 4-Way Release Evolution (`v2.2.2` → `v2.9.0` → `v3.0.0` → `v4.0.0`, `[MEASURED]`)
+
+Measured live on stripped static binaries (`darwin/arm64`, Go `1.26.5`, `CGO_ENABLED=0 -trimpath -ldflags="-s -w"`, Apple M5, 3-run medians):
+
+| Metric | `v2.2.2` (First) | `v2.9.0` | `v3.0.0` (Prev) | **`v4.0.0` (New)** | Improvement (`v4.0.0` vs `v3.0.0`) |
+|---|---:|---:|---:|---:|---|
+| Stripped Static Binary (`-s -w`, `0` deps) | `6.24 MiB` | `7.62 MiB` | `8.49 MiB` | **`9.49 MiB`** (`9,947,234 B`) | `+11.7%` (under `<10 MiB` target & `12 MiB` CI cap) |
+| Canonical MCP Tools (`tools/list`) | `6` | `16` | `16` | **`16`** | **`+0` schema bloat** |
+| **Live MCP `tools/list` Payload** | `3,973 B` | `24,796 B` | `26,369 B` | **`13,423 B`** (`13,467 B` wire) | **`-49.1%` context tax every turn** |
+| Max Non-Test File LOC (`>=1000` count) | `865` (`0`) | `1,951` (`9`) | `845` (`0`) | **`849` (`0`)** | `0` files `>=1000` LOC (`81` non-test files) |
+| Passing Go Test Packages | `7` | `9` | `15` (`v1`+`v2`) | **`20`** (`v1`+`v2`+`v3` conf.) | `+5` test packages (`100%` PASS) |
+| **`512×256` Hypergraph `Propagate`** | — | — | `455.1 µs` (`1,400` allocs) | **`44.1 µs` (`16` allocs)** | **`10.3×` faster · `-98.9%` allocs** |
+| **`100`-Receipt Offline Ed25519+Merkle Verify** | — | — | `6.42 ms` (`9,359` allocs) | **`2.20 ms` (`3,556` allocs)** | **`2.92×` faster · `-62.0%` allocs** (`1,000`: **`15.88 ms`**, `3.47×`) |
+| **`1,000`-Receipt Vault `Append` Heap** | — | — | `6,551.9 MB` (`O(N²)`) | **`31.8 MB`** (`35.6 MB` Go bench, `O(N)`) | **`206.4×` heap cut** (`7.69s → 3.87s`) |
+| **`N=1,000` Concurrent Board WAL (`ops/s` · `p99`)** | — | — | `337.9 ops/s` · `2,903.9 ms` | **`11,910.8 ops/s` · `73.0 ms`** | **`35.2×` throughput · `39.8×` p99 cut** (`N=100`: `18.5 ms`) |
+| **Colony `Record` + Brainstorm (`hive`)** | — | — | `43.0 µs` (`8,500 B`) | **`15.1 µs` (`5,943 B`)** | **`2.84×` faster · `-30.1%` bytes** |
+
+**Built-In Reproducible Arena (`copatel arena --compare --seed 42`, `copatel-arena/2.0`, `0` Docker / `0` API keys):**
+
+| Budget Cap | Regime | Spend | Banked | Target-D | Collisions | Verified / FP | Verified EV | ROI | Offline `cpr1` Proofs |
+|---:|---|---:|---:|---:|---:|---|---:|---:|---|
+| **`$3.00`** | `unquoted-swarm` / `v2.9` / **`v4.0`** | `$3.00` / `$2.89` / **`$2.18`** | `0%` / `3.7%` / **`27.3%`** | `100%` / `76%` / **`100%`** | `30.0%` / `0%` / **`0%`** | `1/3` / `2/0` / **`3/0`** | `$4.5k` / `$19.5k` / **`$27.5k`** | `1,500x` / `6,747x` / **`12,614.7x`** | **`5 VERIFIED` (`0.67 ms`)** (`v3.0` missed `$15k` chain!) |
+| **`$6.00`** | `unquoted-swarm` / `v2.9` / **`v4.0`** | `$5.71` / `$4.70` / **`$2.36`** | `4.8%` / `21.7%` / **`60.7%`** | `0%` / `4%` / **`88.0%`** | `30.4%` / `0%` / **`0%`** | `2/6` / `3/0` / **`3/0`** | `$12.5k` / `$27.5k` / **`$27.5k`** | `2,189x` / `5,851x` / **`11,652.5x`** | **`6 VERIFIED` (`0.73 ms`)** (`+120%` EV vs `v3.0` `$12.5k`!) |
+| **`$12.00`** | `unquoted-swarm` / `v2.9` / **`v4.0`** | `$7.15` / `$4.70` / **`$2.36`** | `40.4%` / `60.8%` / **`80.3%`** | `0%` / `52%` / **`94.0%`** | `45.2%` / `0%` / **`0%`** | `2/6` / `3/0` / **`3/0`** | `$12.5k` / `$27.5k` / **`$27.5k`** | `1,748x` / `5,851x` / **`11,652.5x`** | **`6 VERIFIED` (`0.73–0.84 ms`)** + signed scorecard |
+
+*Standalone CLI verification (`copatel_v400` on `arena-proofs-v4.json`): `doctor` `6/6 OK` (`436 µs`) · `verify-bundle` **`825 µs` (`exit 0`, `goodhart=1.00x`)**, body tamper `30 µs` (`exit 2`), chain tamper `417 µs` (`exit 3`), bad pubkey `6 µs` (`exit 4`) · `export-report --format sarif` valid SARIF `2.1.0` (`7,620 B`, `3` results) · live Task-Body Resume (`epoch 1→3`), Per-Role Models (`GET/PUT /api/v1/swarm/config`), and Provider `$/hr` Stop-Cock (`429 PROVIDER_HOURLY_BUDGET_EXCEEDED`) all PASS.*
 <!-- /V4_BENCHMARK_TABLE -->
 
 ### Historical Foundation (`cyber-matrix-bench`, `v2.2.2`–`v3.0.0` `[MEASURED]`)

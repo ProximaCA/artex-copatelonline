@@ -23,6 +23,7 @@ type httpSessionRestoreRequest struct {
 	TargetURL     string  `json:"target_url"`
 	Target        string  `json:"target"`
 	URL           string  `json:"url"`
+	TaskMode      string  `json:"task_mode"`
 	Project       string  `json:"project"`
 	ProjectID     string  `json:"project_id"`
 	BudgetUSD     float64 `json:"budget_usd"`
@@ -64,9 +65,9 @@ func (e *Engine) handleSessionRestore(w http.ResponseWriter, r *http.Request) {
 	}
 	targetURL := firstNonEmptyHTTP(req.TargetURL, req.Target, req.URL)
 	if targetURL != "" {
-		cleanTarget, err := mcp.ValidateTargetURL(targetURL)
+		cleanTarget, err := mcp.ValidateTargetURLForMode(targetURL, req.TaskMode)
 		if err != nil {
-			writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "Provide an http:// or https:// target URL with a non-empty host.", false))
+			writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "Provide a valid target_url (http://, https://, or repo:///local:// when task_mode=improve).", false))
 			return
 		}
 		targetURL = cleanTarget
@@ -76,11 +77,11 @@ func (e *Engine) handleSessionRestore(w http.ResponseWriter, r *http.Request) {
 	taskID := firstNonEmptyHTTP(req.TaskID, req.Task)
 	projectSlug := firstNonEmptyHTTP(req.Project, req.ProjectID)
 	if taskID != "" && expID == "" && tok == "" {
-		resolvedSlug := hive.SlugifyTarget(targetURL, projectSlug)
-		if resolvedSlug == "" {
+		if targetURL == "" && projectSlug == "" {
 			writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, "project or target_url is required with task_id", "Pass project (or target_url) alongside task_id.", false))
 			return
 		}
+		resolvedSlug := hive.SlugifyTarget(targetURL, projectSlug)
 		taskRes, err := e.hive.RestoreTaskContext(resolvedSlug, taskID)
 		if err != nil {
 			status := http.StatusBadRequest

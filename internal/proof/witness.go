@@ -147,9 +147,22 @@ func VerifyFindingProofWithOptions(excerpt FindingProof, opts VerifyOptions) Ver
 	if rec.Version != ReceiptVersion {
 		return fail(ExitBrokenChain, CodeBrokenChain, "receipt has unsupported version", 0)
 	}
+	if rec.Seq == 1 && rec.PrevReceiptHash != excerpt.GenesisHash {
+		return fail(ExitBrokenChain, CodeBrokenChain, "first receipt prev_receipt_hash does not match genesis_hash", 0)
+	}
 	res, verr := verifySingleReceiptCore(rec, excerpt.ProjectSlug, excerpt.ExplorationID, excerpt.SignerPubKey, emptyBaseHash, opts.RequireWireAttested)
 	if verr != nil {
 		return fail(verr.exitCode, verr.code, verr.msg, 0)
+	}
+	if opts.ReEval != nil && !res.hasRedacted {
+		recomputed, rerr := opts.ReEval(rec)
+		if rerr != nil {
+			return fail(ExitTamper, CodeTamper, "finding proof deterministic re-evaluation failed", 0)
+		}
+		reHash, herr := computeVerdictHash(recomputed, rec.RulesetVersion)
+		if herr != nil || reHash != res.verdictHash {
+			return fail(ExitTamper, CodeTamper, "finding proof verdict disagrees with deterministic validator", 0)
+		}
 	}
 	recChainRoot, derr := decodeHash32(rec.ChainMerkleRoot)
 	if derr != nil {
@@ -367,6 +380,13 @@ func buildWitnessSignPayload(kind, witnessID, signedAtUTC, targetHex, rootHex st
 }
 
 func verifyWitnessAttestation(att WitnessAttestation, targetHex, rootHex string, seqOrCount uint64) bool {
+	if att.Kind != strings.TrimSpace(att.Kind) ||
+		att.WitnessID != strings.TrimSpace(att.WitnessID) ||
+		att.SignedAtUTC != strings.TrimSpace(att.SignedAtUTC) ||
+		att.PubKeyHex != strings.ToLower(strings.TrimSpace(att.PubKeyHex)) ||
+		att.SignatureHex != strings.ToLower(strings.TrimSpace(att.SignatureHex)) {
+		return false
+	}
 	pubKey, err := decodePubKey(att.PubKeyHex)
 	if err != nil {
 		return false
@@ -383,13 +403,19 @@ func verifyWitnessAttestation(att WitnessAttestation, targetHex, rootHex string,
 }
 
 func verifyBundleWitnessPolicy(b Bundle, opts VerifyOptions) (int, error) {
+	if opts.MinWitnesses > 0 && len(opts.TrustedWitnessPubKeys) == 0 {
+		return 0, errors.New("trusted_witness_pubkeys must be configured when min_witnesses > 0")
+	}
 	seen := make(map[string]struct{}, len(b.WitnessSigs))
 	for _, att := range b.WitnessSigs {
+		if _, self := matchPubKey(att.PubKeyHex, b.SignerPubKey); self {
+			return 0, errors.New("signer self-witnessing is forbidden")
+		}
 		if !VerifyBundleWitness(b, att) {
 			return 0, errors.New("bundle witness co-signature verification failed")
 		}
 		if isTrustedWitness(att.PubKeyHex, opts.TrustedWitnessPubKeys) {
-			seen[strings.ToLower(strings.TrimSpace(att.PubKeyHex))] = struct{}{}
+			seen[att.PubKeyHex] = struct{}{}
 		}
 	}
 	bundleCount := len(seen)
@@ -403,8 +429,11 @@ func verifyBundleWitnessPolicy(b Bundle, opts VerifyOptions) (int, error) {
 	for _, rec := range b.Receipts {
 		recSeen := make(map[string]struct{}, len(rec.WitnessSigs))
 		for _, att := range rec.WitnessSigs {
+			if _, self := matchPubKey(att.PubKeyHex, b.SignerPubKey); self {
+				return 0, errors.New("signer self-witnessing is forbidden")
+			}
 			if isTrustedWitness(att.PubKeyHex, opts.TrustedWitnessPubKeys) {
-				recSeen[strings.ToLower(strings.TrimSpace(att.PubKeyHex))] = struct{}{}
+				recSeen[att.PubKeyHex] = struct{}{}
 			}
 		}
 		if len(recSeen) < minPerReceipt {
@@ -418,21 +447,30 @@ func verifyBundleWitnessPolicy(b Bundle, opts VerifyOptions) (int, error) {
 }
 
 func verifyExcerptWitnessPolicy(fp FindingProof, opts VerifyOptions) (int, error) {
+	if opts.MinWitnesses > 0 && len(opts.TrustedWitnessPubKeys) == 0 {
+		return 0, errors.New("trusted_witness_pubkeys must be configured when min_witnesses > 0")
+	}
 	seen := make(map[string]struct{}, len(fp.WitnessSigs)+len(fp.Receipt.WitnessSigs))
 	for _, att := range fp.WitnessSigs {
+		if _, self := matchPubKey(att.PubKeyHex, fp.SignerPubKey); self {
+			return 0, errors.New("signer self-witnessing is forbidden")
+		}
 		if !verifyWitnessAttestation(att, fp.GenesisHash, fp.ChainMerkleRoot, fp.TreeSize) {
 			return 0, errors.New("finding proof bundle witness co-signature verification failed")
 		}
 		if isTrustedWitness(att.PubKeyHex, opts.TrustedWitnessPubKeys) {
-			seen[strings.ToLower(strings.TrimSpace(att.PubKeyHex))] = struct{}{}
+			seen[att.PubKeyHex] = struct{}{}
 		}
 	}
 	for _, att := range fp.Receipt.WitnessSigs {
+		if _, self := matchPubKey(att.PubKeyHex, fp.SignerPubKey); self {
+			return 0, errors.New("signer self-witnessing is forbidden")
+		}
 		if !VerifyReceiptWitness(fp.Receipt, att) {
 			return 0, errors.New("finding proof receipt witness co-signature verification failed")
 		}
 		if isTrustedWitness(att.PubKeyHex, opts.TrustedWitnessPubKeys) {
-			seen[strings.ToLower(strings.TrimSpace(att.PubKeyHex))] = struct{}{}
+			seen[att.PubKeyHex] = struct{}{}
 		}
 	}
 	if opts.MinWitnesses > 0 && len(seen) < opts.MinWitnesses {

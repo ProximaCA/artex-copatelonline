@@ -1061,3 +1061,36 @@ func TestEvaluateWithOptionsWireWitness(t *testing.T) {
 		t.Fatalf("expected persisted WireWitness capture_id %q, got %+v", ww.CaptureID, b2.Receipts[0].WireWitness)
 	}
 }
+
+func TestSessionEvaluateMapsSemanticMethodsToCanonicalBanditArmsWR06(t *testing.T) {
+	sess := NewSession("wr06-bandit-arms", planner.Compute(planner.PlanRequest{
+		TargetURL: "https://api.example.com",
+		BudgetUSD: 50,
+	}, nil))
+	v := sess.EvaluateWithOptions(EvidenceBundle{
+		TargetURL:    "https://api.example.com/proxy?url=http://169.254.169.254/latest/meta-data/iam",
+		Layer:        "API",
+		Method:       "IDOR",
+		HTTPMethod:   "GET",
+		StatusCode:   200,
+		RequestRaw:   "GET /proxy HTTP/1.1",
+		ResponseBody: `{"AccessKeyId":"ASIAIOSFODNN7EXAMPLE","SecretAccessKey":"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"}`,
+	}, EvalOptions{})
+	if !v.Accepted {
+		t.Fatalf("expected accepted verdict, got %+v", v)
+	}
+
+	snap := sess.BanditSnapshot()
+	foundCanonical := false
+	for _, arm := range snap.Arms {
+		if arm.Key.Method == "AUTHZ" || arm.Key.Method == "IDOR" {
+			t.Fatalf("WR-06: semantic method leaked into orphan bandit arm: %+v", arm.Key)
+		}
+		if arm.Key.Layer == planner.LayerBackend && arm.Key.Method == MethodConfigEnum && arm.Hits > 0 {
+			foundCanonical = true
+		}
+	}
+	if !foundCanonical {
+		t.Fatalf("WR-06: expected IDOR hit recorded on canonical (L2_BACKEND, M2_CONFIG_ENUM) arm, got arms=%+v", snap.Arms)
+	}
+}

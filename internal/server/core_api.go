@@ -37,7 +37,9 @@ func (e *Engine) handlePlan(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.PolicyMode = normPolicy
-	e.applyStoredRoleModels(&req)
+	if e.authorizedProjectAccess(r) {
+		e.applyStoredRoleModels(&req)
+	}
 	if r.URL.Query().Get("source") != "ui" {
 		e.telemetry.TrackHTTP(r, "api_plan", "", req.BudgetMode)
 	}
@@ -146,14 +148,16 @@ func (e *Engine) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.PolicyMode = normPolicy
-	e.applyStoredRoleModels(&req)
-	if _, allowed := e.enforceProviderBudgetHTTP(w, resolveHTTPProvider(lreq.Provider, &req), 0); !allowed {
+	if e.authorizedProjectAccess(r) {
+		e.applyStoredRoleModels(&req)
+	}
+	if _, allowed := e.enforceProviderBudgetHTTP(w, resolveHTTPProvider(lreq.Provider, &req), minLaunchReserveUSD); !allowed {
 		return
 	}
 	if strings.TrimSpace(req.TargetURL) != "" {
-		cleanTarget, err := mcp.ValidateTargetURL(req.TargetURL)
+		cleanTarget, err := mcp.ValidateTargetURLForMode(req.TargetURL, req.TaskMode)
 		if err != nil {
-			writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "Provide an http:// or https:// target URL with a non-empty host.", false))
+			writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "Provide a valid target_url (http://, https://, or repo:///local:// when task_mode=improve).", false))
 			return
 		}
 		req.TargetURL = cleanTarget
@@ -281,13 +285,13 @@ func (e *Engine) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	costUSD := req.resolvedCost()
-	prov, allowed := e.enforceProviderBudgetHTTP(w, req.Provider, costUSD)
-	if !allowed {
-		return
-	}
 	branch := req.resolvedBranch()
 	ep := req.resolvedEndpoint()
 	if e.authorizedProjectAccess(r) {
+		prov, allowed := e.enforceProviderBudgetHTTP(w, req.Provider, costUSD)
+		if !allowed {
+			return
+		}
 		targetURL, projSlug, pctx := e.buildAuthorizeContext(sess, req.Wave, req.Method, branch, ep)
 		pctx.Layer = strings.TrimSpace(req.Layer)
 		pctx.ChainDepth = req.ChainDepth
@@ -307,6 +311,9 @@ func (e *Engine) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 			_ = e.refreshHTTPCheckpoint(id, targetURL, projSlug, "", summary)
 		}
 		writeJSON(w, http.StatusOK, dec)
+		return
+	}
+	if !e.enforceUnauthAuthorizeBudgetGuard(w) {
 		return
 	}
 	pctx := validator.ProbeContext{

@@ -101,7 +101,7 @@ func (c *Client) FetchProfiles(ctx context.Context) ([]planner.ModelProfile, err
 
 func (c *Client) fetchProfiles(callerCtx context.Context, maxWait time.Duration) ([]planner.ModelProfile, error) {
 	if !c.Enabled() {
-		return planner.DefaultCatalog(), nil
+		return DefaultProfiles(), nil
 	}
 	if callerCtx != nil && callerCtx.Err() != nil {
 		return nil, callerCtx.Err()
@@ -166,7 +166,7 @@ func (c *Client) fetchProfiles(callerCtx context.Context, maxWait time.Duration)
 		})
 	}
 	if len(out) == 0 {
-		def := planner.DefaultCatalog()
+		def := DefaultProfiles()
 		c.recordSuccess(def)
 		return def, nil
 	}
@@ -177,7 +177,7 @@ func (c *Client) fetchProfiles(callerCtx context.Context, maxWait time.Duration)
 // FetchProfilesCached returns live ARTEX profiles when healthy or falls back in 0ms to cached/catalog profiles when the circuit breaker is open.
 func (c *Client) FetchProfilesCached(ctx context.Context) []planner.ModelProfile {
 	if !c.Enabled() {
-		return planner.DefaultCatalog()
+		return DefaultProfiles()
 	}
 	c.mu.Lock()
 	open := time.Now().Before(c.openUntil)
@@ -191,7 +191,7 @@ func (c *Client) FetchProfilesCached(ctx context.Context) []planner.ModelProfile
 		if len(cached) > 0 {
 			return cached
 		}
-		return planner.DefaultCatalog()
+		return DefaultProfiles()
 	}
 
 	profs, err := c.fetchProfiles(ctx, defaultCachedTimeout)
@@ -201,7 +201,7 @@ func (c *Client) FetchProfilesCached(ctx context.Context) []planner.ModelProfile
 	if len(cached) > 0 {
 		return cached
 	}
-	return planner.DefaultCatalog()
+	return DefaultProfiles()
 }
 
 // ProbeSessionBridge performs a non-blocking health and task-state check for session_status, fast-failing in 0ms when the breaker is open.

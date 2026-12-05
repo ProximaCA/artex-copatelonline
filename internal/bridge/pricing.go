@@ -9,9 +9,52 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
 )
+
+var (
+	activePricingMu      sync.RWMutex
+	activePricingCatalog []planner.ModelProfile
+)
+
+// SetActivePricingCatalog installs a merged pricing catalog override used by DefaultProfiles and ResolveProfile.
+// Passing an empty slice clears the override and reverts to planner.DefaultCatalog.
+func SetActivePricingCatalog(profiles []planner.ModelProfile) {
+	activePricingMu.Lock()
+	defer activePricingMu.Unlock()
+	if len(profiles) == 0 {
+		activePricingCatalog = nil
+		return
+	}
+	activePricingCatalog = append([]planner.ModelProfile(nil), profiles...)
+}
+
+// DefaultProfiles returns a defensive copy of the active pricing catalog override when set, or planner.DefaultCatalog.
+func DefaultProfiles() []planner.ModelProfile {
+	activePricingMu.RLock()
+	active := activePricingCatalog
+	activePricingMu.RUnlock()
+	if len(active) > 0 {
+		return append([]planner.ModelProfile(nil), active...)
+	}
+	return planner.DefaultCatalog()
+}
+
+// ResolveProfile looks up a model profile by ID or model name from DefaultProfiles.
+func ResolveProfile(idOrModel string) (planner.ModelProfile, bool) {
+	key := strings.ToLower(strings.TrimSpace(idOrModel))
+	if key == "" {
+		return planner.ModelProfile{}, false
+	}
+	for _, p := range DefaultProfiles() {
+		if strings.ToLower(strings.TrimSpace(p.ID)) == key || strings.ToLower(strings.TrimSpace(p.Model)) == key {
+			return p, true
+		}
+	}
+	return planner.ModelProfile{}, false
+}
 
 const (
 	maxPricingFileBytes = 1 << 20 // 1 MiB

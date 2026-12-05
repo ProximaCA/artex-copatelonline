@@ -163,15 +163,28 @@ func (s *Session) ensureBanditLocked() {
 	s.policyMode = s.banditEng.Mode()
 }
 
+func mapToBanditMethod(raw string) string {
+	m, _ := NormalizeMethod(raw)
+	switch strings.ToLower(strings.TrimSpace(m)) {
+	case strings.ToLower(MethodKnownSig):
+		return MethodKnownSig
+	case strings.ToLower(MethodConfigEnum), "authz", "authn", "cors":
+		return MethodConfigEnum
+	case strings.ToLower(MethodLogicChain), "injection", "ssrf", "race":
+		return MethodLogicChain
+	default:
+		return MethodConfigEnum
+	}
+}
+
 func (s *Session) resolveArmKeyLocked(layer, method, tier string) bandit.ArmKey {
 	l, _ := NormalizeLayer(layer)
 	if l == "" && len(s.Plan.ActiveLayers) > 0 {
 		l = s.Plan.ActiveLayers[0]
 	}
-	m, _ := NormalizeMethod(method)
 	return bandit.ArmKey{
 		Layer:     l,
-		Method:    m,
+		Method:    mapToBanditMethod(method),
 		AssetTier: tier,
 	}.Normalize()
 }

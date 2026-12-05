@@ -73,7 +73,13 @@
           chain_merkle_root: '9c1d4b80a3e7f521604d8c9a2e1f3b709c1d4b80a3e7f521604d8c9a2e1f3b70',
           timestamp_utc: '2026-12-05T12:00:05Z',
           verdict: { accepted: true, resolved_asset_tier: 'A2_MED', expected_value_usd: 4500, reason: 'cross-principal BOLA differential proof' },
-          wire_witness: { capture_source: 'proxy_wire', capture_id: 'cap-8a4f91e0', tls_sni: 'demo.internal' },
+          wire_witness: {
+            capture_source: 'proxy_wire',
+            capture_id: 'cap-8a4f91e0',
+            tls_sni: 'demo.internal',
+            wire_req_sha256: '8a4f91e0c7b2d4a9103f8e662b1c7a4f8a4f91e0c7b2d4a9103f8e662b1c7a4f',
+            wire_resp_sha256: '1b2c3d4e5f60718293a4b5c6d7e8f9011b2c3d4e5f60718293a4b5c6d7e8f901'
+          },
           evidence_chunks: [{ kind: 'req', text: 'GET /api/v2/invoices/1002 HTTP/1.1' }, { kind: 'resp', text: 'HTTP/1.1 200 OK {"tenant":"other","total":4500}' }],
           endpoint: '/api/v2/invoices/1002'
         },
@@ -83,7 +89,13 @@
           chain_merkle_root: '4b7e2f19c8a1d3057e92a4c6f0b18e3d4b7e2f19c8a1d3057e92a4c6f0b18e3d',
           timestamp_utc: '2026-12-05T12:00:14Z',
           verdict: { accepted: true, resolved_asset_tier: 'A2_MED', expected_value_usd: 3500, reason: 'privileged token exchange confirmed' },
-          wire_witness: { capture_source: 'proxy_wire', capture_id: 'cap-3d91c4f2', tls_sni: 'demo.internal' },
+          wire_witness: {
+            capture_source: 'proxy_wire',
+            capture_id: 'cap-3d91c4f2',
+            tls_sni: 'demo.internal',
+            wire_req_sha256: '3d91c4f2a608e5b17c22d904a8f1e6b33d91c4f2a608e5b17c22d904a8f1e6b3',
+            wire_resp_sha256: '2c3d4e5f60718293a4b5c6d7e8f901122c3d4e5f60718293a4b5c6d7e8f90112'
+          },
           evidence_chunks: [{ kind: 'req', text: 'POST /api/v1/tokens/exchange HTTP/1.1' }, { kind: 'resp', text: 'HTTP/1.1 200 OK {"scope":"admin:payout"}' }],
           endpoint: '/api/v1/tokens/exchange'
         },
@@ -93,7 +105,13 @@
           chain_merkle_root: 'e73a91c50b4d8f2619a0c3e75d1b842fe73a91c50b4d8f2619a0c3e75d1b842f',
           timestamp_utc: '2026-12-05T12:00:26Z',
           verdict: { accepted: true, resolved_asset_tier: 'A3_CRITICAL', expected_value_usd: 11500, reason: '3-hop payout escalation verified' },
-          wire_witness: { capture_source: 'proxy_wire', capture_id: 'cap-f17c2b90', tls_sni: 'demo.internal' },
+          wire_witness: {
+            capture_source: 'proxy_wire',
+            capture_id: 'cap-f17c2b90',
+            tls_sni: 'demo.internal',
+            wire_req_sha256: 'f17c2b90e4d81a63b905c14f7e2a8d11f17c2b90e4d81a63b905c14f7e2a8d11',
+            wire_resp_sha256: '3d4e5f60718293a4b5c6d7e8f90112233d4e5f60718293a4b5c6d7e8f9011223'
+          },
           evidence_chunks: [{ kind: 'req', text: 'POST /api/internal/admin/payouts HTTP/1.1' }, { kind: 'resp', text: 'HTTP/1.1 201 Created {"payout_id":"pay_9001"}' }],
           endpoint: '/api/internal/admin/payouts'
         }
@@ -552,6 +570,13 @@
     if (el) el.textContent = String(val == null ? '' : val);
   }
 
+  function isValidProxyWireWitness(w) {
+    if (!w || typeof w !== 'object') return false;
+    if (String(w.capture_source || '').trim().toLowerCase() !== 'proxy_wire') return false;
+    var hex64 = /^[0-9a-f]{64}$/i;
+    return hex64.test(String(w.wire_req_sha256 || '').trim()) && hex64.test(String(w.wire_resp_sha256 || '').trim());
+  }
+
   function computeProofStats(proofs) {
     var list = Array.isArray(proofs) ? proofs : [];
     var accepted = 0;
@@ -561,7 +586,7 @@
       var p = list[i];
       var v = p && typeof p.verdict === 'object' && p.verdict !== null ? p.verdict : null;
       if (p && (p.accepted || (v && v.accepted))) accepted++;
-      if (p && p.wire_witness) wireCount++;
+      if (p && isValidProxyWireWitness(p.wire_witness)) wireCount++;
       if (p && p.chain_merkle_root) latestRoot = String(p.chain_merkle_root);
     }
     var fpText = list.length === 0 ? '0.0% FP' : (((list.length - accepted) / list.length) * 100).toFixed(1) + '% rej';
@@ -690,11 +715,12 @@
           ? '$' + Math.round(Number(verdictObj.expected_value_usd)).toLocaleString('en-US')
           : '';
         var detailText = p.endpoint || (evUSD ? tier + ' · ' + evUSD : tier);
-        var badgeText = p.wire_witness ? 'WIRE ATTESTED' : (accepted ? 'Ed25519 OK' : (verdictObj ? (verdictObj.reason || 'REJECTED') : String(p.verdict || 'REJECTED')));
+        var validWire = isValidProxyWireWitness(p.wire_witness);
+        var badgeText = validWire ? 'WIRE ATTESTED' : (accepted ? 'Ed25519 OK' : (verdictObj ? (verdictObj.reason || 'REJECTED') : String(p.verdict || 'REJECTED')));
 
         var card = mkEl('div', 'proof-card' + (accepted ? ' proof-card-verified' : ''));
         var hash = String(p.receipt_hash || 'pending').slice(0, 20);
-        card.appendChild(mkEl('div', 'proof-hash', (p.wire_witness ? 'cpr2 · ' : 'cpr1 · ') + hash + '…'));
+        card.appendChild(mkEl('div', 'proof-hash', (validWire ? 'cpr2 · ' : 'cpr1 · ') + hash + '…'));
         var meta = mkEl('div', 'proof-meta');
         meta.appendChild(mkEl('span', '', detailText));
         meta.appendChild(mkEl('span', accepted ? 'badge badge-emerald' : 'badge badge-amber', badgeText));
@@ -714,6 +740,7 @@
   window.CopatelColony = {
     init: init,
     createDemoSnapshot: createDemoSnapshot,
+    isValidProxyWireWitness: isValidProxyWireWitness,
     computeProofStats: computeProofStats,
     syncAgents: syncAgents,
     triggerRipple: triggerRipple,

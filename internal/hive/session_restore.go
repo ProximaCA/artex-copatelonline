@@ -241,7 +241,7 @@ func (s *Store) UpsertCheckpoint(in CheckpointInput) (RestoreHook, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	key, err := s.ensureRestoreKeyLocked(slug)
+	key, err := s.loadRestoreKeyReadOnlyLocked(slug)
 	if err != nil {
 		return RestoreHook{}, err
 	}
@@ -290,6 +290,14 @@ func (s *Store) UpsertCheckpoint(in CheckpointInput) (RestoreHook, error) {
 	}
 	cp.LastActivityUTC = nowUTC
 
+	var prov restoreKeyProvision
+	if len(key) < 16 {
+		key, prov, err = s.provisionRestoreKeyLocked(slug)
+		if err != nil {
+			return RestoreHook{}, err
+		}
+	}
+
 	cacheKey := checkpointCacheKey(slug, expID)
 	var prevCopy *ExplorationCheckpoint
 	if existing != nil {
@@ -316,6 +324,7 @@ func (s *Store) UpsertCheckpoint(in CheckpointInput) (RestoreHook, error) {
 		if evictedKey != "" && evictedVal != nil {
 			s.checkpoints[evictedKey] = evictedVal
 		}
+		s.rollbackRestoreKeyLocked(slug, prov)
 		s.lastPersistErr = err
 		return RestoreHook{}, err
 	}
@@ -426,7 +435,7 @@ func (s *Store) VerifyAndRestoreCheckpoint(in RestoreInput) (RestoreResult, erro
 		return RestoreResult{}, err
 	}
 
-	warm, brief, savings := s.buildWarmContextReadOnlyLocked(&updated, in.Workers)
+	warm, brief, savings := s.buildWarmContextReadOnlyLocked(&updated, in.Workers, now)
 	freshToken := signRestoreToken(key, updated.ExplorationID, updated.ProjectSlug, updated.ExpiresUnix)
 	hook := RestoreHook{
 		ExplorationID: updated.ExplorationID,
@@ -451,7 +460,7 @@ func (s *Store) VerifyAndRestoreCheckpoint(in RestoreInput) (RestoreResult, erro
 	}, nil
 }
 
-func (s *Store) buildWarmContextReadOnlyLocked(cp *ExplorationCheckpoint, workers int) (WarmContext, ProjectBrief, ContextSavingsEstimate) {
+func (s *Store) buildWarmContextReadOnlyLocked(cp *ExplorationCheckpoint, workers int, now time.Time) (WarmContext, ProjectBrief, ContextSavingsEstimate) {
 	if workers <= 0 {
 		workers = 8
 	}
@@ -565,7 +574,7 @@ func (s *Store) buildWarmContextReadOnlyLocked(cp *ExplorationCheckpoint, worker
 		}
 		bs := bCopy.Stats
 		brief.BoardSummary = &bs
-		for _, t := range claimableTasksSorted(bCopy.Tasks, "", time.Now().UTC()) {
+		for _, t := range claimableTasksSorted(bCopy.Tasks, "", now) {
 			if len(brief.TopUnclaimedTasks) >= 4 {
 				break
 			}
@@ -749,11 +758,11 @@ func (s *Store) persistCheckpointLocked(cp *ExplorationCheckpoint) error {
 		}
 		return safeStorageErr(ErrCheckpointStorage, "write", cp.ProjectSlug+"/"+checkpointsDirName+"/"+fileName, err)
 	}
-	s.pruneProjectCheckpointsLocked(cpDir, fileName)
+	s.pruneProjectCheckpointsLocked(cp.ProjectSlug, cpDir, fileName)
 	return nil
 }
 
-func (s *Store) pruneProjectCheckpointsLocked(cpDir, keepFile string) {
+func (s *Store) pruneProjectCheckpointsLocked(slug, cpDir, keepFile string) {
 	entries, err := os.ReadDir(cpDir)
 	if err != nil || len(entries) <= maxCheckpointsPerProject {
 		return
@@ -780,9 +789,43 @@ func (s *Store) pruneProjectCheckpointsLocked(cpDir, keepFile string) {
 		return items[i].name < items[j].name
 	})
 	excess := (len(items) + 1) - maxCheckpointsPerProject
-	for i := 0; i < excess && i < len(items); i++ {
-		_ = os.Remove(filepath.Join(cpDir, items[i].name))
+	if excess <= 0 {
+		return
 	}
+	removed := make(map[string]struct{}, excess)
+	for i := 0; i < excess && i < len(items); i++ {
+		if rmErr := os.Remove(filepath.Join(cpDir, items[i].name)); rmErr == nil || errors.Is(rmErr, os.ErrNotExist) {
+			removed[items[i].name] = struct{}{}
+		}
+	}
+	if len(removed) == 0 || len(s.checkpoints) == 0 {
+		return
+	}
+	keptOrder := make([]string, 0, len(s.checkpointOrder))
+	for _, k := range s.checkpointOrder {
+		cp := s.checkpoints[k]
+		if cp != nil && strings.EqualFold(cp.ProjectSlug, slug) {
+			if _, gone := removed[checkpointFileName(cp.ExplorationID)]; gone {
+				delete(s.checkpoints, k)
+				continue
+			}
+		}
+		keptOrder = append(keptOrder, k)
+	}
+	s.checkpointOrder = keptOrder
+}
+
+type restoreKeyProvision struct {
+	createdInMem bool
+	createdKey   bool
+	createdCPDir bool
+	createdProj  bool
+	keyPath      string
+	cpDir        string
+	projDir      string
+	prevKeyOrder []string
+	evictedSlug  string
+	evictedKey   []byte
 }
 
 func (s *Store) loadRestoreKeyReadOnlyLocked(slug string) ([]byte, error) {
@@ -807,22 +850,16 @@ func (s *Store) loadRestoreKeyReadOnlyLocked(slug string) ([]byte, error) {
 	if decErr != nil || len(decoded) < 16 {
 		return nil, safeStorageErr(ErrCheckpointStorage, "corrupt", slug+"/"+checkpointsDirName+"/"+restoreKeyFileName, errors.New("invalid key encoding"))
 	}
-	s.restoreKeys[slug] = decoded
+	s.cacheRestoreKeyLocked(slug, decoded)
 	return decoded, nil
 }
 
-func (s *Store) ensureRestoreKeyLocked(slug string) ([]byte, error) {
-	existing, err := s.loadRestoreKeyReadOnlyLocked(slug)
-	if err != nil {
-		return nil, err
-	}
-	if len(existing) >= 16 {
-		return existing, nil
-	}
+func (s *Store) provisionRestoreKeyLocked(slug string) ([]byte, restoreKeyProvision, error) {
 	buf := make([]byte, 32)
 	if _, err := rand.Read(buf); err != nil {
-		return nil, safeStorageErr(ErrCheckpointStorage, "rand", slug+"/"+checkpointsDirName+"/"+restoreKeyFileName, err)
+		return nil, restoreKeyProvision{}, safeStorageErr(ErrCheckpointStorage, "rand", slug+"/"+checkpointsDirName+"/"+restoreKeyFileName, err)
 	}
+	var prov restoreKeyProvision
 	if s.baseDir != "" {
 		projDir := filepath.Join(s.baseDir, slug)
 		projExisted := false
@@ -830,7 +867,7 @@ func (s *Store) ensureRestoreKeyLocked(slug string) ([]byte, error) {
 			projExisted = true
 		}
 		if err := s.ensureProjectDirLocked(projDir); err != nil {
-			return nil, safeStorageErr(ErrCheckpointStorage, "mkdir", slug, err)
+			return nil, restoreKeyProvision{}, safeStorageErr(ErrCheckpointStorage, "mkdir", slug, err)
 		}
 		cpDir := filepath.Join(projDir, checkpointsDirName)
 		cpDirExisted := false
@@ -841,7 +878,7 @@ func (s *Store) ensureRestoreKeyLocked(slug string) ([]byte, error) {
 			if !projExisted {
 				_ = os.Remove(projDir)
 			}
-			return nil, safeStorageErr(ErrCheckpointStorage, "mkdir", slug+"/"+checkpointsDirName, err)
+			return nil, restoreKeyProvision{}, safeStorageErr(ErrCheckpointStorage, "mkdir", slug+"/"+checkpointsDirName, err)
 		}
 		path := filepath.Join(cpDir, restoreKeyFileName)
 		if err := writeFileAtomic(path, []byte(hex.EncodeToString(buf)+"\n")); err != nil {
@@ -851,14 +888,57 @@ func (s *Store) ensureRestoreKeyLocked(slug string) ([]byte, error) {
 			if !projExisted {
 				_ = os.Remove(projDir)
 			}
-			return nil, safeStorageErr(ErrCheckpointStorage, "write", slug+"/"+checkpointsDirName+"/"+restoreKeyFileName, err)
+			return nil, restoreKeyProvision{}, safeStorageErr(ErrCheckpointStorage, "write", slug+"/"+checkpointsDirName+"/"+restoreKeyFileName, err)
+		}
+		prov.createdKey = true
+		prov.keyPath = path
+		prov.createdCPDir = !cpDirExisted
+		prov.cpDir = cpDir
+		prov.createdProj = !projExisted
+		prov.projDir = projDir
+	}
+	prov.createdInMem = true
+	prov.prevKeyOrder = slices.Clone(s.restoreKeyOrder)
+	if _, ok := s.restoreKeys[slug]; !ok && len(s.restoreKeyOrder) >= maxCachedProjects {
+		prov.evictedSlug = s.restoreKeyOrder[0]
+		prov.evictedKey = s.restoreKeys[prov.evictedSlug]
+	}
+	s.cacheRestoreKeyLocked(slug, buf)
+	return buf, prov, nil
+}
+
+func (s *Store) rollbackRestoreKeyLocked(slug string, prov restoreKeyProvision) {
+	if prov.createdKey && prov.keyPath != "" {
+		_ = os.Remove(prov.keyPath)
+	}
+	if prov.createdCPDir && prov.cpDir != "" {
+		_ = os.Remove(prov.cpDir)
+	}
+	if prov.createdProj && prov.projDir != "" {
+		_ = os.Remove(prov.projDir)
+	}
+	if prov.createdInMem {
+		delete(s.restoreKeys, slug)
+		s.restoreKeyOrder = prov.prevKeyOrder
+		if prov.evictedSlug != "" && len(prov.evictedKey) > 0 {
+			s.restoreKeys[prov.evictedSlug] = prov.evictedKey
 		}
 	}
+}
+
+func (s *Store) cacheRestoreKeyLocked(slug string, key []byte) {
 	if s.restoreKeys == nil {
 		s.restoreKeys = make(map[string][]byte)
 	}
-	s.restoreKeys[slug] = buf
-	return buf, nil
+	if _, exists := s.restoreKeys[slug]; !exists {
+		for len(s.restoreKeyOrder) >= maxCachedProjects {
+			oldest := s.restoreKeyOrder[0]
+			s.restoreKeyOrder = s.restoreKeyOrder[1:]
+			delete(s.restoreKeys, oldest)
+		}
+		s.restoreKeyOrder = append(s.restoreKeyOrder, slug)
+	}
+	s.restoreKeys[slug] = key
 }
 
 func (s *Store) cacheCheckpointLocked(cacheKey string, cp *ExplorationCheckpoint) {

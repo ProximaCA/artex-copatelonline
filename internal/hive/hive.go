@@ -431,6 +431,7 @@ type Store struct {
 	checkpoints     map[string]*ExplorationCheckpoint
 	checkpointOrder []string
 	restoreKeys     map[string][]byte
+	restoreKeyOrder []string
 	lessons         []AgentLesson
 	lessonsLoaded   bool
 	fleet           *fleetRecord

@@ -515,3 +515,175 @@ func TestSessionRestoreSanitizationAndTTLUpperClamp(t *testing.T) {
 		t.Fatalf("json.Marshal(memRes) failed after write sanitization: %v", err)
 	}
 }
+
+func TestRestoreKeyCacheBoundRollbackPruneAndDeterministicClock(t *testing.T) {
+	baseNow := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+
+	// 1. WR-01: restoreKeys FIFO cache bounded at maxCachedProjects (512) in memory-only store.
+	memStore, err := NewStore("")
+	if err != nil {
+		t.Fatalf("NewStore memory: %v", err)
+	}
+	for i := range maxCachedProjects + 25 {
+		if _, err := memStore.UpsertCheckpoint(CheckpointInput{
+			ExplorationID: fmt.Sprintf("exp-%d", i),
+			Project:       fmt.Sprintf("proj-%d", i),
+			Now:           baseNow,
+		}); err != nil {
+			t.Fatalf("UpsertCheckpoint %d: %v", i, err)
+		}
+	}
+	if len(memStore.restoreKeys) != maxCachedProjects || len(memStore.restoreKeyOrder) != maxCachedProjects {
+		t.Fatalf("expected restoreKeys bounded at %d, got map=%d order=%d", maxCachedProjects, len(memStore.restoreKeys), len(memStore.restoreKeyOrder))
+	}
+
+	// 2. WR-07 (part 1): UpsertCheckpoint rolls back newly created restore.key & RAM key on persist failure.
+	dir := t.TempDir()
+	store, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore disk: %v", err)
+	}
+	failSlug := SlugifyTarget("", "rollback-proj")
+	failExp := "exp-rollback"
+	cpDir := filepath.Join(dir, failSlug, checkpointsDirName)
+	// Place a directory at the target checkpoint filename so writeFileAtomic rename fails deterministically.
+	if err := os.MkdirAll(filepath.Join(cpDir, checkpointFileName(failExp)), 0o700); err != nil {
+		t.Fatalf("mkdir blocker: %v", err)
+	}
+	// Seed RAM cache so loadCheckpointReadOnlyLocked succeeds while persistCheckpointLocked fails after restore.key creation.
+	cacheKey := checkpointCacheKey(failSlug, failExp)
+	store.checkpoints[cacheKey] = &ExplorationCheckpoint{ExplorationID: failExp, ProjectSlug: failSlug, Iteration: 1}
+	store.checkpointOrder = append(store.checkpointOrder, cacheKey)
+	if _, err := store.UpsertCheckpoint(CheckpointInput{
+		ExplorationID: failExp,
+		Project:       failSlug,
+		Now:           baseNow,
+	}); !errors.Is(err, ErrCheckpointStorage) {
+		t.Fatalf("expected ErrCheckpointStorage when target path is a dir, got %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(cpDir, restoreKeyFileName)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected newly created restore.key to be rolled back on persist failure, statErr=%v", statErr)
+	}
+	if _, exists := store.restoreKeys[failSlug]; exists {
+		t.Fatalf("expected restoreKeys[%q] to be rolled back from RAM on persist failure", failSlug)
+	}
+
+	// Also verify rollbackRestoreKeyLocked cleans up freshly created projDir + cpDir + restore.key.
+	freshSlug := SlugifyTarget("", "fresh-rollback")
+	store.mu.Lock()
+	_, prov, provErr := store.provisionRestoreKeyLocked(freshSlug)
+	if provErr != nil {
+		store.mu.Unlock()
+		t.Fatalf("provisionRestoreKeyLocked: %v", provErr)
+	}
+	store.rollbackRestoreKeyLocked(freshSlug, prov)
+	store.mu.Unlock()
+	if _, statErr := os.Stat(filepath.Join(dir, freshSlug)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected freshly created project dir to be removed on rollback, statErr=%v", statErr)
+	}
+	if _, exists := store.restoreKeys[freshSlug]; exists {
+		t.Fatalf("expected restoreKeys[%q] removed on rollback", freshSlug)
+	}
+
+	// 3. WR-07 (part 2): pruneProjectCheckpointsLocked evicts pruned explorations from RAM cache too.
+	pruneDir := t.TempDir()
+	pruneStore, err := NewStore(pruneDir)
+	if err != nil {
+		t.Fatalf("NewStore prune: %v", err)
+	}
+	pruneTarget := "https://prune.example"
+	pruneSlug := SlugifyTarget(pruneTarget, "")
+	pruneCPDir := filepath.Join(pruneDir, pruneSlug, checkpointsDirName)
+	var firstHook RestoreHook
+	for i := range maxCheckpointsPerProject + 2 {
+		expID := fmt.Sprintf("exp-%03d", i)
+		h, err := pruneStore.UpsertCheckpoint(CheckpointInput{
+			ExplorationID: expID,
+			TargetURL:     pruneTarget,
+			Now:           baseNow.Add(time.Duration(i) * time.Minute),
+		})
+		if err != nil {
+			t.Fatalf("upsert %s: %v", expID, err)
+		}
+		if i == 0 {
+			firstHook = h
+		}
+		// Set deterministic mtime so exp-000 and exp-001 are strictly oldest without time.Sleep.
+		mt := baseNow.Add(time.Duration(i) * time.Minute)
+		_ = os.Chtimes(filepath.Join(pruneCPDir, checkpointFileName(expID)), mt, mt)
+	}
+	// exp-000 must be evicted from BOTH disk and RAM immediately (no store restart).
+	if _, err := pruneStore.VerifyAndRestoreCheckpoint(RestoreInput{
+		ExplorationID: "exp-000",
+		RestoreToken:  firstHook.RestoreToken,
+		TargetURL:     pruneTarget,
+		Now:           baseNow.Add(time.Hour),
+	}); !errors.Is(err, ErrExplorationNotFound) {
+		t.Fatalf("expected pruned exp-000 to be evicted from RAM and return ErrExplorationNotFound, got %v", err)
+	}
+
+	// 4. IN-03: buildWarmContextReadOnlyLocked uses deterministic in.Now for Kanban task lease expiry.
+	clockDir := t.TempDir()
+	clockStore, err := NewStore(clockDir)
+	if err != nil {
+		t.Fatalf("NewStore clock: %v", err)
+	}
+	clockTarget := "https://clock.example"
+	if _, err := clockStore.SwarmBoardOp(BoardInput{
+		TargetURL: clockTarget,
+		Action:    "add",
+		Title:     "Investigate SSRF chain",
+		Priority:  "P0",
+		Role:      RoleAlchemist,
+	}); err != nil {
+		t.Fatalf("board add: %v", err)
+	}
+	if _, err := clockStore.SwarmBoardOp(BoardInput{
+		TargetURL: clockTarget,
+		Action:    "claim",
+		AgentID:      "worker-1",
+		Role:         RoleAlchemist,
+		LeaseMinutes: 10,
+	}); err != nil {
+		t.Fatalf("board claim: %v", err)
+	}
+	// Rewrite task LeaseUntilUTC deterministically to baseNow + 10m so we never depend on wall clock.
+	clockSlug := SlugifyTarget(clockTarget, "")
+	clockStore.mu.Lock()
+	b := clockStore.boards[clockSlug]
+	b.Tasks[0].LeaseUntilUTC = baseNow.Add(10 * time.Minute).Format(time.RFC3339)
+	clockStore.mu.Unlock()
+
+	clockHook, err := clockStore.UpsertCheckpoint(CheckpointInput{
+		ExplorationID: "exp-clock",
+		TargetURL:     clockTarget,
+		Now:           baseNow,
+	})
+	if err != nil {
+		t.Fatalf("clock UpsertCheckpoint: %v", err)
+	}
+	// At baseNow + 5m, lease is still active -> task should NOT be in TopUnclaimedTasks.
+	resActive, err := clockStore.VerifyAndRestoreCheckpoint(RestoreInput{
+		ExplorationID: "exp-clock",
+		RestoreToken:  clockHook.RestoreToken,
+		Now:           baseNow.Add(5 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("restore while lease active: %v", err)
+	}
+	if len(resActive.Brief.TopUnclaimedTasks) != 0 {
+		t.Fatalf("expected 0 unclaimed tasks while lease active at deterministic now+5m, got %v", resActive.Brief.TopUnclaimedTasks)
+	}
+	// At baseNow + 15m, lease is expired -> task SHOULD appear in TopUnclaimedTasks.
+	resExpired, err := clockStore.VerifyAndRestoreCheckpoint(RestoreInput{
+		ExplorationID: "exp-clock",
+		RestoreToken:  resActive.Hook.RestoreToken,
+		Now:           baseNow.Add(15 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("restore after lease expiry: %v", err)
+	}
+	if len(resExpired.Brief.TopUnclaimedTasks) != 1 {
+		t.Fatalf("expected 1 unclaimed task after deterministic lease expiry at now+15m, got %v", resExpired.Brief.TopUnclaimedTasks)
+	}
+}

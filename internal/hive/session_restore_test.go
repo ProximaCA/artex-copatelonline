@@ -639,8 +639,8 @@ func TestRestoreKeyCacheBoundRollbackPruneAndDeterministicClock(t *testing.T) {
 		t.Fatalf("board add: %v", err)
 	}
 	if _, err := clockStore.SwarmBoardOp(BoardInput{
-		TargetURL: clockTarget,
-		Action:    "claim",
+		TargetURL:    clockTarget,
+		Action:       "claim",
 		AgentID:      "worker-1",
 		Role:         RoleAlchemist,
 		LeaseMinutes: 10,

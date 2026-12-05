@@ -432,3 +432,66 @@ func TestCLIRestoreSubcommand(t *testing.T) {
 		t.Fatalf("unexpected copatel restore output:\n%s", out.String())
 	}
 }
+
+func TestCLIRestoreAutoDiscoveryAcrossBothProjectDirs(t *testing.T) {
+	workDir := t.TempDir()
+	t.Chdir(workDir)
+	if prev, had := os.LookupEnv("COPATEL_PROJECTS_DIR"); had {
+		_ = os.Unsetenv("COPATEL_PROJECTS_DIR")
+		t.Cleanup(func() { _ = os.Setenv("COPATEL_PROJECTS_DIR", prev) })
+	}
+
+	// Create BOTH data/projects (containing an older unrelated checkpoint & restore.key)
+	// and .copatel/projects (containing the real target exploration checkpoint).
+	dataStore, err := hive.NewStore(filepath.Join(workDir, "data", "projects"))
+	if err != nil {
+		t.Fatalf("NewStore data/projects: %v", err)
+	}
+	if _, err := dataStore.UpsertCheckpoint(hive.CheckpointInput{
+		ExplorationID: "exp-other",
+		TargetURL:     "https://autodiscover.example",
+		SessionID:     "sess-data-old",
+	}); err != nil {
+		t.Fatalf("dataStore UpsertCheckpoint: %v", err)
+	}
+
+	localStore, err := hive.NewStore(filepath.Join(workDir, ".copatel", "projects"))
+	if err != nil {
+		t.Fatalf("NewStore .copatel/projects: %v", err)
+	}
+	if _, err := localStore.Record(hive.RecordInput{
+		TargetURL: "https://autodiscover.example",
+		Endpoint:  "/api/v1/admin/audit",
+		Severity:  "medium",
+		Category:  "auth_bypass",
+		Summary:   "Found in .copatel/projects",
+	}); err != nil {
+		t.Fatalf("localStore Record: %v", err)
+	}
+	hook, err := localStore.UpsertCheckpoint(hive.CheckpointInput{
+		ExplorationID: "exp-auto-26",
+		TargetURL:     "https://autodiscover.example",
+		SessionID:     "sess-local-26",
+	})
+	if err != nil {
+		t.Fatalf("localStore UpsertCheckpoint: %v", err)
+	}
+
+	// 1. Omitting --projects-dir, --target, and --project must probe data/projects then .copatel/projects and succeed!
+	var out1, err1 bytes.Buffer
+	if err := cli.Run([]string{"restore", "--exploration-id", hook.ExplorationID, "--restore-token", hook.RestoreToken, "--json"}, "v2.8.0", &out1, &err1); err != nil {
+		t.Fatalf("auto-discovery restore without --target failed: %v (stderr=%s)", err, err1.String())
+	}
+	if !strings.Contains(out1.String(), `"restored": true`) || !strings.Contains(out1.String(), "/api/v1/admin/audit") {
+		t.Fatalf("unexpected auto-discovery restore output:\n%s", out1.String())
+	}
+
+	// 2. Providing --target when data/projects already has a restore.key for the same target must still probe .copatel/projects!
+	var out2, err2 bytes.Buffer
+	if err := cli.Run([]string{"restore", "--target", "https://autodiscover.example", "--exploration-id", hook.ExplorationID, "--restore-token", hook.RestoreToken, "--json"}, "v2.8.0", &out2, &err2); err != nil {
+		t.Fatalf("auto-discovery restore with --target failed: %v (stderr=%s)", err, err2.String())
+	}
+	if !strings.Contains(out2.String(), `"restored": true`) {
+		t.Fatalf("unexpected auto-discovery --target output:\n%s", out2.String())
+	}
+}

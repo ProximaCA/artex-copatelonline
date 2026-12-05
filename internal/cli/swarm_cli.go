@@ -300,30 +300,74 @@ func runRestore(args []string, stdout, stderr io.Writer) error {
 		}
 	})
 
-	var markers []string
-	if strings.TrimSpace(*target) != "" || strings.TrimSpace(*project) != "" {
-		slug := hive.SlugifyTarget(*target, *project)
-		markers = []string{filepath.Join(slug, "checkpoints", "restore.key")}
+	var candidates []string
+	if flagExplicit || envExplicit {
+		dir, err := resolveSwarmProjectsDir("restore", *projectsDir, true, true, nil)
+		if err != nil {
+			return err
+		}
+		if dir == "" {
+			return hive.ErrExplorationNotFound
+		}
+		candidates = []string{dir}
+	} else {
+		var err error
+		candidates, err = existingProjectDirs("data/projects", ".copatel/projects")
+		if err != nil {
+			return err
+		}
+		if len(candidates) == 0 {
+			return hive.ErrExplorationNotFound
+		}
 	}
-	dir, err := resolveSwarmProjectsDir("restore", *projectsDir, flagExplicit || envExplicit, true, markers)
-	if err != nil {
-		return err
+
+	var (
+		res           hive.RestoreResult
+		restored      bool
+		invalidTokErr error
+		storageErr    error
+	)
+	for _, cand := range candidates {
+		store, sErr := hive.NewStore(cand)
+		if sErr != nil {
+			return sErr
+		}
+		r, vErr := store.VerifyAndRestoreCheckpoint(hive.RestoreInput{
+			ExplorationID: expID,
+			RestoreToken:  tok,
+			TargetURL:     *target,
+			Project:       *project,
+		})
+		if vErr == nil {
+			res = r
+			restored = true
+			break
+		}
+		if errors.Is(vErr, hive.ErrRestoreTokenExpired) {
+			return vErr
+		}
+		if errors.Is(vErr, hive.ErrInvalidRestoreToken) {
+			if invalidTokErr == nil {
+				invalidTokErr = vErr
+			}
+			continue
+		}
+		if !errors.Is(vErr, hive.ErrExplorationNotFound) {
+			if storageErr == nil {
+				storageErr = vErr
+			}
+			continue
+		}
 	}
-	if dir == "" {
-		return hive.ErrExplorationNotFound
-	}
-	store, err := hive.NewStore(dir)
-	if err != nil {
-		return err
-	}
-	res, err := store.VerifyAndRestoreCheckpoint(hive.RestoreInput{
-		ExplorationID: expID,
-		RestoreToken:  tok,
-		TargetURL:     *target,
-		Project:       *project,
-	})
-	if err != nil {
-		return err
+	if !restored {
+		switch {
+		case invalidTokErr != nil:
+			return invalidTokErr
+		case storageErr != nil:
+			return storageErr
+		default:
+			return hive.ErrExplorationNotFound
+		}
 	}
 	if *asJSON {
 		enc := json.NewEncoder(stdout)
@@ -336,4 +380,21 @@ func runRestore(args []string, stdout, stderr io.Writer) error {
 	_, _ = fmt.Fprintf(stdout, "Saved Rewarm:  ~%d tokens (%.1f%% budget saved) | Expires: %s\n",
 		res.Savings.EstimatedSavedRewarmToks, res.Savings.EstimatedSavedBudgetPct, res.Hook.ExpiresUTC)
 	return nil
+}
+
+func existingProjectDirs(dirs ...string) ([]string, error) {
+	out := make([]string, 0, len(dirs))
+	for _, d := range dirs {
+		info, err := os.Stat(d)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if info.IsDir() {
+			out = append(out, d)
+		}
+	}
+	return out, nil
 }

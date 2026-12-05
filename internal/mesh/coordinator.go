@@ -257,6 +257,14 @@ func (c *Coordinator) ReapExpired(now time.Time) []NodeInfo {
 	}
 
 	c.mu.Lock()
+	expired := c.reapExpiredLocked(now)
+	c.mu.Unlock()
+
+	c.publishExpired(expired)
+	return expired
+}
+
+func (c *Coordinator) reapExpiredLocked(now time.Time) []NodeInfo {
 	var expired []NodeInfo
 	for _, n := range c.nodes {
 		if n.Status == NodeStatusOnline && !now.Before(n.LeaseExpiresAt) {
@@ -265,15 +273,51 @@ func (c *Coordinator) ReapExpired(now time.Time) []NodeInfo {
 			expired = append(expired, cloneNodeInfo(n))
 		}
 	}
-	c.mu.Unlock()
+	return expired
+}
 
+func (c *Coordinator) evictOldestExpiredLocked() bool {
+	var oldestID string
+	var oldestSeen time.Time
+	for id, n := range c.nodes {
+		if n.Status != NodeStatusExpired {
+			continue
+		}
+		if oldestID == "" || n.LastSeen.Before(oldestSeen) || (n.LastSeen.Equal(oldestSeen) && id < oldestID) {
+			oldestID = id
+			oldestSeen = n.LastSeen
+		}
+	}
+	if oldestID == "" {
+		return false
+	}
+	delete(c.nodes, oldestID)
+	return true
+}
+
+func (c *Coordinator) ensureCapacityLocked(now time.Time) ([]NodeInfo, bool) {
+	if len(c.nodes) < c.maxNodes {
+		return nil, true
+	}
+	reaped := c.reapExpiredLocked(now)
+	for len(c.nodes) >= c.maxNodes {
+		if !c.evictOldestExpiredLocked() {
+			return reaped, false
+		}
+	}
+	return reaped, true
+}
+
+func (c *Coordinator) publishExpired(expired []NodeInfo) {
+	if len(expired) == 0 {
+		return
+	}
 	sort.Slice(expired, func(i, j int) bool {
 		return expired[i].NodeID < expired[j].NodeID
 	})
 	for _, node := range expired {
 		c.broker.Publish("mesh", "node.expired", node)
 	}
-	return expired
 }
 
 // SnapshotNodes returns a deterministic sorted copy of all tracked nodes after reaping expired leases.
@@ -387,10 +431,16 @@ func (c *Coordinator) handleJoin(w http.ResponseWriter, r *http.Request) {
 
 	c.mu.Lock()
 	existing, exists := c.nodes[req.NodeID]
+	var reapedOnCap []NodeInfo
 	if !exists && len(c.nodes) >= c.maxNodes {
-		c.mu.Unlock()
-		writeMeshJSON(w, http.StatusServiceUnavailable, apiError{Code: "MESH_CAPACITY_EXCEEDED", Error: "coordinator node capacity reached"})
-		return
+		var hasRoom bool
+		reapedOnCap, hasRoom = c.ensureCapacityLocked(now)
+		if !hasRoom {
+			c.mu.Unlock()
+			c.publishExpired(reapedOnCap)
+			writeMeshJSON(w, http.StatusServiceUnavailable, apiError{Code: "MESH_CAPACITY_EXCEEDED", Error: "coordinator node capacity reached"})
+			return
+		}
 	}
 	joinedAt := now
 	if exists {
@@ -417,6 +467,7 @@ func (c *Coordinator) handleJoin(w http.ResponseWriter, r *http.Request) {
 	sort.Slice(allNodes, func(i, j int) bool {
 		return allNodes[i].NodeID < allNodes[j].NodeID
 	})
+	c.publishExpired(reapedOnCap)
 	c.broker.Publish("mesh", "node.joined", nodeSnap)
 
 	writeMeshJSON(w, http.StatusOK, JoinResponse{
@@ -468,10 +519,14 @@ func (c *Coordinator) handleHeartbeat(w http.ResponseWriter, r *http.Request) {
 
 func (c *Coordinator) touchNode(nodeID string, now time.Time, activeTasks int, addr string, caps []string) (NodeInfo, bool) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	info, exists := c.nodes[nodeID]
+	var reaped []NodeInfo
 	if !exists {
-		if len(c.nodes) >= c.maxNodes {
+		var hasRoom bool
+		reaped, hasRoom = c.ensureCapacityLocked(now)
+		if !hasRoom {
+			c.mu.Unlock()
+			c.publishExpired(reaped)
 			return NodeInfo{}, false
 		}
 		info = &NodeInfo{
@@ -491,7 +546,10 @@ func (c *Coordinator) touchNode(nodeID string, now time.Time, activeTasks int, a
 	info.LastSeen = now
 	info.LeaseExpiresAt = now.Add(c.leaseTTL)
 	info.Status = NodeStatusOnline
-	return cloneNodeInfo(info), true
+	snap := cloneNodeInfo(info)
+	c.mu.Unlock()
+	c.publishExpired(reaped)
+	return snap, true
 }
 
 func (c *Coordinator) handleStatus(w http.ResponseWriter, r *http.Request) {

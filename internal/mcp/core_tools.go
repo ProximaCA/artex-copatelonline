@@ -52,9 +52,10 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		}
 		_ = json.Unmarshal(rawArgs, &meta)
 		var (
-			evalOpts validator.EvalOptions
-			sess     *validator.Session
-			projSlug string
+			evalOpts    validator.EvalOptions
+			sess        *validator.Session
+			projSlug    string
+			meshProofSl string
 		)
 		if s.canAccessProject(httpReq) {
 			sid := firstNonEmpty(meta.SessionID, meta.ID)
@@ -87,7 +88,12 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 					}
 				}
 			}
-			if s.cfg.Hive != nil {
+			if s.cfg.MeshClient != nil {
+				meshProofSl = projSlug
+				if meshProofSl == "" && strings.TrimSpace(bundle.TargetURL) != "" {
+					meshProofSl = hive.SlugifyTarget(bundle.TargetURL, "")
+				}
+			} else if s.cfg.Hive != nil {
 				vaultSlug := projSlug
 				if vaultSlug == "" && bundle.TargetURL != "" {
 					if matched := s.cfg.Hive.MatchingProjectSlugs(bundle.TargetURL); len(matched) > 0 {
@@ -117,6 +123,13 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		} else {
 			verdict = validator.EvaluateWithOptions(bundle, evalOpts)
 		}
+		if s.cfg.MeshClient != nil && s.canAccessProject(httpReq) && meshProofSl != "" {
+			rec, meshErr := s.syncMeshProofAppend(ctx, meshProofSl, bundle, verdict)
+			if meshErr != nil {
+				return errToolDetail(*meshErr)
+			}
+			verdict.Receipt = rec
+		}
 		if s.cfg.Hive != nil && s.canAccessProject(httpReq) {
 			if err := s.cfg.Hive.RecordProofVerdict(bundle.TargetURL, verdict.Accepted, verdict.Reason); err != nil {
 				s.recordEvent(httpReq, "hive_persist_error", "", "validate")
@@ -129,7 +142,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 					Status:         "working",
 					VerifiedProofs: 1,
 				})
-				_ = s.refreshUsefulCheckpoint(httpReq, firstNonEmpty(meta.SessionID, meta.ID), bundle.TargetURL, projSlug, "", "verified HTTP proof")
+				_ = s.refreshUsefulCheckpoint(ctx, httpReq, firstNonEmpty(meta.SessionID, meta.ID), bundle.TargetURL, projSlug, "", "verified HTTP proof")
 			}
 		}
 		return okTool(verdict)
@@ -182,7 +195,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 				sess := s.cfg.Registry.Create(plan)
 				bs := s.cfg.Bridge.ProbeSessionBridge(ctx, false, "")
 				res.ARTEXBridge = &bs
-				s.finalizeLaunchedSession(sess, req, plan, &res, fallbackReason, httpReq)
+				s.finalizeLaunchedSession(ctx, sess, req, plan, &res, fallbackReason, httpReq)
 				return okTool(res)
 			}
 			plan := planner.Compute(req, pool)
@@ -195,7 +208,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 				sess := s.cfg.Registry.Create(plan)
 				bs := s.cfg.Bridge.ProbeSessionBridge(ctx, false, "")
 				res.ARTEXBridge = &bs
-				s.finalizeLaunchedSession(sess, req, plan, &res, fallbackReason, httpReq)
+				s.finalizeLaunchedSession(ctx, sess, req, plan, &res, fallbackReason, httpReq)
 				return okTool(res)
 			}
 			sess := s.cfg.Registry.Create(plan)
@@ -212,12 +225,12 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 				TaskState:    "dispatched",
 				CheckedAtUTC: nowUTC,
 			}
-			s.finalizeLaunchedSession(sess, req, plan, &res, fallbackReason, httpReq)
+			s.finalizeLaunchedSession(ctx, sess, req, plan, &res, fallbackReason, httpReq)
 			return okTool(res)
 		}
 		plan := planner.Compute(req, planner.DefaultCatalog())
 		sess := s.cfg.Registry.Create(plan)
-		s.finalizeLaunchedSession(sess, req, plan, &res, fallbackReason, httpReq)
+		s.finalizeLaunchedSession(ctx, sess, req, plan, &res, fallbackReason, httpReq)
 		return okTool(res)
 
 	case "copatel_session_restore":
@@ -240,6 +253,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		ep := req.resolvedEndpoint()
 		if s.canAccessProject(httpReq) {
 			targetURL, projSlug, pctx := s.buildAuthorizeContext(sess, req.Wave, req.Method, branch, ep)
+			applyAuthorizeProbeOverrides(&pctx, req)
 			dec := sess.AuthorizeWithContext(req.Wave, req.Method, req.AssetTier, branch, req.resolvedCost(), req.resolvedEV(), req.Tokens, req.MadeProgress, req.Hypothesis, pctx)
 			if s.cfg.Hive != nil && (targetURL != "" || projSlug != "") {
 				s.cfg.Hive.RecordProbeOutcome(targetURL, projSlug, ep, dec.Wave, dec.Allowed)
@@ -258,11 +272,13 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 				if dec.Escalation != nil {
 					summary = "m3 circuit breaker tripped"
 				}
-				_ = s.refreshUsefulCheckpoint(httpReq, sid, targetURL, projSlug, "", summary)
+				_ = s.refreshUsefulCheckpoint(ctx, httpReq, sid, targetURL, projSlug, "", summary)
 			}
 			return okTool(dec)
 		}
-		dec := sess.Authorize(req.Wave, req.Method, req.AssetTier, branch, req.resolvedCost(), req.resolvedEV(), req.Tokens, req.MadeProgress, req.Hypothesis)
+		var pctx validator.ProbeContext
+		applyAuthorizeProbeOverrides(&pctx, req)
+		dec := sess.AuthorizeWithContext(req.Wave, req.Method, req.AssetTier, branch, req.resolvedCost(), req.resolvedEV(), req.Tokens, req.MadeProgress, req.Hypothesis, pctx)
 		return okTool(dec)
 
 	case "copatel_session_status":
@@ -378,7 +394,16 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			"colony_roles":      hive.AssignColonyRolesForMode(workers, mode),
 			"global_cheatsheet": s.cfg.Hive.TopCheatsheetLines(8),
 		}
-		if _, gSum, gErr := s.cfg.Hive.ProjectGraph(pm.ProjectSlug); gErr == nil {
+		if s.cfg.MeshClient != nil {
+			gSum, hasGraph, meshErr := s.syncMeshGraphGet(ctx, pm.ProjectSlug)
+			if meshErr != nil {
+				return errToolDetail(*meshErr)
+			}
+			if hasGraph {
+				out["graph_summary"] = gSum
+			}
+			out["mesh_federated"] = true
+		} else if _, gSum, gErr := s.cfg.Hive.ProjectGraph(pm.ProjectSlug); gErr == nil {
 			out["graph_summary"] = gSum
 		}
 		if recs, pErr := s.cfg.Hive.ListProofReceipts(pm.ProjectSlug); pErr == nil {
@@ -428,7 +453,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			})
 		}
 		if recRes.RecordedFinding != nil || recRes.ResolvedItemID != "" || len(recRes.NewLeads) > 0 || len(recRes.NewChains) > 0 {
-			recRes.SessionResume = s.refreshUsefulCheckpoint(httpReq, in.SessionID, in.TargetURL, recRes.ProjectSlug, in.TaskMode, "recorded findings/leads")
+			recRes.SessionResume = s.refreshUsefulCheckpoint(ctx, httpReq, in.SessionID, in.TargetURL, recRes.ProjectSlug, in.TaskMode, "recorded findings/leads")
 		}
 		return okTool(recRes)
 
@@ -600,7 +625,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			}
 			if activeSess != nil {
 				_ = activeSess.RebalanceWaveCaps(0)
-				_ = s.refreshUsefulCheckpoint(httpReq, sid, targetURL, slug, "", "reset RCI wave caps")
+				_ = s.refreshUsefulCheckpoint(ctx, httpReq, sid, targetURL, slug, "", "reset RCI wave caps")
 			}
 			return okTool(st)
 		case "diagnose":
@@ -642,6 +667,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 					rep.RebalancedPlan = &updatedPlan
 				}
 			}
+			s.applyRCIPolicyToProject(pm.ProjectSlug, rep.Policy)
 			if req.AutoBrainstorm {
 				rci.PostCycleBrainstorm(s.cfg.Hive, s.cfg.RCI, targetURL, proj, &rep)
 			}
@@ -651,7 +677,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 				Status:      "working",
 				RCICycles:   1,
 			})
-			_ = s.refreshUsefulCheckpoint(httpReq, sid, targetURL, pm.ProjectSlug, pm.TaskMode, "completed RCI cycle")
+			_ = s.refreshUsefulCheckpoint(ctx, httpReq, sid, targetURL, pm.ProjectSlug, pm.TaskMode, "completed RCI cycle")
 			return okTool(rep)
 		default:
 			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, "invalid action: "+req.Action, "Expected cycle, diagnose, status, or reset.", false))
@@ -707,7 +733,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		}
 
 	case "copatel_swarm_board":
-		return s.executeSwarmBoardTool(rawArgs, httpReq)
+		return s.executeSwarmBoardTool(ctx, rawArgs, httpReq)
 
 	case "copatel_agent_profile":
 		return s.executeAgentProfileTool(rawArgs, httpReq)

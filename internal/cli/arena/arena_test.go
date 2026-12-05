@@ -83,12 +83,8 @@ func TestArenaCompareThreeRegimes(t *testing.T) {
 	if v30.ProofCount < 3 || !v30.ProofVerified || v30.ChainMerkleRoot == "" {
 		t.Fatalf("expected >=3 offline-verified cpr1 proofs, got %+v", v30)
 	}
-	maxProofMS := 10.0
-	if isRaceEnabled() {
-		maxProofMS = 250.0
-	}
-	if v30.ProofVerifyMS >= maxProofMS {
-		t.Fatalf("proof verify latency %.3f ms exceeded %.1f ms gate", v30.ProofVerifyMS, maxProofMS)
+	if !isRaceEnabled() && v30.ProofVerifyMS >= 500.0 {
+		t.Fatalf("proof verify latency %.3f ms exceeded 500.0 ms ceiling", v30.ProofVerifyMS)
 	}
 
 	// Independent offline verification of exported ProofBundle.

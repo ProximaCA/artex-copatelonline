@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ProximaCA/artex-copatelonline/internal/graph"
 )
 
 func TestPersistentProjectMemoryChainSynthesisFinishGateAndBarBrainstorm(t *testing.T) {
@@ -1927,5 +1929,51 @@ func TestSwarmTaskFenceEpochSplitBrainGuard(t *testing.T) {
 	}
 	if _, err := store.SwarmBoardOp(BoardInput{Project: "fence-proj", Action: "complete", TaskID: tid, AgentID: "worker-c"}); err != nil {
 		t.Fatalf("v2.9 backward-compatible complete (epoch 0) failed: %v", err)
+	}
+}
+
+func TestDeepReviewFixAWALCheckpointRedactionAndGraphPolicy(t *testing.T) {
+	baseDir, gDir := t.TempDir(), t.TempDir()
+	st, _ := NewStore(baseDir)
+	r1, e1 := st.SwarmBoardOp(BoardInput{Project: "wal-ord", Action: "add", Title: "T1"})
+	_, e2 := st.SwarmBoardOp(BoardInput{Project: "wal-ord", Action: "add", Title: "T2"})
+	if e1 != nil || e2 != nil || st.FlushBoardWAL(r1.ProjectSlug) != nil {
+		t.Fatalf("setup WAL failed: e1=%v e2=%v", e1, e2)
+	}
+	// Stale out-of-order WAL record (seq=1 <= LastWALSeq=2) must not regress compacted board.json or reset monotonic seq.
+	staleLine, _ := encodeWALRecord(walRecord{Seq: 1, Op: "add", RecordedAt: time.Now().UTC().Format(time.RFC3339Nano), Board: r1.Board})
+	_ = os.WriteFile(filepath.Join(baseDir, r1.ProjectSlug, walFileName), append(staleLine, '\n'), 0o600)
+	reloaded, _ := NewStore(baseDir)
+	if s, e := reloaded.SwarmBoardOp(BoardInput{Project: "wal-ord", Action: "status"}); e != nil || len(s.Board.Tasks) != 2 || s.Board.LastWALSeq != 2 {
+		t.Fatalf("stale WAL regressed board: err=%v tasks=%d seq=%d", e, len(s.Board.Tasks), s.Board.LastWALSeq)
+	}
+	if r3, e := reloaded.SwarmBoardOp(BoardInput{Project: "wal-ord", Action: "add", Title: "T3"}); e != nil || r3.Board.LastWALSeq != 3 || len(r3.Board.Tasks) != 3 {
+		t.Fatalf("expected seq=3 and 3 tasks, err=%v seq=%d tasks=%d", e, r3.Board.LastWALSeq, len(r3.Board.Tasks))
+	}
+	// CR-04 + CR-08: CheckpointInput snake_case decode, Now json:"-" immunity, and cmn1.* redaction.
+	var cpIn CheckpointInput
+	rawCP := `{"exploration_id":"exp-9","target_url":"https://ex.test","project":"p9","task_mode":"improve","session_id":"s9","activity_summary":"ok","ttl":60000000000,"Now":"2099-01-01T00:00:00Z","now":"2099-01-01T00:00:00Z"}`
+	if e := json.Unmarshal([]byte(rawCP), &cpIn); e != nil || cpIn.ExplorationID != "exp-9" || cpIn.ActivitySummary != "ok" || !cpIn.Now.IsZero() {
+		t.Fatalf("CheckpointInput decode/Now guard failed: err=%v in=%+v", e, cpIn)
+	}
+	if clean := redactSensitiveText("leaked cmn1.worker_01.1765000000."+strings.Repeat("a", 64)+" ok", 256); strings.Contains(clean, "cmn1.") || !strings.Contains(clean, "[redacted-secret]") {
+		t.Fatalf("expected cmn1 redaction, got %q", clean)
+	}
+	// WR-06: ApplyProjectGraphPolicy returns ErrProjectNotFound with 0 orphan dirs and persists graph.json mutations.
+	gs, _ := NewStore(gDir)
+	if _, e := gs.ApplyProjectGraphPolicy("ghost-proj", func(*graph.Hypergraph) int { return 1 }); !errors.Is(e, ErrProjectNotFound) {
+		t.Fatalf("expected ErrProjectNotFound, got %v", e)
+	}
+	if entries, _ := os.ReadDir(gDir); len(entries) != 0 {
+		t.Fatalf("expected 0 orphan dirs, got %d", len(entries))
+	}
+	rec, _ := gs.Record(RecordInput{TargetURL: "https://pol.example.com", Endpoint: "/api/a", Severity: "medium", Category: "idor_read", Summary: "idor", Verified: true})
+	n, err := gs.ApplyProjectGraphPolicy(rec.ProjectSlug, func(g *graph.Hypergraph) int {
+		_ = g.AddNode(graph.Node{ID: "policy-node", Kind: "policy", Label: "policy"})
+		return 1
+	})
+	gs2, _ := NewStore(gDir)
+	if snap, _, e := gs2.ProjectGraph(rec.ProjectSlug); err != nil || n != 1 || e != nil || !strings.Contains(fmt.Sprintf("%+v", snap.Nodes), "policy-node") {
+		t.Fatalf("ApplyProjectGraphPolicy persistence failed: n=%d err=%v reloadErr=%v nodes=%d", n, err, e, len(snap.Nodes))
 	}
 }

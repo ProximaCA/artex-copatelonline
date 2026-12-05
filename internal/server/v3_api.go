@@ -9,19 +9,25 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/apperr"
+	"github.com/ProximaCA/artex-copatelonline/internal/bandit"
+	"github.com/ProximaCA/artex-copatelonline/internal/graph"
 	"github.com/ProximaCA/artex-copatelonline/internal/hive"
 	"github.com/ProximaCA/artex-copatelonline/internal/mesh"
 	"github.com/ProximaCA/artex-copatelonline/internal/proof"
+	"github.com/ProximaCA/artex-copatelonline/internal/rci"
+	"github.com/ProximaCA/artex-copatelonline/internal/validator"
 )
 
 //go:embed swarm/*
 var embeddedSwarmFS embed.FS
 
 const (
-	swarmCinemaCSP     = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src blob:; connect-src 'self'; frame-ancestors 'none'"
-	codeMeshEpochStale = "MESH_EPOCH_STALE"
+	swarmCinemaCSP        = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src blob:; connect-src 'self'; frame-ancestors 'none'"
+	codeMeshEpochStale    = "MESH_EPOCH_STALE"
+	codeInvalidPolicyMode = "INVALID_POLICY_MODE"
 )
 
 var allowedSwarmAssets = map[string]string{
@@ -460,6 +466,7 @@ func (e *Engine) syncMeshRestore(op string, req mesh.SyncRequest) mesh.SyncRespo
 		if err := json.Unmarshal(req.Payload, &in); err != nil {
 			return mesh.SyncResponse{OK: false, Code: "MESH_INVALID_JSON", Error: "invalid checkpoint payload", HTTPStatus: http.StatusBadRequest}
 		}
+		in.Now = time.Time{}
 		in.Project = firstNonEmptyHTTP(in.Project, req.Project)
 		hook, err := e.hive.UpsertCheckpoint(in)
 		if err != nil {
@@ -546,4 +553,124 @@ func isMeshSyncUnconfigured(raw []byte) bool {
 		Code string `json:"code"`
 	}
 	return json.Unmarshal(raw, &env) == nil && env.Code == "MESH_SYNC_UNCONFIGURED"
+}
+
+func validatePolicyMode(mode bandit.PolicyMode) (bandit.PolicyMode, error) {
+	norm := bandit.PolicyMode(strings.ToLower(strings.TrimSpace(string(mode))))
+	if norm == "" {
+		return "", nil
+	}
+	switch norm {
+	case bandit.PolicyThompsonWhittle, bandit.PolicyUCBEV, bandit.PolicyStaticLegacy:
+		return norm, nil
+	default:
+		return "", errors.New("invalid policy_mode: must be thompson_whittle, ucb_ev, or static_legacy")
+	}
+}
+
+func (e *Engine) applyActiveRCIPolicyToSession(sess *validator.Session, projSlug string) {
+	if e == nil || e.rci == nil || sess == nil || strings.TrimSpace(projSlug) == "" {
+		return
+	}
+	if pol, ok := e.rci.ActivePolicy(projSlug); ok {
+		sess.ApplyBanditPolicy(func(b *bandit.Engine) int {
+			return rci.ApplyPolicyToBandit(b, pol)
+		})
+	}
+}
+
+func (e *Engine) applyRCIPolicyClosedLoop(projSlug string, pol rci.HarnessPolicy) {
+	slug := strings.TrimSpace(projSlug)
+	if e == nil || slug == "" {
+		return
+	}
+	if e.registry != nil {
+		if count := e.registry.Count(); count > 0 {
+			for _, snap := range e.registry.Snapshots(count) {
+				if snap.ProjectSlug != slug {
+					continue
+				}
+				if sess, ok := e.registry.Get(snap.ID); ok && sess != nil {
+					sess.ApplyBanditPolicy(func(b *bandit.Engine) int {
+						return rci.ApplyPolicyToBandit(b, pol)
+					})
+				}
+			}
+		}
+	}
+	if e.hive != nil {
+		_, _ = e.hive.ApplyProjectGraphPolicy(slug, func(g *graph.Hypergraph) int {
+			return rci.ApplyPolicyToGraph(g, pol)
+		})
+	}
+}
+
+func (e *Engine) hydrateSessionV3(sess *validator.Session, projSlug, expID string, r *http.Request) {
+	slug := strings.TrimSpace(projSlug)
+	if e == nil || sess == nil || slug == "" {
+		return
+	}
+	if e.hive != nil && e.authorizedProjectAccess(r) {
+		if vault, err := e.hive.OpenProofVault(slug); err == nil && vault != nil {
+			sess.AttachProofVault(vault, slug, expID)
+		}
+	}
+	e.applyActiveRCIPolicyToSession(sess, slug)
+}
+
+func (e *Engine) evaluateValidateRequest(
+	w http.ResponseWriter,
+	r *http.Request,
+	rawPayload json.RawMessage,
+	bundle validator.EvidenceBundle,
+	evalOpts validator.EvalOptions,
+	authed bool,
+) (validator.Verdict, string, bool) {
+	var meta struct {
+		ProjectSlug string `json:"project_slug"`
+		Project     string `json:"project"`
+		SessionID   string `json:"session_id"`
+		ID          string `json:"id"`
+	}
+	_ = json.Unmarshal(rawPayload, &meta)
+
+	var sess *validator.Session
+	if sid := firstNonEmptyHTTP(meta.SessionID, meta.ID); sid != "" {
+		if !authed {
+			writeDetailError(w, http.StatusUnauthorized, apperr.FromHTTPGuard(http.StatusUnauthorized, "admin token required to validate against a session"))
+			return validator.Verdict{}, "", false
+		}
+		if e.registry == nil {
+			writeDetailError(w, http.StatusNotFound, apperr.New(apperr.CodeSessionNotFound, "session not found: "+sid, "Verify the session ID returned by /api/v1/launch.", false))
+			return validator.Verdict{}, "", false
+		}
+		found, ok := e.registry.Get(sid)
+		if !ok || found == nil {
+			writeDetailError(w, http.StatusNotFound, apperr.New(apperr.CodeSessionNotFound, "session not found: "+sid, "Verify the session ID returned by /api/v1/launch.", false))
+			return validator.Verdict{}, "", false
+		}
+		sess = found
+	}
+
+	sealSlug := ""
+	if authed && e.hive != nil {
+		sealSlug = firstNonEmptyHTTP(meta.ProjectSlug, meta.Project)
+		if sealSlug == "" && sess != nil {
+			_, sealSlug = sess.TargetProject()
+		}
+		if sealSlug != "" {
+			vault, vErr := e.hive.OpenProofVault(sealSlug)
+			if vErr != nil {
+				writeProofError(w, vErr)
+				return validator.Verdict{}, "", false
+			}
+			evalOpts.ProofVault = vault
+			evalOpts.ProjectSlug = sealSlug
+		}
+	}
+
+	if sess != nil {
+		return sess.EvaluateWithOptions(bundle, evalOpts), sealSlug, true
+	}
+	return validator.EvaluateWithOptions(bundle, evalOpts), sealSlug, true
 }

@@ -319,19 +319,22 @@ func TestBrokerRingReplayLastEventIDAndSlowConsumerEviction(t *testing.T) {
 		t.Fatalf("expected truncated=true for evicted Last-Event-ID=10")
 	}
 
-	// math.MaxUint64 Last-Event-ID must NOT overflow or trigger false resync_required.
+	// Exact latestID is caught up without resync; cursor ahead of latestID (e.g. coordinator restart or math.MaxUint64) requires resync.
+	if evExact, truncExact := broker.ReplaySinceChecked(total); truncExact || len(evExact) != 0 {
+		t.Fatalf("expected (nil, false) for exact latestID=%d, got (len=%d, truncated=%v)", total, len(evExact), truncExact)
+	}
 	evMax, truncatedMax := broker.ReplaySinceChecked(math.MaxUint64)
-	if truncatedMax || len(evMax) != 0 {
-		t.Fatalf("expected (nil, false) for math.MaxUint64 Last-Event-ID, got (len=%d, truncated=%v)", len(evMax), truncatedMax)
+	if !truncatedMax || len(evMax) != 0 {
+		t.Fatalf("expected (nil, true) for math.MaxUint64 Last-Event-ID, got (len=%d, truncated=%v)", len(evMax), truncatedMax)
 	}
 	maxCtx, maxCancel := context.WithCancel(context.Background())
-	maxCancel()
+	defer maxCancel()
 	reqMax := httptest.NewRequest(http.MethodGet, "/api/v1/mesh/events", nil).WithContext(maxCtx)
 	reqMax.Header.Set("Last-Event-ID", "18446744073709551615")
 	recMax := httptest.NewRecorder()
 	broker.ServeSSE(recMax, reqMax, "")
-	if strings.Contains(recMax.Body.String(), "event: resync_required") {
-		t.Fatalf("math.MaxUint64 Last-Event-ID falsely triggered resync_required: %s", recMax.Body.String())
+	if !strings.Contains(recMax.Body.String(), "event: resync_required") {
+		t.Fatalf("math.MaxUint64 Last-Event-ID should trigger resync_required after restart, got: %s", recMax.Body.String())
 	}
 
 	// Slow consumer eviction must never block healthy subscribers or publishers.
@@ -879,4 +882,161 @@ func (h *headerInjectorTransport) RoundTrip(r *http.Request) (*http.Response, er
 	cloned := r.Clone(r.Context())
 	cloned.Header.Set("X-Test-Client", h.label)
 	return h.base.RoundTrip(cloned)
+}
+
+func TestClientResyncRequiredCursorAdvanceAndBackoffWR01(t *testing.T) {
+	// 1. Coordinator restart: empty broker with Last-Event-ID > 0 must trigger resync_required.
+	freshBroker := NewBroker(BrokerConfig{DisableKeepalive: true})
+	defer freshBroker.Close()
+	if _, trunc := freshBroker.ReplaySinceChecked(42); !trunc {
+		t.Fatalf("expected truncated=true on empty broker when Last-Event-ID=42")
+	}
+
+	// 2. Client with stale/ahead cursor receives resync_required -> advances cursor from latest_id & honors backoff doubling.
+	var (
+		connCount    atomic.Int32
+		seenLastIDs  []string
+		seenBackoffs []time.Duration
+		mu           sync.Mutex
+	)
+	ready := make(chan time.Time, 8)
+	for range 8 {
+		ready <- time.Now()
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seenLastIDs = append(seenLastIDs, r.Header.Get("Last-Event-ID"))
+		mu.Unlock()
+
+		n := connCount.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		switch n {
+		case 1:
+			// Simulate coordinator restart with latest_id=0; client must reset cursor to 0 without resetting backoff.
+			_, _ = fmt.Fprint(w, "event: resync_required\ndata: {\"reason\":\"lag_exceeded_ring\",\"latest_id\":0}\n\n")
+		case 2:
+			// Simulate another resync_required (no latest_id); backoff MUST double rather than tight-looping at 250ms.
+			_, _ = fmt.Fprint(w, "event: resync_required\ndata: {\"reason\":\"slow_consumer\"}\n\n")
+		default:
+			_, _ = fmt.Fprint(w, "id: 1\nevent: board.delta\ndata: {\"id\":1,\"topic\":\"mesh\",\"type\":\"board.delta\",\"payload\":{\"ok\":true}}\n\n")
+		}
+	}))
+	defer srv.Close()
+
+	cl, err := NewClient(ClientConfig{
+		CoordinatorURL: srv.URL,
+		NodeToken:      "cmn1.worker-wr01.9999999999.0000000000000000000000000000000000000000000000000000000000000000",
+		RetryBackoff:   100 * time.Millisecond,
+		MaxReconnects:  4,
+		After: func(d time.Duration) <-chan time.Time {
+			mu.Lock()
+			seenBackoffs = append(seenBackoffs, d)
+			mu.Unlock()
+			return ready
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	cl.SetLastEventID(500)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var gotNormal Event
+	err = cl.StreamEvents(ctx, func(ev Event) error {
+		if ev.Type == "board.delta" {
+			gotNormal = ev
+			cancel()
+		}
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled after recovery event, got %v", err)
+	}
+	if gotNormal.ID != 1 {
+		t.Fatalf("expected post-resync event ID 1, got %+v", gotNormal)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seenLastIDs) < 3 || seenLastIDs[0] != "500" || seenLastIDs[1] != "" {
+		t.Fatalf("expected Last-Event-ID to reset from 500 -> \"\" on resync_required, got %v", seenLastIDs)
+	}
+	if len(seenBackoffs) < 2 || seenBackoffs[1] <= seenBackoffs[0] {
+		t.Fatalf("expected exponential backoff on consecutive resync_required (no tight-loop), got %v", seenBackoffs)
+	}
+}
+
+func TestCoordinatorEvictsExpiredNodesPastCapacityWR02(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 12, 5, 14, 0, 0, 0, time.UTC))
+	key, err := LoadOrCreateKey(filepath.Join(t.TempDir(), "cap.key"))
+	if err != nil {
+		t.Fatalf("key: %v", err)
+	}
+	auth, err := NewNodeAuth(key)
+	if err != nil {
+		t.Fatalf("auth: %v", err)
+	}
+
+	// 1. Verify active online nodes at MaxNodes still enforce 503, then evict cleanly once expired.
+	smallCoord := NewCoordinator(CoordinatorConfig{
+		Auth:       auth,
+		JoinSecret: "cap-secret",
+		Broker:     NewBroker(BrokerConfig{DisableKeepalive: true, Now: clk.Now}),
+		LeaseTTL:   30 * time.Second,
+		MaxNodes:   3,
+		Now:        clk.Now,
+	})
+	defer smallCoord.Close()
+	sh := smallCoord.Handler()
+
+	joinNode := func(h http.Handler, nodeID string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/mesh/join", strings.NewReader(fmt.Sprintf(`{"node_id":%q}`, nodeID)))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer cap-secret")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	for i := 1; i <= 3; i++ {
+		if rec := joinNode(sh, fmt.Sprintf("active-%d", i)); rec.Code != http.StatusOK {
+			t.Fatalf("active-%d join = %d: %s", i, rec.Code, rec.Body.String())
+		}
+	}
+	if rec := joinNode(sh, "active-4"); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("4th active node at MaxNodes=3 expected 503, got %d", rec.Code)
+	}
+
+	// Advance clock past LeaseTTL -> expired nodes must be evicted to admit new workers.
+	clk.Advance(31 * time.Second)
+	if rec := joinNode(sh, "ephemeral-4"); rec.Code != http.StatusOK {
+		t.Fatalf("ephemeral-4 join after lease expiry expected 200, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// 2. Verify cycling 260 ephemeral workers past DefaultMaxNodes (256) never bricks the coordinator.
+	fullCoord := NewCoordinator(CoordinatorConfig{
+		Auth:       auth,
+		JoinSecret: "cap-secret",
+		Broker:     NewBroker(BrokerConfig{DisableKeepalive: true, Now: clk.Now}),
+		LeaseTTL:   30 * time.Second,
+		Now:        clk.Now,
+	})
+	defer fullCoord.Close()
+	fh := fullCoord.Handler()
+
+	for i := 1; i <= DefaultMaxNodes; i++ {
+		if rec := joinNode(fh, fmt.Sprintf("ci-ephemeral-%03d", i)); rec.Code != http.StatusOK {
+			t.Fatalf("join %d = %d: %s", i, rec.Code, rec.Body.String())
+		}
+	}
+	clk.Advance(31 * time.Second)
+	for i := DefaultMaxNodes + 1; i <= 265; i++ {
+		if rec := joinNode(fh, fmt.Sprintf("ci-ephemeral-%03d", i)); rec.Code != http.StatusOK {
+			t.Fatalf("post-expiry join %d expected 200, got %d (%s)", i, rec.Code, rec.Body.String())
+		}
+	}
 }

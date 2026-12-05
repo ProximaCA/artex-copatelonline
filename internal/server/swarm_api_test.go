@@ -15,10 +15,13 @@ import (
 	"time"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/apperr"
+	"github.com/ProximaCA/artex-copatelonline/internal/bandit"
+	"github.com/ProximaCA/artex-copatelonline/internal/bridge"
 	"github.com/ProximaCA/artex-copatelonline/internal/graph"
 	"github.com/ProximaCA/artex-copatelonline/internal/hive"
 	"github.com/ProximaCA/artex-copatelonline/internal/mesh"
 	"github.com/ProximaCA/artex-copatelonline/internal/proof"
+	"github.com/ProximaCA/artex-copatelonline/internal/rci"
 	"github.com/ProximaCA/artex-copatelonline/internal/validator"
 )
 
@@ -289,7 +292,7 @@ func TestSwarmStreamSSEFailClosedAndLiveBroadcast(t *testing.T) {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	srv := &http.Server{Handler: h, WriteTimeout: 250 * time.Millisecond}
+	srv := &http.Server{Handler: h, WriteTimeout: 1500 * time.Millisecond}
 	srvDone := make(chan struct{})
 	go func() {
 		defer close(srvDone)
@@ -854,5 +857,248 @@ func TestValidateAutoSealsProofReceiptAndBroadcastsEvent(t *testing.T) {
 	rep := proof.VerifyBundle(bundle, "")
 	if !rep.Verified || rep.ExitCode != proof.ExitValid || rep.ReceiptsChecked != 1 {
 		t.Fatalf("auto-sealed bundle failed offline verification: %+v", rep)
+	}
+}
+
+func TestFixBCR04WR06WR07ServerParityAndClosedLoop(t *testing.T) {
+	dir := t.TempDir()
+	store, err := hive.NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	eng := NewWithOptions(Options{
+		Version:    "3.0.0-test",
+		AdminToken: "fixb-secret",
+		Hive:       store,
+		Broker:     mesh.NewBroker(mesh.BrokerConfig{DisableKeepalive: true}),
+	})
+	defer eng.Close()
+	h := eng.Handler()
+
+	postAuth := func(path, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1"+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer fixb-secret")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. CR-04 (server): syncMeshRestore zeroes client-supplied Now so crt1 expiry cannot be forged to year 2099.
+	coord := mesh.NewCoordinator(mesh.CoordinatorConfig{
+		JoinSecret: "cr04-secret",
+		Broker:     eng.Broker(),
+	})
+	eng.AttachMeshCoordinator(coord)
+	reqJoin := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/mesh/join", strings.NewReader(`{"node_id":"cr04-node"}`))
+	reqJoin.Header.Set("Content-Type", "application/json")
+	reqJoin.Header.Set("Authorization", "Bearer cr04-secret")
+	recJoin := httptest.NewRecorder()
+	h.ServeHTTP(recJoin, reqJoin)
+	var joinOut mesh.JoinResponse
+	_ = json.Unmarshal(recJoin.Body.Bytes(), &joinOut)
+
+	reqForge := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/mesh/rpc", strings.NewReader(`{
+		"op":"restore.checkpoint",
+		"project":"cr04-proj",
+		"payload":{"target_url":"https://cr04.example","session_id":"s-cr04","Now":"2099-01-01T00:00:00Z","now":"2099-01-01T00:00:00Z"}
+	}`))
+	reqForge.Header.Set("Content-Type", "application/json")
+	reqForge.Header.Set("Authorization", "Bearer "+joinOut.NodeToken)
+	recForge := httptest.NewRecorder()
+	h.ServeHTTP(recForge, reqForge)
+	if recForge.Code != http.StatusOK {
+		t.Fatalf("CR-04 restore.checkpoint = %d: %s", recForge.Code, recForge.Body.String())
+	}
+	var cpSync mesh.SyncResponse
+	_ = json.Unmarshal(recForge.Body.Bytes(), &cpSync)
+	var hook hive.RestoreHook
+	_ = json.Unmarshal(cpSync.Data, &hook)
+	expTime, err := time.Parse(time.RFC3339, hook.ExpiresUTC)
+	if err != nil {
+		t.Fatalf("parse RestoreHook ExpiresUTC %q: %v", hook.ExpiresUTC, err)
+	}
+	if expTime.After(time.Now().UTC().Add(48 * time.Hour)) {
+		t.Fatalf("CR-04 regression: client forged checkpoint expiry to %s", hook.ExpiresUTC)
+	}
+
+	// 2. WR-07: /api/v1/plan and /api/v1/launch reject invalid policy_mode with 400 INVALID_POLICY_MODE.
+	for _, ep := range []string{"/api/v1/plan", "/api/v1/launch"} {
+		recBadMode := postAuth(ep, `{"target_url":"https://parity.example","policy_mode":"typo_mode"}`)
+		if recBadMode.Code != http.StatusBadRequest || !strings.Contains(recBadMode.Body.String(), "INVALID_POLICY_MODE") {
+			t.Fatalf("WR-07 %s invalid policy_mode expected 400 INVALID_POLICY_MODE, got %d %s", ep, recBadMode.Code, recBadMode.Body.String())
+		}
+	}
+
+	// 3. WR-07: /api/v1/validate returns 404 SESSION_NOT_FOUND for unknown session_id.
+	recMissSess := postAuth("/api/v1/validate", `{"session_id":"copatel-unknown-404","target_url":"https://parity.example/api","layer":"L2_BACKEND","method":"M1_AUTH","http_method":"GET","status_code":200,"request_raw":"GET /api HTTP/1.1","response_body":"{\"ok\":true}"}`)
+	if recMissSess.Code != http.StatusNotFound || !strings.Contains(recMissSess.Body.String(), apperr.CodeSessionNotFound) {
+		t.Fatalf("WR-07 validate unknown session expected 404 SESSION_NOT_FOUND, got %d %s", recMissSess.Code, recMissSess.Body.String())
+	}
+
+	// 4. WR-07: Authenticated /api/v1/launch attaches proof vault; /api/v1/validate with ONLY session_id seals cpr1 & updates bandit.
+	recLaunch := postAuth("/api/v1/launch", `{"target_url":"https://parity.example","project":"parity-proj","budget_usd":20,"policy_mode":"thompson_whittle"}`)
+	if recLaunch.Code != http.StatusCreated {
+		t.Fatalf("WR-07 launch = %d: %s", recLaunch.Code, recLaunch.Body.String())
+	}
+	var launched bridge.LaunchResult
+	_ = json.Unmarshal(recLaunch.Body.Bytes(), &launched)
+	sess, ok := eng.registry.Get(launched.SessionID)
+	if !ok {
+		t.Fatalf("launched session %q missing from registry", launched.SessionID)
+	}
+
+	findArm := func(snap bandit.Snapshot, key bandit.ArmKey) (bandit.ArmState, bool) {
+		for _, a := range snap.Arms {
+			if a.Key == key {
+				return a, true
+			}
+		}
+		return bandit.ArmState{}, false
+	}
+
+	// Authorize explicitly on L3_INFRA to verify WR-07 layer propagation into Bandit arm routing.
+	recAuthL3 := postAuth("/api/v1/sessions/"+launched.SessionID+"/authorize", `{
+		"wave": 1, "layer": "L3_INFRA", "method": "M2_CONFIG_ENUM", "asset_tier": "A2_MED",
+		"cost_usd": 0.20, "estimated_ev_usd": 2000, "chain_depth": 2, "chain_delta_ev": 1500
+	}`)
+	if recAuthL3.Code != http.StatusOK {
+		t.Fatalf("WR-07 authorize L3_INFRA = %d: %s", recAuthL3.Code, recAuthL3.Body.String())
+	}
+	snapAfterL3 := sess.BanditSnapshot()
+	l3Arm := bandit.ArmKey{Layer: bandit.LayerInfra, Method: bandit.MethodConfigEnum, AssetTier: bandit.TierMed}
+	if st, exists := findArm(snapAfterL3, l3Arm); !exists || st.Pulls == 0 {
+		t.Fatalf("WR-07 expected L3_INFRA arm pull after explicit layer authorize, got %+v", snapAfterL3.Arms)
+	}
+
+	// Unauthenticated POST /api/v1/validate with an active authenticated session_id must fail closed (401),
+	// write 0 receipts to the project's proof vault, and leave Bandit posteriors unchanged.
+	beforeUnauthSnap := sess.BanditSnapshot()
+	l2Arm := bandit.ArmKey{Layer: bandit.LayerBackend, Method: bandit.MethodKnownSig, AssetTier: bandit.TierMed}
+	beforeUnauthL2, _ := findArm(beforeUnauthSnap, l2Arm)
+
+	unauthValReq := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/validate", strings.NewReader(`{
+		"session_id": "`+launched.SessionID+`",
+		"target_url": "https://parity.example/api/v2/orders/99",
+		"layer": "L2_BACKEND", "method": "M1_KNOWN_SIG", "asset_tier": "A2_MED",
+		"http_method": "GET", "status_code": 200,
+		"request_raw": "GET /api/v2/orders/99 HTTP/1.1\r\nAuthorization: Bearer userA\r\n",
+		"response_body": "{\"order_id\":99,\"tenant\":\"userB\",\"ssn\":\"123-45-6789\",\"balance\":95000}",
+		"baseline": {"status_code": 403, "response_body": "{\"error\":\"forbidden\"}"}
+	}`))
+	unauthValReq.Header.Set("Content-Type", "application/json")
+	recUnauthVal := httptest.NewRecorder()
+	h.ServeHTTP(recUnauthVal, unauthValReq)
+	if recUnauthVal.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated validate with active session_id expected 401, got %d (%s)", recUnauthVal.Code, recUnauthVal.Body.String())
+	}
+	if receipts, rErr := store.ListProofReceipts("parity-proj"); rErr != nil || len(receipts) != 0 {
+		t.Fatalf("unauthenticated validate must write 0 proof receipts, got len=%d err=%v", len(receipts), rErr)
+	}
+	afterUnauthL2, _ := findArm(sess.BanditSnapshot(), l2Arm)
+	if afterUnauthL2.Alpha != beforeUnauthL2.Alpha || afterUnauthL2.Beta != beforeUnauthL2.Beta || afterUnauthL2.Pulls != beforeUnauthL2.Pulls {
+		t.Fatalf("unauthenticated validate mutated Bandit state: before=%+v after=%+v", beforeUnauthL2, afterUnauthL2)
+	}
+
+	// Validate using ONLY session_id (no project_slug) -> must seal cpr1 via launch-attached vault & update Bandit posteriors.
+	beforeValSnap := sess.BanditSnapshot()
+	beforeL2, _ := findArm(beforeValSnap, l2Arm)
+
+	recVal := postAuth("/api/v1/validate", `{
+		"session_id": "`+launched.SessionID+`",
+		"target_url": "https://parity.example/api/v2/orders/99",
+		"layer": "L2_BACKEND", "method": "M1_KNOWN_SIG", "asset_tier": "A2_MED",
+		"http_method": "GET", "status_code": 200,
+		"request_raw": "GET /api/v2/orders/99 HTTP/1.1\r\nAuthorization: Bearer userA\r\n",
+		"response_body": "{\"order_id\":99,\"tenant\":\"userB\",\"ssn\":\"123-45-6789\",\"balance\":95000}",
+		"baseline": {"status_code": 403, "response_body": "{\"error\":\"forbidden\"}"}
+	}`)
+	if recVal.Code != http.StatusOK {
+		t.Fatalf("WR-07 validate with session_id = %d: %s", recVal.Code, recVal.Body.String())
+	}
+	var verdict validator.Verdict
+	_ = json.Unmarshal(recVal.Body.Bytes(), &verdict)
+	if !verdict.Accepted || verdict.Receipt == nil || verdict.Receipt.ReceiptHash == "" {
+		t.Fatalf("WR-07 expected accepted verdict with auto-sealed cpr1 receipt via session vault, got %+v", verdict)
+	}
+	afterValSnap := sess.BanditSnapshot()
+	afterL2, _ := findArm(afterValSnap, l2Arm)
+	if afterL2.Alpha <= beforeL2.Alpha {
+		t.Fatalf("WR-07 expected session Bandit Alpha to increase after HTTP validate (before=%v after=%v)", beforeL2.Alpha, afterL2.Alpha)
+	}
+
+	// 5. WR-06: HTTP RCI cycle applies BanditPriorNudges to live sessions + GraphEdgeCalibration to project graph + hydrates new sessions.
+	for _, body := range []string{
+		`{"project":"parity-proj","target_url":"https://parity.example","layer":"L1_WEB","endpoint":"/api/public/debug-config","severity":"medium","summary":"Signing salt leak","verified":true}`,
+		`{"project":"parity-proj","target_url":"https://parity.example","layer":"L2_BACKEND","endpoint":"/api/v2/orders/99","severity":"high","summary":"Cross-tenant IDOR","verified":true}`,
+		`{"project":"parity-proj","target_url":"https://parity.example","layer":"L2_BACKEND","endpoint":"/api/v1/tokens/exchange","severity":"high","summary":"Token scope escalation","verified":true}`,
+	} {
+		if rec := postAuth("/api/v1/projects/record", body); rec.Code != http.StatusOK {
+			t.Fatalf("seed record = %d: %s", rec.Code, rec.Body.String())
+		}
+	}
+	// Burn 4 zero-yield probes on L1_WEB so RCI detects LOW_YIELD_ARM_WASTE.
+	for i := 0; i < 4; i++ {
+		_ = postAuth("/api/v1/sessions/"+launched.SessionID+"/authorize", `{"wave":1,"layer":"L1_WEB","method":"M1_KNOWN_SIG","asset_tier":"A1_LOW","cost_usd":0.25,"estimated_ev_usd":500,"endpoint":"/decoy"}`)
+	}
+
+	beforeCycleSnap := sess.BanditSnapshot()
+	recCycle := postAuth("/api/v1/projects/rci/cycle", `{"action":"cycle","project":"parity-proj","session_id":"`+launched.SessionID+`"}`)
+	if recCycle.Code != http.StatusOK {
+		t.Fatalf("WR-06 rci cycle = %d: %s", recCycle.Code, recCycle.Body.String())
+	}
+	var cycleRep rci.CycleReport
+	if err := json.Unmarshal(recCycle.Body.Bytes(), &cycleRep); err != nil {
+		t.Fatalf("decode cycle report: %v", err)
+	}
+	if len(cycleRep.Policy.BanditPriorNudges) == 0 {
+		t.Fatalf("expected RCI cycle to synthesize BanditPriorNudges, got policy=%+v", cycleRep.Policy)
+	}
+
+	afterCycleSnap := sess.BanditSnapshot()
+	nudgedKey := cycleRep.Policy.BanditPriorNudges[0].Arm
+	beforeNudge, _ := findArm(beforeCycleSnap, nudgedKey)
+	afterNudge, _ := findArm(afterCycleSnap, nudgedKey)
+	if afterNudge.Alpha == beforeNudge.Alpha && afterNudge.Beta == beforeNudge.Beta {
+		t.Fatalf("WR-06 expected live session bandit arm %+v to reflect RCI nudge %+v (before=%+v after=%+v)",
+			nudgedKey, cycleRep.Policy.BanditPriorNudges[0], beforeNudge, afterNudge)
+	}
+
+	// Verify graph closed-loop calibration helper directly against a policy with edge calibration.
+	gBefore, _, err := store.ProjectGraph("parity-proj")
+	if err != nil || len(gBefore.Edges) == 0 {
+		t.Fatalf("expected project hypergraph with edges before calibration: edges=%d err=%v", len(gBefore.Edges), err)
+	}
+	edgeType := gBefore.Edges[0].EdgeType
+	origWeight := gBefore.Edges[0].Weight
+	calTarget := 0.25
+	if origWeight < 0.3 {
+		calTarget = 0.85
+	}
+	eng.applyRCIPolicyClosedLoop("parity-proj", rci.HarnessPolicy{
+		GraphEdgeCalibration: map[string]float64{edgeType: calTarget},
+	})
+	gAfter, _, err := store.ProjectGraph("parity-proj")
+	if err != nil || gAfter.Edges[0].Weight == origWeight {
+		t.Fatalf("WR-06 expected ProjectGraph edge %q weight to update from %v -> %v, got %v (err=%v)", edgeType, origWeight, calTarget, gAfter.Edges[0].Weight, err)
+	}
+
+	// Verify a newly launched session for parity-proj auto-hydrates the persisted active RCI BanditPriorNudges.
+	recLaunch2 := postAuth("/api/v1/launch", `{"target_url":"https://parity.example","project":"parity-proj","budget_usd":20,"policy_mode":"thompson_whittle"}`)
+	if recLaunch2.Code != http.StatusCreated {
+		t.Fatalf("WR-06 second launch = %d: %s", recLaunch2.Code, recLaunch2.Body.String())
+	}
+	var launched2 bridge.LaunchResult
+	_ = json.Unmarshal(recLaunch2.Body.Bytes(), &launched2)
+	sess2, ok := eng.registry.Get(launched2.SessionID)
+	if !ok {
+		t.Fatalf("second session missing")
+	}
+	freshDefault := bandit.NewEngine(bandit.Config{Mode: bandit.PolicyThompsonWhittle, TotalBudgetUSD: 20}).ExportSnapshot()
+	freshArm, _ := findArm(freshDefault, nudgedKey)
+	sess2Arm, _ := findArm(sess2.BanditSnapshot(), nudgedKey)
+	if sess2Arm.Alpha == freshArm.Alpha && sess2Arm.Beta == freshArm.Beta {
+		t.Fatalf("WR-06 expected newly launched session to hydrate active RCI BanditPriorNudges on arm %+v", nudgedKey)
 	}
 }

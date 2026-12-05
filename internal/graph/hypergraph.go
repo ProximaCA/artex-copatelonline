@@ -443,9 +443,11 @@ func (g *Hypergraph) wireLegacyChainsLocked(svcKey, layer string) []string {
 		tryWire(sanitizeText("chain_da:"+svcKey, 128), "disclosure_plus_access_pivot", []string{disc[0], acc[0]}, 0.65)
 	}
 	if len(cb) > 0 && (len(acc) > 0 || len(disc) > 0) {
-		peer := disc[0]
+		var peer string
 		if len(acc) > 0 {
 			peer = acc[0]
+		} else {
+			peer = disc[0]
 		}
 		tryWire(sanitizeText("chain_cb:"+svcKey, 128), "callback_to_internal_surface", []string{cb[0], peer}, 0.68)
 	}

@@ -84,25 +84,6 @@ func VerifyBundleWithReEval(bundle Bundle, expectedPubKeyHex string, reEval ReEv
 		return fail(ExitBrokenChain, CodeBrokenChain, "genesis_hash does not match project_slug and exploration_id", 0)
 	}
 
-	if len(bundle.Receipts) == 0 {
-		if strings.TrimSpace(expectedPubKeyHex) != "" {
-			if _, ok := matchPubKey(bundle.SignerPubKey, expectedPubKeyHex); !ok {
-				return fail(ExitBadSignature, CodeBadSignature, "bundle signer_pubkey does not match expected public key", 0)
-			}
-		}
-		emptyRoot := sha256.Sum256(nil)
-		if bundle.ChainMerkleRoot != hex.EncodeToString(emptyRoot[:]) {
-			return fail(ExitTamper, CodeTamper, "empty bundle chain_merkle_root mismatch", 0)
-		}
-		return finish(VerifyReport{
-			Verified:        true,
-			ExitCode:        ExitValid,
-			Code:            CodeValid,
-			ChainMerkleRoot: bundle.ChainMerkleRoot,
-			SignerPubKey:    bundle.SignerPubKey,
-		})
-	}
-
 	pubKey, err := decodePubKey(bundle.SignerPubKey)
 	if err != nil {
 		return fail(ExitBadSignature, CodeBadSignature, "invalid bundle ed25519 signer_pubkey", 0)
@@ -111,6 +92,23 @@ func VerifyBundleWithReEval(bundle Bundle, expectedPubKeyHex string, reEval ReEv
 		if _, ok := matchPubKey(bundle.SignerPubKey, expectedPubKeyHex); !ok {
 			return fail(ExitBadSignature, CodeBadSignature, "bundle signer_pubkey does not match expected public key", 0)
 		}
+	}
+
+	if len(bundle.Receipts) == 0 {
+		emptyRoot := sha256.Sum256(nil)
+		if bundle.ChainMerkleRoot != hex.EncodeToString(emptyRoot[:]) {
+			return fail(ExitTamper, CodeTamper, "empty bundle chain_merkle_root mismatch", 0)
+		}
+		if err := verifyBundleEnvelopeSignature(pubKey, bundle); err != nil {
+			return fail(ExitBadSignature, CodeBadSignature, err.Error(), 0)
+		}
+		return finish(VerifyReport{
+			Verified:        true,
+			ExitCode:        ExitValid,
+			Code:            CodeValid,
+			ChainMerkleRoot: bundle.ChainMerkleRoot,
+			SignerPubKey:    bundle.SignerPubKey,
+		})
 	}
 
 	emptyBaseHash, err := computeBaselineHash(nil)
@@ -232,6 +230,9 @@ func VerifyBundleWithReEval(bundle Bundle, expectedPubKeyHex string, reEval ReEv
 	if bundle.ChainMerkleRoot != finalRootHex {
 		return fail(ExitTamper, CodeTamper, "bundle chain_merkle_root does not match final receipt", len(bundle.Receipts))
 	}
+	if err := verifyBundleEnvelopeSignature(pubKey, bundle); err != nil {
+		return fail(ExitBadSignature, CodeBadSignature, err.Error(), len(bundle.Receipts))
+	}
 
 	return finish(VerifyReport{
 		Verified:         true,
@@ -348,6 +349,35 @@ func matchPubKey(actualHex, expectedHex string) (ed25519.PublicKey, bool) {
 		return nil, false
 	}
 	return actual, true
+}
+
+func verifyBundleEnvelopeSignature(pubKey ed25519.PublicKey, bundle Bundle) error {
+	if strings.TrimSpace(bundle.BundleSignature) == "" {
+		return errors.New("bundle envelope signature missing")
+	}
+	if bundle.ExportedUnixNS > math.MaxInt64 {
+		return errors.New("bundle exported_unix_ns out of range")
+	}
+	if bundle.ExportedUnixNS > 0 {
+		expectedUTC := time.Unix(0, int64(bundle.ExportedUnixNS)).UTC().Format(time.RFC3339Nano)
+		if bundle.ExportedUTC != expectedUTC {
+			return errors.New("bundle exported_utc does not match exported_unix_ns")
+		}
+	} else if bundle.ExportedUTC != "" {
+		return errors.New("bundle exported_utc present without exported_unix_ns")
+	}
+	sigBytes, err := decodeSignature(bundle.BundleSignature)
+	if err != nil {
+		return errors.New("invalid bundle ed25519 signature")
+	}
+	payload, err := buildBundleSignPayload(bundle)
+	if err != nil {
+		return err
+	}
+	if !ed25519.Verify(pubKey, payload, sigBytes) {
+		return errors.New("bundle envelope ed25519 signature verification failed")
+	}
+	return nil
 }
 
 func decodeSignature(hexSig string) ([]byte, error) {

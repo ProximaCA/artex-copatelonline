@@ -379,7 +379,7 @@
     setText('hud-cost-sub', bankedPct + '% budget remaining');
     setText('hud-ev', '$' + Math.round(ev).toLocaleString('en-US'));
     setText('hud-ev-sub', '0.0% FP · ' + roi.toLocaleString('en-US') + 'x ROI');
-    setText('hud-lambda', '$' + Math.round(Number(snap.shadowPrice) || 1420).toLocaleString('en-US'));
+    setText('hud-lambda', Number(snap.shadowPrice) > 0 ? '$' + Math.round(Number(snap.shadowPrice)).toLocaleString('en-US') : '—');
     setText('hud-proofs', String((snap.proofs || []).length) + ' cpr1');
     setText('hud-mesh', String(snap.meshNodes || (snap.agents || []).length) + ' nodes');
     setText('hud-mesh-sub', String(sseFrames || 0) + ' SSE frames');
@@ -410,7 +410,7 @@
     });
     for (var i = 0; i < tasks.length; i++) {
       var task = tasks[i];
-      var st = String(task.status || 'todo').toLowerCase();
+      var st = String(task.column || task.status || 'todo').toLowerCase();
       var bucket = st === 'in_progress' || st === 'claimed' ? 'in_progress' : (st === 'done' || st === 'completed' ? 'done' : 'todo');
       counts[bucket]++;
       if (!cols[bucket]) continue;
@@ -451,7 +451,13 @@
     if (tree) {
       tree.replaceChildren();
       for (var j = 0; j < achievements.length; j++) {
-        tree.appendChild(mkEl('span', 'pill', achievements[j]));
+        var ach = achievements[j];
+        if (ach && typeof ach === 'object') {
+          if (ach.unlocked === false) continue;
+          tree.appendChild(mkEl('span', 'pill', ach.name || ach.id || 'Achievement'));
+        } else if (ach) {
+          tree.appendChild(mkEl('span', 'pill', String(ach)));
+        }
       }
     }
   }
@@ -466,12 +472,21 @@
     }
     for (var i = 0; i < proofs.length; i++) {
       var p = proofs[i];
-      var card = mkEl('div', 'proof-card' + (p.accepted ? ' proof-card-verified' : ''));
+      var verdictObj = p && typeof p.verdict === 'object' && p.verdict !== null ? p.verdict : null;
+      var accepted = Boolean(p.accepted || (verdictObj && verdictObj.accepted));
+      var tier = (verdictObj && verdictObj.resolved_asset_tier) || p.layer || 'L2';
+      var evUSD = verdictObj && Number(verdictObj.expected_value_usd) > 0
+        ? '$' + Math.round(Number(verdictObj.expected_value_usd)).toLocaleString('en-US')
+        : '';
+      var detailText = p.endpoint || (evUSD ? tier + ' · ' + evUSD : tier);
+      var badgeText = accepted ? 'Ed25519 OK' : (verdictObj ? (verdictObj.reason || 'REJECTED') : String(p.verdict || 'REJECTED'));
+
+      var card = mkEl('div', 'proof-card' + (accepted ? ' proof-card-verified' : ''));
       var hash = String(p.receipt_hash || 'pending').slice(0, 20);
       card.appendChild(mkEl('div', 'proof-hash', 'cpr1 · ' + hash + '…'));
       var meta = mkEl('div', 'proof-meta');
-      meta.appendChild(mkEl('span', '', (p.layer || 'L2') + ' · ' + (p.endpoint || p.verdict || 'VERIFIED')));
-      meta.appendChild(mkEl('span', p.accepted ? 'badge badge-emerald' : 'badge badge-amber', p.accepted ? 'Ed25519 OK' : String(p.verdict || 'REJECTED')));
+      meta.appendChild(mkEl('span', '', detailText));
+      meta.appendChild(mkEl('span', accepted ? 'badge badge-emerald' : 'badge badge-amber', badgeText));
       card.appendChild(meta);
       list.appendChild(card);
     }

@@ -35,14 +35,15 @@ const (
 	// ChunkBodyDiff labels the response body and differential baseline digest evidence chunk.
 	ChunkBodyDiff = "body_diff"
 
-	dstGenesis = "cpr1:genesis:\x00"
-	dstReq     = "cpr1:req:\x00"
-	dstResp    = "cpr1:resp:\x00"
-	dstBase    = "cpr1:base:\x00"
-	dstVerdict = "cpr1:verdict:\x00"
-	dstReceipt = "cpr1:receipt:\x00"
-	dstWitness = "cpr1:witness:\x00"
-	dstSign    = "cpr1:sig:\x00"
+	dstGenesis    = "cpr1:genesis:\x00"
+	dstReq        = "cpr1:req:\x00"
+	dstResp       = "cpr1:resp:\x00"
+	dstBase       = "cpr1:base:\x00"
+	dstVerdict    = "cpr1:verdict:\x00"
+	dstReceipt    = "cpr1:receipt:\x00"
+	dstWitness    = "cpr1:witness:\x00"
+	dstSign       = "cpr1:sig:\x00"
+	dstBundleSign = "cpr1:bundle-sig:\x00"
 
 	merkleLeafPrefix = byte(0x00)
 	merkleNodePrefix = byte(0x01)
@@ -176,11 +177,7 @@ func writeCanonicalValue(buf *bytes.Buffer, v any) error {
 		if math.IsNaN(x) || math.IsInf(x, 0) {
 			return fmt.Errorf("%w: non-finite float", ErrCanonicalJSON)
 		}
-		if x == 0 {
-			buf.WriteByte('0')
-			return nil
-		}
-		buf.WriteString(strconv.FormatFloat(x, 'g', -1, 64))
+		buf.WriteString(formatRFC8785Float(x))
 		return nil
 	case string:
 		return writeCanonicalString(buf, x)
@@ -222,6 +219,8 @@ func writeCanonicalValue(buf *bytes.Buffer, v any) error {
 	}
 }
 
+const maxExactIEEE754Int = int64(1) << 53
+
 func writeCanonicalNumber(buf *bytes.Buffer, raw string) error {
 	f, err := strconv.ParseFloat(raw, 64)
 	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
@@ -231,16 +230,47 @@ func writeCanonicalNumber(buf *bytes.Buffer, raw string) error {
 		buf.WriteByte('0')
 		return nil
 	}
-	if i, ierr := strconv.ParseInt(raw, 10, 64); ierr == nil && strconv.FormatInt(i, 10) == raw {
-		buf.WriteString(raw)
-		return nil
+	// Preserve exact integer representation only when outside IEEE 754 float64 53-bit integer precision
+	// (e.g., 64-bit nanosecond timestamps). All numbers within float64 exact precision use RFC 8785 formatting
+	// so "1000000" and "1000000.0" emit identical canonical bytes.
+	if !strings.ContainsAny(raw, ".eE") {
+		if i, ierr := strconv.ParseInt(raw, 10, 64); ierr == nil && (i > maxExactIEEE754Int || i < -maxExactIEEE754Int) {
+			buf.WriteString(strconv.FormatInt(i, 10))
+			return nil
+		}
+		if u, uerr := strconv.ParseUint(raw, 10, 64); uerr == nil && u > uint64(maxExactIEEE754Int) {
+			buf.WriteString(strconv.FormatUint(u, 10))
+			return nil
+		}
 	}
-	if u, uerr := strconv.ParseUint(raw, 10, 64); uerr == nil && strconv.FormatUint(u, 10) == raw {
-		buf.WriteString(raw)
-		return nil
-	}
-	buf.WriteString(strconv.FormatFloat(f, 'g', -1, 64))
+	buf.WriteString(formatRFC8785Float(f))
 	return nil
+}
+
+// formatRFC8785Float formats finite float64 values per RFC 8785 section 3.2.2.3 (ES2015 Number::toString).
+func formatRFC8785Float(f float64) string {
+	if f == 0 {
+		return "0"
+	}
+	abs := math.Abs(f)
+	if abs >= 1e-6 && abs < 1e21 {
+		return strconv.FormatFloat(f, 'f', -1, 64)
+	}
+	return stripExpLeadingZero(strconv.FormatFloat(f, 'e', -1, 64))
+}
+
+func stripExpLeadingZero(s string) string {
+	idx := strings.IndexByte(s, 'e')
+	if idx < 0 || idx+2 >= len(s) {
+		return s
+	}
+	mant := s[:idx]
+	sign := s[idx+1 : idx+2]
+	exp := strings.TrimLeft(s[idx+2:], "0")
+	if exp == "" {
+		exp = "0"
+	}
+	return mant + "e" + sign + exp
 }
 
 func writeCanonicalString(buf *bytes.Buffer, s string) error {

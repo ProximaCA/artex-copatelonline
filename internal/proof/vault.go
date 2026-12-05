@@ -15,7 +15,6 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -69,7 +68,9 @@ type Bundle struct {
 	SignerPubKey    string    `json:"signer_pubkey"`
 	ChainMerkleRoot string    `json:"chain_merkle_root"`
 	Redacted        bool      `json:"redacted,omitempty"`
+	ExportedUnixNS  uint64    `json:"exported_unix_ns,omitempty"`
 	ExportedUTC     string    `json:"exported_utc"`
+	BundleSignature string    `json:"bundle_signature,omitempty"`
 	Receipts        []Receipt `json:"receipts"`
 }
 
@@ -256,32 +257,49 @@ func (v *Vault) Append(in AppendInput) (Receipt, error) {
 	return cloneReceipt(rec, false), nil
 }
 
-// ExportBundle returns a read-only deep copy of the vault's Bundle.
+// ExportBundle returns a read-only deep copy of the vault's signed Bundle without modifying disk.
 // When redact is true, sensitive headers and body_diff raw contents and salts are stripped while preserving Merkle proofs.
 func (v *Vault) ExportBundle(redact bool) (Bundle, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 
-	pubHex := ""
-	if len(v.pubKey) > 0 {
-		pubHex = hex.EncodeToString(v.pubKey)
+	privKey, pubKey, generatedKey, err := v.prepareSigningKey()
+	if err != nil {
+		return Bundle{}, err
 	}
+	if generatedKey {
+		v.privKey = privKey
+		v.pubKey = pubKey
+	}
+
 	root := v.chainMerkle.root()
 	outReceipts := make([]Receipt, len(v.receipts))
 	for i, r := range v.receipts {
 		outReceipts[i] = cloneReceipt(r, redact)
 	}
-	return Bundle{
+	now := time.Now().UTC()
+	expNS := uint64(0)
+	if nano := now.UnixNano(); nano > 0 {
+		expNS = uint64(nano)
+	}
+	b := Bundle{
 		SpecVersion:     BundleSpecVersion,
 		ProjectSlug:     v.projectSlug,
 		ExplorationID:   v.explorationID,
 		GenesisHash:     v.genesisHash,
-		SignerPubKey:    pubHex,
+		SignerPubKey:    hex.EncodeToString(pubKey),
 		ChainMerkleRoot: hex.EncodeToString(root[:]),
 		Redacted:        redact,
-		ExportedUTC:     time.Now().UTC().Format(time.RFC3339Nano),
+		ExportedUnixNS:  expNS,
+		ExportedUTC:     now.Format(time.RFC3339Nano),
 		Receipts:        outReceipts,
-	}, nil
+	}
+	sig, serr := signBundleEnvelope(privKey, b)
+	if serr != nil {
+		return Bundle{}, serr
+	}
+	b.BundleSignature = sig
+	return b, nil
 }
 
 func (v *Vault) prepareSigningKey() (ed25519.PrivateKey, ed25519.PublicKey, bool, error) {
@@ -368,7 +386,7 @@ func (v *Vault) loadFromDiskReadOnly() error {
 	if len(receipts) > 0 {
 		pubHex := hex.EncodeToString(v.pubKey)
 		loadedRoot := merkle.root()
-		rep := VerifyBundle(Bundle{
+		loadedBundle := Bundle{
 			SpecVersion:     BundleSpecVersion,
 			ProjectSlug:     v.projectSlug,
 			ExplorationID:   v.explorationID,
@@ -376,7 +394,13 @@ func (v *Vault) loadFromDiskReadOnly() error {
 			SignerPubKey:    pubHex,
 			ChainMerkleRoot: hex.EncodeToString(loadedRoot[:]),
 			Receipts:        receipts,
-		}, pubHex)
+		}
+		sig, serr := signBundleEnvelope(v.privKey, loadedBundle)
+		if serr != nil {
+			return fmt.Errorf("%w: sign loaded bundle failed", ErrVaultStorage)
+		}
+		loadedBundle.BundleSignature = sig
+		rep := VerifyBundle(loadedBundle, pubHex)
 		if !rep.Verified {
 			return fmt.Errorf("%w: stored receipt chain integrity check failed", ErrVaultStorage)
 		}
@@ -630,10 +654,43 @@ func canonicalVerdictBytes(v VerdictInput) ([]byte, error) {
 }
 
 func formatCanonicalFloat(f float64) string {
-	if f == 0 {
-		return "0"
+	return formatRFC8785Float(f)
+}
+
+func buildBundleSignPayload(b Bundle) ([]byte, error) {
+	genBytes, err := decodeHash32(b.GenesisHash)
+	if err != nil {
+		return nil, errors.New("invalid bundle genesis_hash")
 	}
-	return strconv.FormatFloat(f, 'g', -1, 64)
+	rootBytes, err := decodeHash32(b.ChainMerkleRoot)
+	if err != nil {
+		return nil, errors.New("invalid bundle chain_merkle_root")
+	}
+	redByte := byte(0)
+	if b.Redacted {
+		redByte = 1
+	}
+	digest := sha256Tagged(
+		dstBundleSign,
+		[]byte(b.SpecVersion),
+		[]byte(b.ProjectSlug),
+		[]byte(b.ExplorationID),
+		genBytes[:],
+		rootBytes[:],
+		appendUint64BE(nil, uint64(len(b.Receipts))),
+		appendUint64BE(nil, b.ExportedUnixNS),
+		[]byte{redByte},
+	)
+	return digest[:], nil
+}
+
+func signBundleEnvelope(priv ed25519.PrivateKey, b Bundle) (string, error) {
+	payload, err := buildBundleSignPayload(b)
+	if err != nil {
+		return "", err
+	}
+	sig := ed25519.Sign(priv, payload)
+	return hex.EncodeToString(sig), nil
 }
 
 func computeReceiptHash(prev [32]byte, seq uint64, reqHash, respHash, baseHash [32]byte, tsNS uint64, verdictHash [32]byte) [32]byte {

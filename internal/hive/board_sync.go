@@ -67,20 +67,11 @@ func (s *Store) loadBoardReadOnlyLocked(slug string) (*SwarmBoard, error) {
 	if s.baseDir == "" {
 		return nil, nil
 	}
-	path := filepath.Join(s.baseDir, slug, "board.json")
-	var base *SwarmBoard
-	raw, err := os.ReadFile(path)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, safeStorageErr(ErrBoardStorage, "read", slug+"/board.json", err)
+	base, err := loadBoardFileReadOnly(s.baseDir, slug)
+	if err != nil {
+		return nil, err
 	}
-	if err == nil {
-		var loaded SwarmBoard
-		if uErr := json.Unmarshal(raw, &loaded); uErr != nil {
-			return nil, safeStorageErr(ErrBoardStorage, "corrupt", slug+"/board.json", uErr)
-		}
-		base = &loaded
-	}
-	recovered, maxSeq, replayed, walErr := replayBoardWALReadOnly(s.baseDir, slug, base)
+	recovered, maxSeq, _, walErr := replayBoardWALReadOnly(s.baseDir, slug, base)
 	if walErr != nil {
 		return nil, walErr
 	}
@@ -90,7 +81,7 @@ func (s *Store) loadBoardReadOnlyLocked(slug string) (*SwarmBoard, error) {
 	sanitized := sanitizeLoadedBoard(*recovered, slug)
 	recomputeBoardStats(&sanitized)
 	s.cacheBoardLocked(slug, &sanitized)
-	if replayed && maxSeq > 0 {
+	if maxSeq > 0 {
 		if s.boardSeqs == nil {
 			s.boardSeqs = make(map[string]uint64)
 		}
@@ -128,24 +119,33 @@ func (s *Store) prepareBoardCommitLocked(slug string, board *SwarmBoard) (uint64
 		s.boardSeqs = make(map[string]uint64)
 	}
 	s.boardSeqs[slug]++
+	board.LastWALSeq = s.boardSeqs[slug]
 	return s.boardSeqs[slug], cloneSwarmBoard(board)
 }
 
-func (s *Store) commitBoardWAL(slug string, seq uint64, op string, snap SwarmBoard, rollback func()) error {
+func (s *Store) invalidateBoardCacheLocked(slug string) {
+	delete(s.boards, slug)
+	for i, existing := range s.boardOrder {
+		if existing == slug {
+			s.boardOrder = append(s.boardOrder[:i], s.boardOrder[i+1:]...)
+			break
+		}
+	}
+}
+
+func (s *Store) commitBoardWAL(slug string, seq uint64, op string, snap SwarmBoard) error {
 	if s.boardWAL == nil {
 		s.boardMu.Lock()
 		err := s.persistBoardLocked(&snap)
-		if err != nil && s.boardSeqs[slug] == seq && rollback != nil {
-			rollback()
+		if err != nil {
+			s.invalidateBoardCacheLocked(slug)
 		}
 		s.boardMu.Unlock()
 		return err
 	}
 	if err := s.boardWAL.commit(slug, seq, op, snap); err != nil {
 		s.boardMu.Lock()
-		if s.boardSeqs[slug] == seq && rollback != nil {
-			rollback()
-		}
+		s.invalidateBoardCacheLocked(slug)
 		s.boardMu.Unlock()
 		s.mu.Lock()
 		s.lastPersistErr = err

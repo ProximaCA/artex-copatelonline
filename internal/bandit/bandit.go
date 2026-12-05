@@ -225,7 +225,7 @@ func (e *Engine) ScoreProbe(key ArmKey, chainDepth int, chainDeltaEV, costUSD fl
 	return dec
 }
 
-// SelectArm scores all tracked arms under the active policy and returns the top arm's Decision.
+// SelectArm scores all affordable tracked arms under the active policy and returns the top arm's Decision.
 func (e *Engine) SelectArm() Decision {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -240,27 +240,43 @@ func (e *Engine) SelectArm() Decision {
 	}
 
 	var (
-		bestKey   ArmKey
-		bestWhitt float64
-		bestUCB   float64
-		bestPost  float64
-		bestRew   float64
-		bestCost  float64
-		bestScore = -1.0
+		bestKey    ArmKey
+		bestWhitt  float64
+		bestUCB    float64
+		bestPost   float64
+		bestRew    float64
+		bestCost   float64
+		bestScore  = -1.0
+		affordable bool
 	)
-	for _, k := range e.orderedCache {
-		arm := e.arms[k]
-		rew := arm.CalibratedReward
-		wIdx, uIdx, post := e.computeArmIndicesLocked(arm, rew, arm.ChainDeltaEV, arm.CostMean)
-		score := e.activePolicyIndex(wIdx, uIdx, post, rew, arm.ChainDeltaEV, arm.CostMean)
-		if score > bestScore {
-			bestScore = score
-			bestKey = k
-			bestWhitt = wIdx
-			bestUCB = uIdx
-			bestPost = post
-			bestRew = rew
-			bestCost = arm.CostMean
+	if e.remBudget >= MinProbeCostUSD {
+		for _, k := range e.orderedCache {
+			arm := e.arms[k]
+			if arm.CostMean > e.remBudget+1e-9 {
+				continue
+			}
+			rew := arm.CalibratedReward
+			wIdx, uIdx, post := e.computeArmIndicesLocked(arm, rew, arm.ChainDeltaEV, arm.CostMean)
+			score := e.activePolicyIndex(wIdx, uIdx, post, rew, arm.ChainDeltaEV, arm.CostMean)
+			if !affordable || score > bestScore {
+				affordable = true
+				bestScore = score
+				bestKey = k
+				bestWhitt = wIdx
+				bestUCB = uIdx
+				bestPost = post
+				bestRew = rew
+				bestCost = arm.CostMean
+			}
+		}
+	}
+
+	if !affordable {
+		return Decision{
+			Allowed:     false,
+			ShadowPrice: e.shadowPrice,
+			ShouldStop:  true,
+			Reason:      "budget_exhausted",
 		}
 	}
 
@@ -276,12 +292,6 @@ func (e *Engine) SelectArm() Decision {
 		RecommendedArm: bestKey,
 	}
 
-	if e.remBudget < MinProbeCostUSD || bestCost > e.remBudget+1e-9 {
-		dec.Allowed = false
-		dec.ShouldStop = true
-		dec.Reason = "budget_exhausted"
-		return dec
-	}
 	if e.mode == PolicyStaticLegacy {
 		dec.Allowed = true
 		dec.ShouldStop = false
@@ -309,8 +319,21 @@ func (e *Engine) Observe(key ArmKey, found bool, costUSD, remBudget float64, rem
 	e.ObserveYield(key, yield, costUSD, remBudget, remSteps)
 }
 
+// ObserveOutcome records a verified-finding outcome without modifying the arm's cost statistics.
+func (e *Engine) ObserveOutcome(k ArmKey, found bool, remBudgetUSD float64, remSteps int) {
+	yield := 0.0
+	if found {
+		yield = 1.0
+	}
+	e.observe(k, yield, 0, false, remBudgetUSD, remSteps)
+}
+
 // ObserveYield records a normalized reward yield in [0, 1] and updates posteriors and shadow price in O(1) time.
 func (e *Engine) ObserveYield(key ArmKey, normalizedYield, costUSD, remBudget float64, remSteps int) {
+	e.observe(key, normalizedYield, costUSD, true, remBudget, remSteps)
+}
+
+func (e *Engine) observe(key ArmKey, normalizedYield, costUSD float64, updateCost bool, remBudget float64, remSteps int) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
@@ -324,32 +347,35 @@ func (e *Engine) ObserveYield(key ArmKey, normalizedYield, costUSD, remBudget fl
 	}
 
 	y := clampFloat(sanitizeFinite(normalizedYield, 0), 0, 1)
-	cost := clampFloat(sanitizeFinite(costUSD, arm.CostMean), MinProbeCostUSD, MaxProbeCostUSD)
-
 	arm.Alpha = clampFloat(arm.PriorAlpha+e.gammaForget*(arm.Alpha-arm.PriorAlpha)+y, MinBetaParam, MaxBetaParam)
 	arm.Beta = clampFloat(arm.PriorBeta+e.gammaForget*(arm.Beta-arm.PriorBeta)+(1.0-y), MinBetaParam, MaxBetaParam)
 	arm.Pulls++
 	if y >= 0.5 {
 		arm.Hits++
 	}
-	if arm.Pulls == 1 {
-		arm.CostMean = cost
-		arm.CostMin = cost
-		arm.CostMax = cost
-	} else {
-		arm.CostMean = clampFloat(arm.CostMean+(cost-arm.CostMean)/float64(arm.Pulls), MinProbeCostUSD, MaxProbeCostUSD)
-		if cost < arm.CostMin {
+
+	cost := arm.CostMean
+	if updateCost {
+		cost = clampFloat(sanitizeFinite(costUSD, arm.CostMean), MinProbeCostUSD, MaxProbeCostUSD)
+		if arm.Pulls == 1 {
+			arm.CostMean = cost
 			arm.CostMin = cost
-		}
-		if cost > arm.CostMax {
 			arm.CostMax = cost
+		} else {
+			arm.CostMean = clampFloat(arm.CostMean+(cost-arm.CostMean)/float64(arm.Pulls), MinProbeCostUSD, MaxProbeCostUSD)
+			if cost < arm.CostMin {
+				arm.CostMin = cost
+			}
+			if cost > arm.CostMax {
+				arm.CostMax = cost
+			}
 		}
 	}
 
 	e.totalPulls++
 	if !math.IsNaN(remBudget) && !math.IsInf(remBudget, 0) && remBudget >= 0 {
 		e.remBudget = clampFloat(remBudget, 0, MaxBudgetUSD)
-	} else {
+	} else if updateCost {
 		e.remBudget = math.Max(0, e.remBudget-cost)
 	}
 	if remSteps > 0 {
@@ -388,7 +414,7 @@ func (e *Engine) ApplyPriorNudge(key ArmKey, alphaDelta, betaDelta, chainDeltaEV
 	return true
 }
 
-// TopArms returns up to limit tracked arms ranked descending by deterministic UCB-EV index.
+// TopArms returns up to limit tracked arms ranked descending by deterministic UCB-EV index without advancing RNG state.
 func (e *Engine) TopArms(limit int) []Decision {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -400,7 +426,7 @@ func (e *Engine) TopArms(limit int) []Decision {
 	for _, k := range e.orderedCache {
 		arm := e.arms[k]
 		rew := arm.CalibratedReward
-		wIdx, uIdx, post := e.computeArmIndicesLocked(arm, rew, arm.ChainDeltaEV, arm.CostMean)
+		wIdx, uIdx, post := e.computeDeterministicArmIndicesLocked(arm, rew, arm.ChainDeltaEV, arm.CostMean)
 		active := e.activePolicyIndex(wIdx, uIdx, post, rew, arm.ChainDeltaEV, arm.CostMean)
 		voiUSD := arm.CostMean * (active/e.shadowPrice - 1.0)
 		out = append(out, Decision{
@@ -521,6 +547,18 @@ func (e *Engine) computeArmIndicesLocked(arm *ArmState, reward, deltaEV, effCost
 	case PolicyUCBEV:
 		whittleIdx = ucbIdx
 	default:
+		whittleIdx = (reward*postHit + deltaEV) / math.Max(MinProbeCostUSD, effCost)
+	}
+	return whittleIdx, ucbIdx, postHit
+}
+
+func (e *Engine) computeDeterministicArmIndicesLocked(arm *ArmState, reward, deltaEV, effCost float64) (whittleIdx, ucbIdx, postHit float64) {
+	postHit = arm.PosteriorMean()
+	costSpread := math.Max(0, arm.CostMax-arm.CostMin)
+	ucbIdx = UCBEVIndex(reward, arm.Alpha, arm.Beta, effCost, costSpread, deltaEV, max(int64(1), e.totalPulls), MinProbeCostUSD)
+	if e.mode == PolicyUCBEV {
+		whittleIdx = ucbIdx
+	} else {
 		whittleIdx = (reward*postHit + deltaEV) / math.Max(MinProbeCostUSD, effCost)
 	}
 	return whittleIdx, ucbIdx, postHit

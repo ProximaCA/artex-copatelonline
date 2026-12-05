@@ -270,9 +270,8 @@ func (c *Client) StreamEventsWithOptions(ctx context.Context, opts StreamOptions
 	if handler == nil {
 		return errors.New("mesh event handler is required")
 	}
-	curLastID := opts.LastEventID
-	if curLastID > 0 {
-		c.updateLastEventID(curLastID)
+	if opts.LastEventID > 0 {
+		c.SetLastEventID(opts.LastEventID)
 	}
 
 	reconnects := 0
@@ -286,14 +285,15 @@ func (c *Client) StreamEventsWithOptions(ctx context.Context, opts StreamOptions
 			return ErrMissingToken
 		}
 
-		receivedAny, fatal, streamErr := c.consumeSSEOnce(ctx, tok, opts.TopicFilter, &curLastID, handler)
+		curLastID := c.LastEventID()
+		receivedNormal, fatal, streamErr := c.consumeSSEOnce(ctx, tok, opts.TopicFilter, &curLastID, handler)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		if fatal {
 			return streamErr
 		}
-		if receivedAny {
+		if receivedNormal {
 			backoff = c.retryBackoff
 		}
 
@@ -347,15 +347,25 @@ func (c *Client) consumeSSEOnce(ctx context.Context, token, topicFilter string, 
 		return false, false, fmt.Errorf("mesh SSE unexpected status (%d)", resp.StatusCode)
 	}
 
-	receivedAny := false
+	receivedNormal := false
 	streamErr, fatal := readSSEStream(resp.Body, curLastID, func(ev Event) error {
-		receivedAny = true
-		if ev.ID > 0 {
-			c.updateLastEventID(ev.ID)
+		if ev.Type == EventResyncRequired {
+			var meta struct {
+				LatestID *uint64 `json:"latest_id"`
+			}
+			if json.Unmarshal(ev.Payload, &meta) == nil && meta.LatestID != nil {
+				c.SetLastEventID(*meta.LatestID)
+				*curLastID = *meta.LatestID
+			}
+		} else {
+			receivedNormal = true
+			if ev.ID > 0 {
+				c.updateLastEventID(ev.ID)
+			}
 		}
 		return handler(ev)
 	})
-	return receivedAny, fatal, streamErr
+	return receivedNormal, fatal, streamErr
 }
 
 func readSSEStream(r io.Reader, curLastID *uint64, onEvent func(Event) error) (error, bool) {

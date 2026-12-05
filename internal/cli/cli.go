@@ -90,6 +90,8 @@ func dispatchCLI(args []string, version string, stdin io.Reader, stdout, stderr 
 		return runArena(args[1:], version, stdout, stderr)
 	case "mesh":
 		return runMesh(args[1:], stdout, stderr)
+	case "healthcheck":
+		return runHealthcheck(args[1:], stdout, stderr)
 	case "version":
 		_, _ = fmt.Fprintf(stdout, "artex-copatelonline %s\n", version)
 		return nil
@@ -97,12 +99,12 @@ func dispatchCLI(args []string, version string, stdin io.Reader, stdout, stderr 
 		printUsage(stdout, version)
 		return nil
 	default:
-		return fmt.Errorf("unknown subcommand %q (expected serve, mcp, plan, validate, verify-bundle, arena, mesh, hive, rci, lessons, board, profile, restore, skill, stats, version, or help)", args[0])
+		return fmt.Errorf("unknown subcommand %q (expected serve, mcp, plan, validate, verify-bundle, arena, mesh, healthcheck, hive, rci, lessons, board, profile, restore, skill, stats, version, or help)", args[0])
 	}
 }
 
 func printUsage(w io.Writer, version string) {
-	_, _ = fmt.Fprintf(w, "copatel %s — adaptive 3D-matrix swarm orchestrator & MCP server\n\nUsage:\n  copatel [serve|mcp|plan|validate|verify-bundle|arena|mesh|hive|rci|lessons|board|profile|restore|skill|stats|version|help] [flags]\n", version)
+	_, _ = fmt.Fprintf(w, "copatel %s — adaptive 3D-matrix swarm orchestrator & MCP server\n\nUsage:\n  copatel [serve|mcp|plan|validate|verify-bundle|arena|mesh|healthcheck|hive|rci|lessons|board|profile|restore|skill|stats|version|help] [flags]\n", version)
 }
 
 func runServe(args []string, version string, stdout, stderr io.Writer) error {
@@ -215,7 +217,8 @@ func runMCP(args []string, version string, stdin io.Reader, stdout, stderr io.Wr
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	if err := validateMCPMeshFlags(*coordinatorURL, *meshToken, *allowH2C); err != nil {
+	meshClient, err := buildMCPMeshClient(*coordinatorURL, *meshToken, *allowH2C)
+	if err != nil {
 		return err
 	}
 
@@ -227,19 +230,24 @@ func runMCP(args []string, version string, stdin io.Reader, stdout, stderr io.Wr
 	if err != nil {
 		return fmt.Errorf("init project memory store: %w", err)
 	}
+	reg := validator.NewRegistry()
 	mcpSrv := mcp.New(mcp.Config{
-		Version:   version,
-		SkillDoc:  server.EmbeddedSkillMarkdown(),
-		AgentsDoc: server.EmbeddedAgentsMarkdown(),
-		Bridge:    bridge.NewClient(*artexURL, *artexToken),
-		Registry:  validator.NewRegistry(),
-		Hive:      hv,
-		Telemetry: tr,
-		BeaconURL: *beaconURL,
+		Version:    version,
+		SkillDoc:   server.EmbeddedSkillMarkdown(),
+		AgentsDoc:  server.EmbeddedAgentsMarkdown(),
+		Bridge:     bridge.NewClient(*artexURL, *artexToken),
+		Registry:   reg,
+		Hive:       hv,
+		MeshClient: meshClient,
+		Telemetry:  tr,
+		BeaconURL:  *beaconURL,
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	stopHeartbeat := startMCPMeshHeartbeat(ctx, meshClient, reg.Count, defaultMCPHeartbeatInterval)
+	defer stopHeartbeat()
+
 	err = mcpSrv.ServeStdio(ctx, stdin, stdout)
 	if errors.Is(err, context.Canceled) {
 		return nil

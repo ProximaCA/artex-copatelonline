@@ -777,3 +777,125 @@ func TestSessionBanditPolicyRestoreAndEvaluateWiring(t *testing.T) {
 		t.Fatalf("expected exhausted L1_WEB low-tier arm to be denied with switch recommendation, got %+v", stopped)
 	}
 }
+
+func TestSessionApplyBanditPolicy(t *testing.T) {
+	plan := planner.Compute(planner.PlanRequest{
+		TargetURL:  "https://api.example.com",
+		Layers:     []string{planner.LayerWeb, planner.LayerBackend},
+		BudgetMode: "usd",
+		BudgetUSD:  60.0,
+		PolicyMode: bandit.PolicyUCBEV,
+	}, nil)
+	sess := NewSession("sess-bandit-policy", plan)
+	if got := sess.ApplyBanditPolicy(nil); got != 0 {
+		t.Fatalf("expected nil policy callback to return 0, got %d", got)
+	}
+
+	targetArm := bandit.ArmKey{
+		Layer:     planner.LayerBackend,
+		Method:    MethodLogicChain,
+		AssetTier: TierCritical,
+	}.Normalize()
+	before := sess.BanditSnapshot()
+	applied := sess.ApplyBanditPolicy(func(eng *bandit.Engine) int {
+		eng.Observe(targetArm, true, 1.0, 59.0, 0)
+		return 1
+	})
+	if applied != 1 {
+		t.Fatalf("expected ApplyBanditPolicy to return 1, got %d", applied)
+	}
+	after := sess.BanditSnapshot()
+	if after.TotalPulls != before.TotalPulls+1 {
+		t.Fatalf("expected TotalPulls to increment from %d to %d, got %d", before.TotalPulls, before.TotalPulls+1, after.TotalPulls)
+	}
+}
+
+func TestSessionEvaluateWithOptionsPreservesBanditCostFloorWR03(t *testing.T) {
+	plan := planner.Compute(planner.PlanRequest{
+		TargetURL:    "https://api.example.com",
+		Layers:       []string{planner.LayerBackend},
+		EnableChains: true,
+		EarlyStopEV:  true,
+		BudgetMode:   "usd",
+		BudgetUSD:    60.0,
+		PolicyMode:   bandit.PolicyUCBEV,
+	}, nil)
+	sess := NewSession("sess-wr03", plan)
+
+	findArm := func(snap bandit.Snapshot, key bandit.ArmKey) bandit.ArmState {
+		t.Helper()
+		for _, a := range snap.Arms {
+			if a.Key == key {
+				return a
+			}
+		}
+		t.Fatalf("arm %+v not found in bandit snapshot", key)
+		return bandit.ArmState{}
+	}
+
+	// 1. Authorize an actual $0.75 Wave-2 flagship probe so the arm records CostMin/CostMean = $0.75.
+	authDec := sess.AuthorizeWithContext(2, MethodLogicChain, TierCritical, "imds-chain", 0.75, 50000, 1200, false, "wave2 ssrf", ProbeContext{
+		Layer: planner.LayerBackend,
+	})
+	if !authDec.Allowed {
+		t.Fatalf("expected Wave-2 flagship probe authorization, got %+v", authDec)
+	}
+	critArmKey := bandit.ArmKey{
+		Layer:     planner.LayerBackend,
+		Method:    MethodLogicChain,
+		AssetTier: TierCritical,
+	}.Normalize()
+	before := findArm(sess.BanditSnapshot(), critArmKey)
+	if before.CostMin != 0.75 || before.CostMean != 0.75 || before.CostMax != 0.75 {
+		t.Fatalf("expected authorized arm cost bounds of $0.75, got %+v", before)
+	}
+
+	// 2. Evaluate an accepted critical finding: Alpha must rise while CostMin/CostMean stay $0.75 (not $0.001).
+	vAccept := sess.EvaluateWithOptions(EvidenceBundle{
+		TargetURL:    "https://api.example.com/proxy?url=http://169.254.169.254/latest/meta-data/iam",
+		Layer:        planner.LayerBackend,
+		Method:       MethodLogicChain,
+		HTTPMethod:   "GET",
+		StatusCode:   200,
+		RequestRaw:   "GET /proxy HTTP/1.1",
+		ResponseBody: `{"AccessKeyId":"ASIAIOSFODNN7EXAMPLE","SecretAccessKey":"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"}`,
+	}, EvalOptions{})
+	if !vAccept.Accepted || vAccept.ResolvedAssetTier != TierCritical {
+		t.Fatalf("expected accepted A3_CRITICAL verdict, got %+v", vAccept)
+	}
+	afterAccept := findArm(sess.BanditSnapshot(), critArmKey)
+	if afterAccept.CostMin != 0.75 || afterAccept.CostMean != 0.75 || afterAccept.CostMax != 0.75 {
+		t.Fatalf("WR-03 regression: EvaluateWithOptions corrupted cost floor: got min=%.4f mean=%.4f max=%.4f want 0.75",
+			afterAccept.CostMin, afterAccept.CostMean, afterAccept.CostMax)
+	}
+	if afterAccept.Alpha <= before.Alpha {
+		t.Fatalf("expected Alpha to increase on accepted verdict: before=%.4f after=%.4f", before.Alpha, afterAccept.Alpha)
+	}
+
+	// 3. Evaluate a rejected finding on an unpulled routine arm: Beta must rise while CostMin stays >= $0.05.
+	vReject := sess.EvaluateWithOptions(EvidenceBundle{
+		TargetURL:    "https://api.example.com/v1/health",
+		Layer:        planner.LayerBackend,
+		Method:       MethodConfigEnum,
+		AssetTier:    TierMed,
+		HTTPMethod:   "GET",
+		StatusCode:   200,
+		RequestRaw:   "GET /v1/health HTTP/1.1",
+		ResponseBody: `{"status":"ok"}`,
+	}, EvalOptions{})
+	if vReject.Accepted {
+		t.Fatalf("expected rejected verdict on benign health response, got %+v", vReject)
+	}
+	routineKey := bandit.ArmKey{
+		Layer:     planner.LayerBackend,
+		Method:    MethodConfigEnum,
+		AssetTier: vReject.ResolvedAssetTier,
+	}.Normalize()
+	routineArm := findArm(sess.BanditSnapshot(), routineKey)
+	if routineArm.CostMin < bandit.DefaultRoutineCostUSD || routineArm.CostMean < bandit.DefaultRoutineCostUSD {
+		t.Fatalf("WR-03 regression: unpulled routine arm cost collapsed below $0.05: %+v", routineArm)
+	}
+	if routineArm.Pulls != 1 || routineArm.Hits != 0 || routineArm.Beta <= routineArm.PriorBeta {
+		t.Fatalf("expected Beta update on rejected verdict: %+v", routineArm)
+	}
+}

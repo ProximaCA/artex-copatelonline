@@ -31,6 +31,12 @@ func (e *Engine) handlePlan(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, "budget_usd, token_budget, and max_workers must be non-negative", "Provide non-negative numeric values.", false))
 		return
 	}
+	normPolicy, pErr := validatePolicyMode(req.PolicyMode)
+	if pErr != nil {
+		writeDetailError(w, http.StatusBadRequest, apperr.New(codeInvalidPolicyMode, pErr.Error(), "Allowed policy_mode values: thompson_whittle, ucb_ev, static_legacy.", false))
+		return
+	}
+	req.PolicyMode = normPolicy
 	if r.URL.Query().Get("source") != "ui" {
 		e.telemetry.TrackHTTP(r, "api_plan", "", req.BudgetMode)
 	}
@@ -56,13 +62,6 @@ func (e *Engine) handleValidate(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidJSON, "invalid JSON payload: "+err.Error(), "Send a valid JSON object matching EvidenceBundle (up to 2 MiB).", false))
 		return
 	}
-	var meta struct {
-		ProjectSlug string `json:"project_slug"`
-		Project     string `json:"project"`
-		SessionID   string `json:"session_id"`
-		ID          string `json:"id"`
-	}
-	_ = json.Unmarshal(rawPayload, &meta)
 
 	e.telemetry.TrackHTTP(r, "api_validate", "", bundle.Layer)
 	var evalOpts validator.EvalOptions
@@ -80,28 +79,10 @@ func (e *Engine) handleValidate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	sealSlug := ""
-	if authed && e.hive != nil {
-		sealSlug = firstNonEmptyHTTP(meta.ProjectSlug, meta.Project)
-		if sealSlug == "" {
-			if sid := firstNonEmptyHTTP(meta.SessionID, meta.ID); sid != "" && e.registry != nil {
-				if sess, ok := e.registry.Get(sid); ok {
-					_, sealSlug = sess.TargetProject()
-				}
-			}
-		}
-		if sealSlug != "" {
-			vault, vErr := e.hive.OpenProofVault(sealSlug)
-			if vErr != nil {
-				writeProofError(w, vErr)
-				return
-			}
-			evalOpts.ProofVault = vault
-			evalOpts.ProjectSlug = sealSlug
-		}
+	verdict, sealSlug, ok := e.evaluateValidateRequest(w, r, rawPayload, bundle, evalOpts, authed)
+	if !ok {
+		return
 	}
-
-	verdict := validator.EvaluateWithOptions(bundle, evalOpts)
 	if e.hive != nil && authed {
 		if err := e.hive.RecordProofVerdict(bundle.TargetURL, verdict.Accepted, verdict.Reason); err != nil {
 			e.telemetry.TrackHTTP(r, "hive_persist_error", "", "validate")
@@ -153,6 +134,12 @@ func (e *Engine) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, "budget_usd, token_budget, and max_workers must be non-negative", "Provide non-negative numeric values.", false))
 		return
 	}
+	normPolicy, pErr := validatePolicyMode(req.PolicyMode)
+	if pErr != nil {
+		writeDetailError(w, http.StatusBadRequest, apperr.New(codeInvalidPolicyMode, pErr.Error(), "Allowed policy_mode values: thompson_whittle, ucb_ev, static_legacy.", false))
+		return
+	}
+	req.PolicyMode = normPolicy
 	if strings.TrimSpace(req.TargetURL) != "" {
 		cleanTarget, err := mcp.ValidateTargetURL(req.TargetURL)
 		if err != nil {
@@ -268,6 +255,7 @@ func (e *Engine) handleSessionStatus(w http.ResponseWriter, r *http.Request) {
 
 type authorizeRequest struct {
 	Wave         int      `json:"wave"`
+	Layer        string   `json:"layer"`
 	Method       string   `json:"method"`
 	AssetTier    string   `json:"asset_tier"`
 	BranchKey    string   `json:"branch_key"`
@@ -284,6 +272,8 @@ type authorizeRequest struct {
 	Tokens       int64    `json:"tokens"`
 	MadeProgress bool     `json:"made_progress"`
 	Hypothesis   string   `json:"hypothesis"`
+	ChainDepth   int      `json:"chain_depth"`
+	ChainDeltaEV float64  `json:"chain_delta_ev"`
 }
 
 func (a authorizeRequest) resolvedBranch() string {
@@ -348,6 +338,9 @@ func (e *Engine) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 	ep := req.resolvedEndpoint()
 	if e.authorizedProjectAccess(r) {
 		targetURL, projSlug, pctx := e.buildAuthorizeContext(sess, req.Wave, req.Method, branch, ep)
+		pctx.Layer = strings.TrimSpace(req.Layer)
+		pctx.ChainDepth = req.ChainDepth
+		pctx.ChainDeltaEV = req.ChainDeltaEV
 		dec := sess.AuthorizeWithContext(req.Wave, req.Method, req.AssetTier, branch, req.resolvedCost(), req.resolvedEV(), req.Tokens, req.MadeProgress, req.Hypothesis, pctx)
 		if e.hive != nil && (targetURL != "" || projSlug != "") {
 			e.hive.RecordProbeOutcome(targetURL, projSlug, ep, dec.Wave, dec.Allowed)
@@ -362,7 +355,12 @@ func (e *Engine) handleAuthorize(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, dec)
 		return
 	}
-	dec := sess.Authorize(req.Wave, req.Method, req.AssetTier, branch, req.resolvedCost(), req.resolvedEV(), req.Tokens, req.MadeProgress, req.Hypothesis)
+	pctx := validator.ProbeContext{
+		Layer:        strings.TrimSpace(req.Layer),
+		ChainDepth:   req.ChainDepth,
+		ChainDeltaEV: req.ChainDeltaEV,
+	}
+	dec := sess.AuthorizeWithContext(req.Wave, req.Method, req.AssetTier, branch, req.resolvedCost(), req.resolvedEV(), req.Tokens, req.MadeProgress, req.Hypothesis, pctx)
 	writeJSON(w, http.StatusOK, dec)
 }
 func (e *Engine) handleProjectGet(w http.ResponseWriter, r *http.Request) {
@@ -812,6 +810,7 @@ func (e *Engine) handleProjectRCICycle(w http.ResponseWriter, r *http.Request) {
 			writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
 			return
 		}
+		e.applyRCIPolicyClosedLoop(pm.ProjectSlug, rep.Policy)
 		if activeSess != nil {
 			updatedPlan := activeSess.RebalanceWaveCaps(pm.Stats.PendingChains)
 			if pm.Stats.PendingChains > 0 && updatedPlan.EnableChains {

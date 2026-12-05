@@ -685,22 +685,21 @@ func (s *Store) ProjectGraph(projectSlug string) (graph.Snapshot, graph.Summary,
 	}
 
 	s.mu.Lock()
-	cached := s.graphs[slug]
+	if cached := s.graphs[slug]; cached != nil {
+		cached.Propagate()
+		cached.ComputeLayout()
+		snap, sum := cached.ExportSnapshot(), cached.Summary()
+		s.mu.Unlock()
+		return snap, sum, nil
+	}
 	var pmCopy *ProjectMemory
-	if cached == nil {
-		if pm, ok := s.projects[slug]; ok && pm != nil {
-			cp := cloneProjectMemory(pm)
-			pmCopy = &cp
-		}
+	if pm, ok := s.projects[slug]; ok && pm != nil {
+		cp := cloneProjectMemory(pm)
+		pmCopy = &cp
 	}
 	projDir, dirErr := s.proofProjectDirLocked(slug)
 	s.mu.Unlock()
 
-	if cached != nil {
-		cached.Propagate()
-		cached.ComputeLayout()
-		return cached.ExportSnapshot(), cached.Summary(), nil
-	}
 	if dirErr != nil {
 		return graph.Snapshot{}, graph.Summary{}, dirErr
 	}
@@ -734,6 +733,78 @@ func (s *Store) ProjectGraph(projectSlug string) (graph.Snapshot, graph.Summary,
 	g.Propagate()
 	g.ComputeLayout()
 	return g.ExportSnapshot(), g.Summary(), nil
+}
+
+// ApplyProjectGraphPolicy applies a policy mutator to an existing project's Hypergraph under lock and persists graph.json when applied > 0.
+func (s *Store) ApplyProjectGraphPolicy(projectSlug string, fn func(*graph.Hypergraph) int) (int, error) {
+	if s == nil {
+		return 0, errors.New("hive store is not configured")
+	}
+	if fn == nil {
+		return 0, errors.New("graph policy callback is required")
+	}
+	slug, err := resolveProofProjectSlug(projectSlug)
+	if err != nil {
+		return 0, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	projDir, dirErr := s.proofProjectDirLocked(slug)
+	if dirErr != nil {
+		return 0, dirErr
+	}
+	g := s.graphs[slug]
+	wasCached := g != nil
+	if g == nil {
+		if projDir != "" {
+			loaded, found, gErr := loadGraphFileReadOnly(filepath.Join(projDir, "graph.json"), slug)
+			if gErr != nil {
+				return 0, gErr
+			}
+			if found {
+				g = loaded
+			}
+		}
+		if g == nil {
+			pm, pmErr := s.loadExistingLocked("", slug)
+			if pmErr != nil {
+				return 0, pmErr
+			}
+			g = buildProjectHypergraph(pm)
+		}
+	}
+
+	prevSnap := g.ExportSnapshot()
+	applied := fn(g)
+	if applied <= 0 {
+		return 0, nil
+	}
+	g.Propagate()
+	g.ComputeLayout()
+	if projDir != "" {
+		if info, statErr := os.Stat(projDir); statErr == nil && info.IsDir() {
+			snap := g.ExportSnapshot()
+			raw, mErr := json.MarshalIndent(snap, "", "  ")
+			if mErr != nil {
+				if wasCached {
+					_ = g.RestoreSnapshot(prevSnap)
+				}
+				s.lastPersistErr = mErr
+				return 0, safeStorageErr(errors.New("graph storage error"), "marshal", slug+"/graph.json", mErr)
+			}
+			if wErr := writeFileAtomic(filepath.Join(projDir, "graph.json"), append(raw, '\n')); wErr != nil {
+				if wasCached {
+					_ = g.RestoreSnapshot(prevSnap)
+				}
+				s.lastPersistErr = wErr
+				return 0, safeStorageErr(errors.New("graph storage error"), "write", slug+"/graph.json", wErr)
+			}
+		}
+	}
+	s.cacheGraphLocked(slug, g)
+	return applied, nil
 }
 
 func (s *Store) syncProjectHypergraphLocked(pm *ProjectMemory, nowUTC string) []ChainCandidate {

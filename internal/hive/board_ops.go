@@ -110,6 +110,7 @@ type SwarmBoard struct {
 	Messages    []SwarmMessage `json:"messages"`
 	Stats       BoardStats     `json:"stats"`
 	UpdatedUTC  string         `json:"updated_utc"`
+	LastWALSeq  uint64         `json:"last_wal_seq,omitempty"`
 }
 
 // BoardInput parameterizes operations on a project's shared 3-column Kanban taskbar and relay feed.
@@ -394,7 +395,7 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 			res.Board = snap
 			s.boardMu.Unlock()
 			if dirty && s.baseDir != "" {
-				if pErr := s.commitBoardWAL(slug, walSeq, action, walSnap, rollback); pErr != nil {
+				if pErr := s.commitBoardWAL(slug, walSeq, action, walSnap); pErr != nil {
 					return BoardResult{}, pErr
 				}
 			}
@@ -795,7 +796,7 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 	s.boardMu.Unlock()
 
 	if dirty && s.baseDir != "" {
-		if err := s.commitBoardWAL(slug, walSeq, action, walSnap, rollback); err != nil {
+		if err := s.commitBoardWAL(slug, walSeq, action, walSnap); err != nil {
 			return BoardResult{}, err
 		}
 	}

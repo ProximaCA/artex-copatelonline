@@ -537,3 +537,110 @@ func TestRestoreSnapshotZeroAndOmittedDefaults(t *testing.T) {
 		t.Fatalf("NewEngine negative fields clamped instead of defaulting: gamma=%.4f lambda=%.4f", snapNeg.GammaForget, snapNeg.ShadowPrice)
 	}
 }
+
+func TestSelectArmSkipsUnaffordableArms(t *testing.T) {
+	// Remaining budget $0.20 cannot afford flagship $0.75 arms, but CAN afford routine $0.05 arms.
+	// SelectArm must choose the best affordable arm instead of stopping early on an unaffordable top arm.
+	eng := NewEngine(Config{
+		Mode:            PolicyUCBEV,
+		TotalBudgetUSD:  12.0,
+		InitShadowPrice: 100.0,
+		Seed:            42,
+		ActiveLayers:    []string{LayerBackend},
+	})
+	flagship := ArmKey{Layer: LayerBackend, Method: MethodLogicChain, AssetTier: TierCritical}
+	routine := ArmKey{Layer: LayerBackend, Method: MethodConfigEnum, AssetTier: TierMed}
+
+	// Boost flagship so it would unconditionally beat routine if affordability were ignored.
+	eng.ApplyPriorNudge(flagship, 20.0, 0.0, 500000.0)
+	eng.Observe(routine, true, 0.05, 0.20, 4)
+
+	dec := eng.SelectArm()
+	if !dec.Allowed || dec.ShouldStop {
+		t.Fatalf("expected affordable $0.05 arm to be authorized with $0.20 budget, got %+v", dec)
+	}
+	if dec.Arm == flagship {
+		t.Fatalf("SelectArm picked unaffordable flagship arm ($0.75 > $0.20): %+v", dec)
+	}
+	if dec.Arm.AssetTier == TierCritical || dec.Arm.Method == MethodLogicChain {
+		t.Fatalf("SelectArm picked $0.75-class arm under $0.20 budget: %+v", dec)
+	}
+
+	// Once remaining budget drops below every tracked arm's CostMean ($0.02 < $0.05), SelectArm stops.
+	eng.ObserveOutcome(routine, false, 0.02, 1)
+	stopDec := eng.SelectArm()
+	if stopDec.Allowed || !stopDec.ShouldStop || stopDec.Reason != "budget_exhausted" {
+		t.Fatalf("expected budget_exhausted when no arm is affordable, got %+v", stopDec)
+	}
+}
+
+func TestTopArmsDoesNotAdvanceRNG(t *testing.T) {
+	// Read-only TopArms calls on a seeded Thompson-Whittle engine must never advance PRNG state.
+	eRef := NewEngine(Config{Mode: PolicyThompsonWhittle, TotalBudgetUSD: 15.0, Seed: 777})
+	eQueried := NewEngine(Config{Mode: PolicyThompsonWhittle, TotalBudgetUSD: 15.0, Seed: 777})
+
+	for step := range 25 {
+		topA := eQueried.TopArms(5)
+		topB := eQueried.TopArms(5)
+		if len(topA) != 5 || len(topB) != 5 {
+			t.Fatalf("step %d: expected 5 top arms, got %d / %d", step, len(topA), len(topB))
+		}
+		for i := range topA {
+			if topA[i] != topB[i] {
+				t.Fatalf("step %d idx %d: TopArms not deterministic across repeated calls: %+v vs %+v", step, i, topA[i], topB[i])
+			}
+		}
+
+		dRef := eRef.SelectArm()
+		dQueried := eQueried.SelectArm()
+		if dRef != dQueried {
+			t.Fatalf("step %d: TopArms mutated RNG state: ref=%+v queried=%+v", step, dRef, dQueried)
+		}
+		rem := math.Max(0.5, 15.0-float64(step+1)*0.05)
+		eRef.Observe(dRef.Arm, step%3 == 0, 0.05, rem, 30-step)
+		eQueried.Observe(dQueried.Arm, step%3 == 0, 0.05, rem, 30-step)
+	}
+}
+
+func TestObserveOutcomePreservesCostFloor(t *testing.T) {
+	eng := NewEngine(Config{Mode: PolicyUCBEV, TotalBudgetUSD: 12.0, Seed: 99, ActiveLayers: []string{LayerBackend}})
+	key := ArmKey{Layer: LayerBackend, Method: MethodLogicChain, AssetTier: TierCritical}
+
+	// Establish observed $0.75 cost via normal Observe, then record outcomes via ObserveOutcome.
+	eng.Observe(key, false, 0.75, 11.25, 15)
+	beforeSnap := eng.ExportSnapshot()
+	var before ArmState
+	for _, a := range beforeSnap.Arms {
+		if a.Key == key {
+			before = a
+			break
+		}
+	}
+	if before.CostMean != 0.75 || before.CostMin != 0.75 || before.CostMax != 0.75 {
+		t.Fatalf("unexpected initial observed cost: %+v", before)
+	}
+
+	eng.ObserveOutcome(key, true, 10.50, 14)
+	eng.ObserveOutcome(key, false, 9.75, 13)
+
+	afterSnap := eng.ExportSnapshot()
+	var after ArmState
+	for _, a := range afterSnap.Arms {
+		if a.Key == key {
+			after = a
+			break
+		}
+	}
+	if after.CostMean != 0.75 || after.CostMin != 0.75 || after.CostMax != 0.75 {
+		t.Fatalf("ObserveOutcome mutated cost bounds: got mean=%.4f min=%.4f max=%.4f, want 0.75", after.CostMean, after.CostMin, after.CostMax)
+	}
+	if after.Pulls != 3 || after.Hits != 1 {
+		t.Fatalf("ObserveOutcome did not update pulls/hits: pulls=%d hits=%d", after.Pulls, after.Hits)
+	}
+	if after.Alpha <= before.Alpha || after.Beta <= before.Beta {
+		t.Fatalf("ObserveOutcome did not update Beta posterior: before=(%.4f,%.4f) after=(%.4f,%.4f)", before.Alpha, before.Beta, after.Alpha, after.Beta)
+	}
+	if math.Abs(afterSnap.RemainingBudgetUSD-9.75) > 1e-9 {
+		t.Fatalf("ObserveOutcome did not update remaining budget: got %.4f want 9.75", afterSnap.RemainingBudgetUSD)
+	}
+}

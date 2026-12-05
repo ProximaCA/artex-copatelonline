@@ -20,6 +20,7 @@ import (
 	"github.com/ProximaCA/artex-copatelonline/internal/apperr"
 	"github.com/ProximaCA/artex-copatelonline/internal/bridge"
 	"github.com/ProximaCA/artex-copatelonline/internal/hive"
+	"github.com/ProximaCA/artex-copatelonline/internal/mesh"
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
 	"github.com/ProximaCA/artex-copatelonline/internal/rci"
 	"github.com/ProximaCA/artex-copatelonline/internal/telemetry"
@@ -43,6 +44,7 @@ type Config struct {
 	Registry     *validator.Registry
 	Hive         *hive.Store
 	RCI          *rci.Engine
+	MeshClient   *mesh.Client
 	Telemetry    *telemetry.Tracker
 	BeaconURL    string
 	BindHost     string

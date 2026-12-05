@@ -228,8 +228,11 @@ func toolDefinitions() []map[string]any {
 					"id":               map[string]any{"type": "string", "description": "Alias for session_id"},
 					"session":          map[string]any{"type": "string", "description": "Alias for session_id"},
 					"wave":             map[string]any{"type": "integer", "description": "1 (surface) or 2 (cross-layer chain)"},
+					"layer":            map[string]any{"type": "string", "description": "Optional target layer (L1_WEB | L2_BACKEND | L3_INFRA | L4_SUPPLY_ACCESS) for bandit arm routing"},
 					"method":           map[string]any{"type": "string"},
 					"asset_tier":       map[string]any{"type": "string"},
+					"chain_depth":      map[string]any{"type": "integer", "description": "Optional cross-layer exploit chain hop depth"},
+					"chain_delta_ev":   map[string]any{"type": "number", "description": "Optional incremental chain expected value in USD"},
 					"branch_key":       map[string]any{"type": "string", "description": "Logic-chain branch or CHAIN-xxx/LEAD-xxx identifier (aliases: branch, target_id)"},
 					"branch":           map[string]any{"type": "string", "description": "Alias for branch_key"},
 					"target_id":        map[string]any{"type": "string", "description": "Optional CHAIN-xxx or LEAD-xxx target identifier"},
@@ -428,8 +431,11 @@ type mcpAuthorizeArgs struct {
 	ID           string   `json:"id"`
 	Session      string   `json:"session"`
 	Wave         int      `json:"wave"`
+	Layer        string   `json:"layer"`
 	Method       string   `json:"method"`
 	AssetTier    string   `json:"asset_tier"`
+	ChainDepth   int      `json:"chain_depth"`
+	ChainDeltaEV float64  `json:"chain_delta_ev"`
 	BranchKey    string   `json:"branch_key"`
 	Branch       string   `json:"branch"`
 	TargetID     string   `json:"target_id"`

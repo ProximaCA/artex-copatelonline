@@ -160,6 +160,7 @@ func (e *Engine) attachLaunchRestoreHook(sess *validator.Session, req planner.Pl
 		expID = hive.DefaultExplorationID(slug)
 	}
 	sess.SetExplorationID(expID)
+	e.hydrateSessionV3(sess, slug, expID, r)
 	if e.hive == nil || !e.authorizedProjectAccess(r) {
 		return
 	}
@@ -194,6 +195,9 @@ func (e *Engine) restoreWarmSessionHTTP(
 	})
 	if err != nil {
 		return bridge.LaunchResult{}, err
+	}
+	if sess, ok := e.registry.Get(res.SessionID); ok && sess != nil {
+		e.hydrateSessionV3(sess, res.WarmContext.ProjectSlug, res.ExplorationID, r)
 	}
 	if strings.TrimSpace(agentID) != "" {
 		_ = e.hive.RecordAgentActivity(hive.AgentActivityInput{

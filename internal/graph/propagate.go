@@ -331,8 +331,11 @@ func (g *Hypergraph) CanStop(candidates []ProbeCandidate, shadowPrice, defaultVe
 	lam := clampRange(sanitizePositiveNum(shadowPrice, bandit.BaseShadowPrice), bandit.MinShadowPrice, bandit.MaxShadowPrice)
 	cVer := clampRange(sanitizePositiveNum(defaultVerifyCostUSD, bandit.DefaultFlagshipCost), bandit.MinProbeCostUSD, bandit.MaxProbeCostUSD)
 
-	g.mu.RLock()
-	defer g.mu.RUnlock()
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.dirtyProp {
+		g.propagateLocked()
+	}
 	for _, n := range g.nodes {
 		if !n.Observed && n.ImpactUSD > 0 && n.Posterior*n.ImpactUSD-lam*cVer > 0 {
 			return false

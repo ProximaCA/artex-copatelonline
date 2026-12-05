@@ -52,11 +52,12 @@ type boardWAL struct {
 	flushWaiters     []chan struct{}
 
 	// ioMu serializes disk writes/compactions cleanly outside mu so new commits queue lock-free during fsync.
-	ioMu            sync.Mutex
-	walCounts       map[string]int
-	lastWrittenSeq  map[string]uint64
-	latestBoards    map[string]SwarmBoard
-	sanitizedOnOpen map[string]bool
+	ioMu             sync.Mutex
+	walCounts        map[string]int
+	lastWrittenSeq   map[string]uint64
+	lastCompactedSeq map[string]uint64
+	latestBoards     map[string]SwarmBoard
+	sanitizedOnOpen  map[string]bool
 }
 
 func newBoardWAL(baseDir string, checkCap func(string) error) *boardWAL {
@@ -68,6 +69,7 @@ func newBoardWAL(baseDir string, checkCap func(string) error) *boardWAL {
 		flushNow:         make(chan struct{}, 1),
 		walCounts:        make(map[string]int),
 		lastWrittenSeq:   make(map[string]uint64),
+		lastCompactedSeq: make(map[string]uint64),
 		latestBoards:     make(map[string]SwarmBoard),
 		sanitizedOnOpen:  make(map[string]bool),
 	}
@@ -217,15 +219,75 @@ func (w *boardWAL) appendSlugBatchLocked(slug string, reqs []*walCommitReq) erro
 		return safeStorageErr(ErrBoardStorage, "path", slug, ErrInvalidProjectSlug)
 	}
 
-	var buf bytes.Buffer
-	latestReq := reqs[len(reqs)-1]
-	nowUTC := time.Now().UTC().Format(time.RFC3339Nano)
+	dirExisted := false
+	if info, statErr := os.Stat(projDir); statErr == nil && info.IsDir() {
+		dirExisted = true
+	}
+
+	walPath := filepath.Join(projDir, walFileName)
+	if dirExisted {
+		if !w.sanitizedOnOpen[slug] {
+			base, bErr := loadBoardFileReadOnly(w.baseDir, slug)
+			if bErr != nil {
+				return bErr
+			}
+			if base != nil && base.LastWALSeq > w.lastCompactedSeq[slug] {
+				w.lastCompactedSeq[slug] = base.LastWALSeq
+			}
+			if info, lErr := os.Lstat(walPath); lErr == nil {
+				if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+					return safeStorageErr(ErrBoardStorage, "invalid", slug+"/"+walFileName, errors.New("non-regular WAL file"))
+				}
+				if info.Size() > 0 {
+					recBoard, maxSeq, replayed, rErr := replayBoardWALReadOnly(w.baseDir, slug, base)
+					if rErr != nil {
+						return rErr
+					}
+					if replayed && recBoard != nil {
+						if maxSeq > recBoard.LastWALSeq {
+							recBoard.LastWALSeq = maxSeq
+						}
+						// Cleanly compact any pre-existing newer WAL (including any torn tail) before appending new entries.
+						if cErr := w.compactSlugLocked(slug, *recBoard); cErr != nil {
+							return cErr
+						}
+					} else {
+						if tErr := writeFileAtomic(walPath, nil); tErr != nil {
+							return safeStorageErr(ErrBoardStorage, "compact", slug+"/"+walFileName, tErr)
+						}
+						_ = syncDir(projDir)
+					}
+				}
+			}
+		} else if info, lErr := os.Lstat(walPath); lErr == nil {
+			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				return safeStorageErr(ErrBoardStorage, "invalid", slug+"/"+walFileName, errors.New("non-regular WAL file"))
+			}
+		}
+	}
+
+	active := make([]*walCommitReq, 0, len(reqs))
 	for _, req := range reqs {
+		if req.seq > w.lastCompactedSeq[slug] {
+			active = append(active, req)
+		}
+	}
+	if len(active) == 0 {
+		w.sanitizedOnOpen[slug] = true
+		return nil
+	}
+
+	var buf bytes.Buffer
+	latestReq := active[len(active)-1]
+	nowUTC := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, req := range active {
+		boardSnap := req.board
+		boardSnap.LastWALSeq = req.seq
 		line, err := encodeWALRecord(walRecord{
 			Seq:        req.seq,
 			Op:         req.op,
 			RecordedAt: nowUTC,
-			Board:      req.board,
+			Board:      boardSnap,
 		})
 		if err != nil {
 			return safeStorageErr(ErrBoardStorage, "marshal", slug+"/"+walFileName, err)
@@ -234,13 +296,10 @@ func (w *boardWAL) appendSlugBatchLocked(slug string, reqs []*walCommitReq) erro
 		buf.WriteByte('\n')
 		if req.seq >= latestReq.seq {
 			latestReq = req
+			latestReq.board = boardSnap
 		}
 	}
 
-	dirExisted := false
-	if info, statErr := os.Stat(projDir); statErr == nil && info.IsDir() {
-		dirExisted = true
-	}
 	if !dirExisted {
 		if w.checkDirCapacity != nil {
 			if capErr := w.checkDirCapacity(projDir); capErr != nil {
@@ -252,28 +311,6 @@ func (w *boardWAL) appendSlugBatchLocked(slug string, reqs []*walCommitReq) erro
 		}
 	}
 
-	walPath := filepath.Join(projDir, walFileName)
-	if info, lErr := os.Lstat(walPath); lErr == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return safeStorageErr(ErrBoardStorage, "invalid", slug+"/"+walFileName, errors.New("non-regular WAL file"))
-		}
-		if !w.sanitizedOnOpen[slug] && info.Size() > 0 {
-			if recBoard, _, _, rErr := replayBoardWALReadOnly(w.baseDir, slug, nil); rErr != nil {
-				return rErr
-			} else if recBoard != nil {
-				// Cleanly compact any pre-existing WAL (including any torn tail without newline) before appending new entries.
-				if cErr := w.compactSlugLocked(slug, *recBoard); cErr != nil {
-					return cErr
-				}
-			} else {
-				if tErr := writeFileAtomic(walPath, nil); tErr != nil {
-					return safeStorageErr(ErrBoardStorage, "compact", slug+"/"+walFileName, tErr)
-				}
-			}
-		}
-	}
-	w.sanitizedOnOpen[slug] = true
-
 	f, err := os.OpenFile(walPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		if !dirExisted {
@@ -281,8 +318,15 @@ func (w *boardWAL) appendSlugBatchLocked(slug string, reqs []*walCommitReq) erro
 		}
 		return safeStorageErr(ErrBoardStorage, "open", slug+"/"+walFileName, err)
 	}
+	var origSize int64
+	if fi, sErr := f.Stat(); sErr == nil {
+		origSize = fi.Size()
+	}
 	if _, err := f.Write(buf.Bytes()); err != nil {
+		_ = f.Truncate(origSize)
+		_ = f.Sync()
 		_ = f.Close()
+		w.sanitizedOnOpen[slug] = false
 		if !dirExisted {
 			_ = os.Remove(walPath)
 			_ = os.Remove(projDir)
@@ -290,26 +334,42 @@ func (w *boardWAL) appendSlugBatchLocked(slug string, reqs []*walCommitReq) erro
 		return safeStorageErr(ErrBoardStorage, "write", slug+"/"+walFileName, err)
 	}
 	if err := f.Sync(); err != nil {
+		_ = f.Truncate(origSize)
 		_ = f.Close()
+		w.sanitizedOnOpen[slug] = false
+		if !dirExisted {
+			_ = os.Remove(walPath)
+			_ = os.Remove(projDir)
+		}
 		return safeStorageErr(ErrBoardStorage, "sync", slug+"/"+walFileName, err)
 	}
 	if err := f.Close(); err != nil {
+		w.sanitizedOnOpen[slug] = false
 		return safeStorageErr(ErrBoardStorage, "close", slug+"/"+walFileName, err)
 	}
+	w.sanitizedOnOpen[slug] = true
 
 	if latestReq.seq >= w.lastWrittenSeq[slug] {
 		w.lastWrittenSeq[slug] = latestReq.seq
 		w.latestBoards[slug] = latestReq.board
 	}
-	w.walCounts[slug] += len(reqs)
+	w.walCounts[slug] += len(active)
 
 	boardPath := filepath.Join(projDir, "board.json")
 	_, boardStatErr := os.Lstat(boardPath)
 	needInitialSnapshot := errors.Is(boardStatErr, os.ErrNotExist)
 	if needInitialSnapshot {
 		snap := w.latestBoards[slug]
+		if w.lastWrittenSeq[slug] > snap.LastWALSeq {
+			snap.LastWALSeq = w.lastWrittenSeq[slug]
+		}
 		if raw, mErr := json.MarshalIndent(&snap, "", "  "); mErr == nil {
-			_ = writeFileAtomic(boardPath, append(raw, '\n'))
+			if writeFileAtomic(boardPath, append(raw, '\n')) == nil {
+				_ = syncDir(projDir)
+				if snap.LastWALSeq > w.lastCompactedSeq[slug] {
+					w.lastCompactedSeq[slug] = snap.LastWALSeq
+				}
+			}
 		}
 	}
 
@@ -347,6 +407,9 @@ func (w *boardWAL) compactSlugLocked(slug string, snap SwarmBoard) error {
 	if info, err := os.Stat(projDir); err != nil || !info.IsDir() {
 		return nil
 	}
+	if w.lastWrittenSeq[slug] > snap.LastWALSeq {
+		snap.LastWALSeq = w.lastWrittenSeq[slug]
+	}
 	raw, err := json.MarshalIndent(&snap, "", "  ")
 	if err != nil {
 		return safeStorageErr(ErrBoardStorage, "marshal", slug+"/board.json", err)
@@ -355,14 +418,40 @@ func (w *boardWAL) compactSlugLocked(slug string, snap SwarmBoard) error {
 	if err := writeFileAtomic(boardPath, append(raw, '\n')); err != nil {
 		return safeStorageErr(ErrBoardStorage, "write", slug+"/board.json", err)
 	}
+	if err := syncDir(projDir); err != nil {
+		return safeStorageErr(ErrBoardStorage, "sync", slug, err)
+	}
+	if snap.LastWALSeq > w.lastCompactedSeq[slug] {
+		w.lastCompactedSeq[slug] = snap.LastWALSeq
+	}
 	walPath := filepath.Join(projDir, walFileName)
 	if _, err := os.Lstat(walPath); err == nil {
 		if err := writeFileAtomic(walPath, nil); err != nil {
 			return safeStorageErr(ErrBoardStorage, "compact", slug+"/"+walFileName, err)
 		}
+		_ = syncDir(projDir)
 	}
 	w.walCounts[slug] = 0
 	return nil
+}
+
+func loadBoardFileReadOnly(baseDir, slug string) (*SwarmBoard, error) {
+	if baseDir == "" {
+		return nil, nil
+	}
+	path := filepath.Join(baseDir, slug, "board.json")
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, safeStorageErr(ErrBoardStorage, "read", slug+"/board.json", err)
+	}
+	var loaded SwarmBoard
+	if uErr := json.Unmarshal(raw, &loaded); uErr != nil {
+		return nil, safeStorageErr(ErrBoardStorage, "corrupt", slug+"/board.json", uErr)
+	}
+	return &loaded, nil
 }
 
 func encodeWALRecord(rec walRecord) ([]byte, error) {
@@ -395,13 +484,17 @@ func verifyWALRecord(rec walRecord) bool {
 
 // replayBoardWALReadOnly reads swarm_board.wal without modifying disk, discarding a torn/partial trailing line gracefully.
 func replayBoardWALReadOnly(baseDir, slug string, base *SwarmBoard) (*SwarmBoard, uint64, bool, error) {
+	var baseSeq uint64
+	if base != nil {
+		baseSeq = base.LastWALSeq
+	}
 	if baseDir == "" {
-		return base, 0, false, nil
+		return base, baseSeq, false, nil
 	}
 	walPath := filepath.Join(baseDir, slug, walFileName)
 	info, err := os.Lstat(walPath)
 	if errors.Is(err, os.ErrNotExist) {
-		return base, 0, false, nil
+		return base, baseSeq, false, nil
 	}
 	if err != nil {
 		return nil, 0, false, safeStorageErr(ErrBoardStorage, "stat", slug+"/"+walFileName, err)
@@ -423,7 +516,7 @@ func replayBoardWALReadOnly(baseDir, slug string, base *SwarmBoard) (*SwarmBoard
 		return nil, 0, false, safeStorageErr(ErrBoardStorage, "size", slug+"/"+walFileName, errors.New("WAL exceeds size cap"))
 	}
 	if len(bytes.TrimSpace(raw)) == 0 {
-		return base, 0, false, nil
+		return base, baseSeq, false, nil
 	}
 
 	rawLines := bytes.Split(raw, []byte{'\n'})
@@ -434,12 +527,12 @@ func replayBoardWALReadOnly(baseDir, slug string, base *SwarmBoard) (*SwarmBoard
 		}
 	}
 	if len(lines) == 0 {
-		return base, 0, false, nil
+		return base, baseSeq, false, nil
 	}
 
 	var (
 		recovered = base
-		maxSeq    uint64
+		maxSeq    = baseSeq
 		replayed  bool
 	)
 	for i, line := range lines {
@@ -452,8 +545,11 @@ func replayBoardWALReadOnly(baseDir, slug string, base *SwarmBoard) (*SwarmBoard
 			}
 			return nil, 0, false, safeStorageErr(ErrBoardStorage, "corrupt", slug+"/"+walFileName, errors.New("corrupt interior WAL record"))
 		}
-		if !replayed || rec.Seq >= maxSeq {
+		if recovered == nil || rec.Seq > maxSeq {
 			b := rec.Board
+			if b.LastWALSeq < rec.Seq {
+				b.LastWALSeq = rec.Seq
+			}
 			recovered = &b
 			maxSeq = rec.Seq
 			replayed = true

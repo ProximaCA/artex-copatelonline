@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -10,7 +11,7 @@ import (
 	"github.com/ProximaCA/artex-copatelonline/internal/hive"
 )
 
-func (s *Server) executeSwarmBoardTool(rawArgs json.RawMessage, httpReq *http.Request) toolResult {
+func (s *Server) executeSwarmBoardTool(ctx context.Context, rawArgs json.RawMessage, httpReq *http.Request) toolResult {
 	if !s.canAccessProject(httpReq) {
 		return errToolDetail(apperr.New(apperr.CodeUnauthorized, "admin token required over HTTP", "Provide header Authorization: Bearer <COPATEL_ADMIN_TOKEN>.", false))
 	}
@@ -25,6 +26,16 @@ func (s *Server) executeSwarmBoardTool(rawArgs json.RawMessage, httpReq *http.Re
 	}
 	if in.TargetURL == "" && in.Project == "" {
 		return errToolDetail(apperr.New(apperr.CodeMissingTargetURL, "target_url, project, or session_id is required", "Provide target_url (or target/project/session_id) for the shared Kanban board.", false))
+	}
+	if s.cfg.MeshClient != nil {
+		res, meshErr := s.syncMeshBoardOp(ctx, in)
+		if meshErr != nil {
+			return errToolDetail(*meshErr)
+		}
+		if res.Action == "claim" || res.Action == "complete" || res.Action == "handoff" {
+			res.SessionResume = s.refreshUsefulCheckpoint(ctx, httpReq, in.SessionID, in.TargetURL, res.ProjectSlug, "", "swarm board "+res.Action)
+		}
+		return okTool(res)
 	}
 	res, err := s.cfg.Hive.SwarmBoardOp(in)
 	if err != nil {
@@ -48,7 +59,7 @@ func (s *Server) executeSwarmBoardTool(rawArgs json.RawMessage, httpReq *http.Re
 		return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "Check action and required fields (title for add, agent_id for claim, task_id for complete/release/block, message for post/handoff).", false))
 	}
 	if res.Action == "claim" || res.Action == "complete" || res.Action == "handoff" {
-		res.SessionResume = s.refreshUsefulCheckpoint(httpReq, in.SessionID, in.TargetURL, res.ProjectSlug, "", "swarm board "+res.Action)
+		res.SessionResume = s.refreshUsefulCheckpoint(ctx, httpReq, in.SessionID, in.TargetURL, res.ProjectSlug, "", "swarm board "+res.Action)
 	}
 	return okTool(res)
 }

@@ -103,6 +103,17 @@ func (s *Session) BanditSnapshot() bandit.Snapshot {
 	return s.banditEng.ExportSnapshot()
 }
 
+// ApplyBanditPolicy executes fn against the session's initialized bandit engine while holding the session mutex.
+func (s *Session) ApplyBanditPolicy(fn func(*bandit.Engine) int) int {
+	if fn == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureBanditLocked()
+	return fn(s.banditEng)
+}
+
 // Evaluate verifies HTTP evidence against this session's attached ProofVault and records the outcome in the Bandit EV-Engine.
 func (s *Session) Evaluate(ev EvidenceBundle) Verdict {
 	return s.EvaluateWithOptions(ev, EvalOptions{})
@@ -130,7 +141,7 @@ func (s *Session) EvaluateWithOptions(ev EvidenceBundle, opts EvalOptions) Verdi
 	s.ensureBanditLocked()
 	armKey := s.resolveArmKeyLocked(ev.Layer, ev.Method, verdict.ResolvedAssetTier)
 	remTotal := roundMicro(math.Max(0, s.Plan.TotalBudgetUSD-(s.Wave1Spent+s.Wave2Spent)))
-	s.banditEng.Observe(armKey, verdict.Accepted, bandit.MinProbeCostUSD, remTotal, 0)
+	s.banditEng.ObserveOutcome(armKey, verdict.Accepted, remTotal, 0)
 	return verdict
 }
 

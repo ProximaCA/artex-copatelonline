@@ -195,11 +195,17 @@ func (b *Broker) ReplaySinceChecked(lastEventID uint64) ([]Event, bool) {
 
 func (b *Broker) replayLocked(topicFilter string, lastEventID uint64) ([]Event, bool) {
 	if b.count == 0 {
+		if lastEventID > 0 {
+			return nil, true
+		}
 		return nil, false
 	}
 	latestID := b.nextID - 1
-	if lastEventID >= latestID {
+	if lastEventID == latestID {
 		return nil, false
+	}
+	if lastEventID > latestID {
+		return nil, true
 	}
 	if lastEventID > 0 && b.oldestID > 1 && lastEventID < b.oldestID-1 {
 		return nil, true

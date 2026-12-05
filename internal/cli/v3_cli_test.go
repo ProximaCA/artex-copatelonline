@@ -301,12 +301,35 @@ func TestCLIMeshJoinStatusAndMCPValidation(t *testing.T) {
 	}
 
 	// MCP --coordinator without --mesh-token fails closed.
-	if err := validateMCPMeshFlags(coordURL, "", true); err == nil {
+	if _, err := buildMCPMeshClient(coordURL, "", true); err == nil {
 		t.Fatalf("expected fail-closed error when --coordinator omits --mesh-token")
 	}
-	if err := validateMCPMeshFlags(coordURL, joinResp.NodeToken, true); err != nil {
-		t.Fatalf("expected valid MCP mesh flags to pass, got %v", err)
+	mcpClient, err := buildMCPMeshClient(coordURL, joinResp.NodeToken, true)
+	if err != nil || mcpClient == nil {
+		t.Fatalf("expected valid MCP mesh client, got client=%v err=%v", mcpClient, err)
 	}
+
+	// End-to-end federated `copatel mcp --coordinator --mesh-token` over stdio JSON-RPC + live heartbeat.
+	workerProjects := filepath.Join(t.TempDir(), "worker-projects")
+	rpcReq := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"copatel_swarm_board","arguments":{"action":"add","project":"fed-cli-proj","title":"Federated CLI task","priority":"P0","role":"scout","agent_id":"worker-cli-1"}}}` + "\n"
+	out.Reset()
+	errOut.Reset()
+	if err := RunWithStdin([]string{
+		"mcp", "--projects-dir", workerProjects,
+		"--coordinator", coordURL, "--mesh-token", joinResp.NodeToken, "--allow-h2c",
+	}, "v3.0.0", strings.NewReader(rpcReq), &out, &errOut); err != nil {
+		t.Fatalf("federated copatel mcp failed: %v stderr=%s", err, errOut.String())
+	}
+	if !strings.Contains(out.String(), "Federated CLI task") || strings.Contains(out.String(), `"isError":true`) {
+		t.Fatalf("expected federated board add success over MCP stdio, got: %s", out.String())
+	}
+	// Confirm worker local directory remained untouched (state lives on Coordinator).
+	if _, statErr := os.Stat(filepath.Join(workerProjects, "fed-cli-proj", "board.json")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected federated MCP worker not to write local board.json, statErr=%v", statErr)
+	}
+	// Verify heartbeat helper cleanly pulses and exits on stop() with zero goroutine leaks.
+	stopHB := startMCPMeshHeartbeat(context.Background(), mcpClient, func() int { return 2 }, 50*time.Millisecond)
+	stopHB()
 
 	// ExitCodeOf handles nil, generic errors, and wrapped ExitError.
 	if ExitCodeOf(nil) != 0 || ExitCodeOf(errors.New("generic")) != 1 {
@@ -365,5 +388,122 @@ func TestCLIMeshJoinSecretFromEnvWithEmptyAdminToken(t *testing.T) {
 	}
 	if !strings.HasPrefix(joinResp.NodeToken, "cmn1.") || joinResp.Node.NodeID != "docker-worker-1" {
 		t.Fatalf("unexpected join response: %+v", joinResp)
+	}
+}
+
+func TestCLIArenaSwarmCinemaAuthToken(t *testing.T) {
+	t.Setenv("COPATEL_ADMIN_TOKEN", "")
+	eng, _, srv, addr, token, err := startArenaSwarmCinema("v3.0.0")
+	if err != nil {
+		t.Fatalf("startArenaSwarmCinema: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+		eng.Close()
+	})
+	if len(token) != 32 {
+		t.Fatalf("expected 32-char hex ephemeral admin token, got len=%d", len(token))
+	}
+
+	overviewURL := "http://" + addr + "/api/v1/swarm/overview"
+	respNoAuth, err := http.Get(overviewURL)
+	if err != nil {
+		t.Fatalf("GET unauthenticated overview: %v", err)
+	}
+	_ = respNoAuth.Body.Close()
+	if respNoAuth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without Bearer token, got %d", respNoAuth.StatusCode)
+	}
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, overviewURL, nil)
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	respAuth, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET authenticated overview: %v", err)
+	}
+	_ = respAuth.Body.Close()
+	if respAuth.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 with printed Bearer token, got %d", respAuth.StatusCode)
+	}
+
+	// Verify explicit COPATEL_ADMIN_TOKEN override is honored.
+	t.Setenv("COPATEL_ADMIN_TOKEN", "explicit-arena-token-v3")
+	eng2, _, srv2, _, token2, err := startArenaSwarmCinema("v3.0.0")
+	if err != nil {
+		t.Fatalf("startArenaSwarmCinema with env token: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv2.Shutdown(ctx)
+		eng2.Close()
+	})
+	if token2 != "explicit-arena-token-v3" {
+		t.Fatalf("expected explicit env admin token, got %q", token2)
+	}
+}
+
+func TestCLIHealthcheck(t *testing.T) {
+	eng := server.NewWithOptions(server.Options{
+		Version:  "v3.0.0",
+		BindHost: "127.0.0.1",
+		Registry: validator.NewRegistry(),
+	})
+	defer eng.Close()
+
+	mux := http.NewServeMux()
+	mux.Handle("/healthz", eng.Handler())
+	mux.HandleFunc("/unhealthy", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen loopback: %v", err)
+	}
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = srv.Shutdown(ctx)
+	})
+
+	var out, errOut bytes.Buffer
+	okURL := "http://" + ln.Addr().String() + "/healthz"
+	if err := RunWithStdin([]string{"healthcheck", "--url", okURL, "--timeout", "2s"}, "v3.0.0", nil, &out, &errOut); err != nil {
+		t.Fatalf("copatel healthcheck 200 failed: %v stderr=%s", err, errOut.String())
+	}
+	if !strings.Contains(out.String(), "ok status=200") {
+		t.Fatalf("unexpected healthcheck output: %q", out.String())
+	}
+
+	out.Reset()
+	badURL := "http://" + ln.Addr().String() + "/unhealthy"
+	err = RunWithStdin([]string{"healthcheck", "--url", badURL, "--timeout", "2s"}, "v3.0.0", nil, &out, &errOut)
+	if ExitCodeOf(err) != 1 {
+		t.Fatalf("expected exit 1 on HTTP 503, got %d (%v)", ExitCodeOf(err), err)
+	}
+
+	err = RunWithStdin([]string{"healthcheck", "--url", "ftp://127.0.0.1:8790/healthz"}, "v3.0.0", nil, &out, &errOut)
+	if ExitCodeOf(err) != 1 {
+		t.Fatalf("expected exit 1 on invalid scheme, got %d (%v)", ExitCodeOf(err), err)
+	}
+
+	// Unreachable closed loopback port fails closed with exit 1.
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("reserve port: %v", err)
+	}
+	closedAddr := closedLn.Addr().String()
+	_ = closedLn.Close()
+	err = RunWithStdin([]string{"healthcheck", "--url", "http://" + closedAddr + "/healthz", "--timeout", "500ms"}, "v3.0.0", nil, &out, &errOut)
+	if ExitCodeOf(err) != 1 {
+		t.Fatalf("expected exit 1 on unreachable endpoint, got %d (%v)", ExitCodeOf(err), err)
 	}
 }

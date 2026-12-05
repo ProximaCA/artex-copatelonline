@@ -71,6 +71,19 @@
     }
   }
 
+  function sumAcceptedProofEV(receipts) {
+    var total = 0;
+    if (!Array.isArray(receipts)) return 0;
+    for (var i = 0; i < receipts.length; i++) {
+      var p = receipts[i];
+      var v = p && typeof p.verdict === 'object' && p.verdict !== null ? p.verdict : null;
+      if (v && v.accepted && Number(v.expected_value_usd) > 0) {
+        total += Number(v.expected_value_usd);
+      }
+    }
+    return total;
+  }
+
   function refreshLive(showErrors) {
     if (!appState.token) return Promise.resolve();
     var slug = appState.projectSlug && appState.projectSlug !== 'demo-arena' ? appState.projectSlug : '';
@@ -81,32 +94,43 @@
         return resp.json();
       })
       .then(function (ov) {
-        var demo = window.CopatelColony.createDemoSnapshot();
-        var activeSlug = (ov.active_board && ov.active_board.project_slug) || slug || demo.projectSlug;
-        appState.projectSlug = activeSlug;
+        var activeSlug = (ov.active_board && ov.active_board.project_slug) || slug || '';
+        if (activeSlug) appState.projectSlug = activeSlug;
         var tasks = ov.active_board && Array.isArray(ov.active_board.tasks) ? ov.active_board.tasks : [];
         var agents = Array.isArray(ov.agents) ? ov.agents : [];
         var sessions = Array.isArray(ov.active_sessions) ? ov.active_sessions : [];
+        var s0 = sessions.length ? sessions[0] : null;
+        var spentUSD = s0
+          ? (Number(s0.wave1_spent_usd || 0) + Number(s0.wave2_spent_usd || 0))
+          : (ov.operator ? Number(ov.operator.total_cost_usd || 0) : 0);
+        var budgetUSD = s0 && s0.plan && Number(s0.plan.total_budget_usd) > 0
+          ? Number(s0.plan.total_budget_usd)
+          : 12;
+        var existingProofs = (appState.snapshot && appState.snapshot.mode === 'live' && Array.isArray(appState.snapshot.proofs))
+          ? appState.snapshot.proofs
+          : [];
+        var operatorEV = ov.operator && Number(ov.operator.total_ev_usd) > 0 ? Number(ov.operator.total_ev_usd) : 0;
+        var existingGraph = (appState.snapshot && appState.snapshot.mode === 'live' && appState.snapshot.graph)
+          ? appState.snapshot.graph
+          : { nodes: [], edges: [] };
         var snap = {
           mode: 'live',
-          projectSlug: activeSlug,
-          regime: sessions[0] && sessions[0].policy_mode ? sessions[0].policy_mode : 'thompson_whittle',
-          costUSD: sessions.length ? Number(sessions[0].spent_usd) || 0 : 0,
-          budgetUSD: sessions.length ? Number(sessions[0].total_budget_usd) || 12 : 12,
-          verifiedEV: demo.verifiedEV,
-          shadowPrice: demo.shadowPrice,
+          projectSlug: activeSlug || 'no-project',
+          regime: s0 && s0.policy_mode ? s0.policy_mode : ((s0 && s0.plan && s0.plan.regime) || 'thompson_whittle'),
+          costUSD: spentUSD,
+          budgetUSD: budgetUSD,
+          verifiedEV: operatorEV > 0 ? operatorEV : sumAcceptedProofEV(existingProofs),
+          shadowPrice: s0 && Number(s0.shadow_price) > 0 ? Number(s0.shadow_price) : 0,
           meshNodes: Math.max(1, agents.length),
-          operator: ov.operator || demo.operator,
-          agents: agents.length ? agents : demo.agents,
+          operator: ov.operator || { operator_name: 'Operator', level: 1, title: '' },
+          agents: agents,
           tasks: tasks,
-          achievements: (ov.operator && Array.isArray(ov.operator.achievements) && ov.operator.achievements.length)
-            ? ov.operator.achievements
-            : demo.achievements,
-          proofs: appState.snapshot ? appState.snapshot.proofs : [],
-          graph: demo.graph
+          achievements: ov.operator && Array.isArray(ov.operator.achievements) ? ov.operator.achievements : [],
+          proofs: existingProofs,
+          graph: existingGraph
         };
         renderAll(snap);
-        return refreshProofs(activeSlug);
+        return Promise.all([refreshProofs(activeSlug), refreshGraph(activeSlug)]);
       })
       .catch(function (err) {
         if (showErrors) {
@@ -117,14 +141,35 @@
   }
 
   function refreshProofs(slug) {
-    if (!appState.token || !slug || slug === 'demo-arena') return Promise.resolve();
+    if (!appState.token || !slug || slug === 'demo-arena' || slug === 'no-project') return Promise.resolve();
     return window.fetch('/api/v1/projects/' + encodeURIComponent(slug) + '/proofs', { headers: authHeaders() })
       .then(function (resp) { return resp.ok ? resp.json() : null; })
       .then(function (data) {
         if (!data || !Array.isArray(data.receipts) || !appState.snapshot) return;
         appState.snapshot.proofs = data.receipts;
-        setText('hud-proofs', String(data.receipts.length) + ' cpr1');
-        window.CopatelColony.renderProofs(data.receipts);
+        var proofEV = sumAcceptedProofEV(data.receipts);
+        if (proofEV > appState.snapshot.verifiedEV) {
+          appState.snapshot.verifiedEV = proofEV;
+        }
+        window.CopatelColony.renderDeck(appState.snapshot, appState.sseFrames);
+      })
+      .catch(function () {});
+  }
+
+  function refreshGraph(slug) {
+    if (!appState.token || !slug || slug === 'demo-arena' || slug === 'no-project') return Promise.resolve();
+    return window.fetch('/api/v1/projects/' + encodeURIComponent(slug) + '/graph', { headers: authHeaders() })
+      .then(function (resp) { return resp.ok ? resp.json() : null; })
+      .then(function (data) {
+        if (!appState.snapshot || appState.mode !== 'live') return;
+        var g = (data && data.snapshot) ? data.snapshot : { nodes: [], edges: [] };
+        appState.snapshot.graph = g;
+        if (data && data.summary && Number(data.summary.max_expected_impact_usd) >= 0) {
+          setText('graph-impact-pill', 'Max EV $' + Math.round(Number(data.summary.max_expected_impact_usd)).toLocaleString('en-US'));
+        }
+        if (window.CopatelGraph) {
+          window.CopatelGraph.setGraph(g);
+        }
       })
       .catch(function () {});
   }
@@ -197,7 +242,8 @@
 
     function pump() {
       return reader.read().then(function (chunk) {
-        if (chunk.done || signal.aborted) return;
+        if (signal.aborted) return;
+        if (chunk.done) return Promise.reject(new Error('sse_eof'));
         buf += decoder.decode(chunk.value, { stream: true });
         var lines = buf.split('\n');
         buf = lines.pop() || '';

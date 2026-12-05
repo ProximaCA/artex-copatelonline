@@ -178,11 +178,25 @@ func (s *Server) restoreWarmSession(
 	agentID, role string,
 	httpReq *http.Request,
 ) (bridge.LaunchResult, error) {
-	res, err := RestoreWarmSession(ctx, s.cfg.Hive, s.cfg.Registry, in, opts, func(c context.Context) []planner.ModelProfile {
+	fetchProfiles := func(c context.Context) []planner.ModelProfile {
 		return s.fetchPoolForRequest(c, httpReq)
-	})
+	}
+	var (
+		res bridge.LaunchResult
+		err error
+	)
+	if s.cfg.MeshClient != nil {
+		res, err = restoreWarmSessionWithLoader(ctx, s.cfg.Hive, s.cfg.Registry, in, opts, fetchProfiles, true, func(ri hive.RestoreInput) (hive.RestoreResult, error) {
+			return s.syncMeshRestore(ctx, ri)
+		})
+	} else {
+		res, err = RestoreWarmSession(ctx, s.cfg.Hive, s.cfg.Registry, in, opts, fetchProfiles)
+	}
 	if err != nil {
 		return bridge.LaunchResult{}, err
+	}
+	if sess, ok := s.cfg.Registry.Get(res.SessionID); ok && sess != nil {
+		s.applyActiveRCIPolicyToSession(sess, res.WarmContext.ProjectSlug)
 	}
 	s.recordMCPAgentActivity(httpReq, hive.AgentActivityInput{
 		AgentID:          agentID,
@@ -207,13 +221,29 @@ func RestoreWarmSession(
 	if store == nil {
 		return bridge.LaunchResult{}, errors.New("hive store is not configured")
 	}
+	return restoreWarmSessionWithLoader(ctx, store, reg, in, opts, fetchProfiles, false, store.VerifyAndRestoreCheckpoint)
+}
+
+func restoreWarmSessionWithLoader(
+	ctx context.Context,
+	store *hive.Store,
+	reg *validator.Registry,
+	in hive.RestoreInput,
+	opts RestoreSessionOptions,
+	fetchProfiles func(context.Context) []planner.ModelProfile,
+	federated bool,
+	loadRestore func(hive.RestoreInput) (hive.RestoreResult, error),
+) (bridge.LaunchResult, error) {
+	if !federated && store == nil {
+		return bridge.LaunchResult{}, errors.New("hive store is not configured")
+	}
 	if reg == nil {
 		return bridge.LaunchResult{}, errors.New("session registry is not configured")
 	}
 	newSessID := validator.NewSessionID()
 	in.NewSessionID = newSessID
 
-	restored, err := store.VerifyAndRestoreCheckpoint(in)
+	restored, err := loadRestore(in)
 	if err != nil {
 		return bridge.LaunchResult{}, err
 	}
@@ -295,13 +325,15 @@ func RestoreWarmSession(
 	}
 
 	sess := validator.NewRestoredSession(newSessID, plan, st)
-	if v, vErr := store.OpenProofVault(restored.ProjectSlug); vErr == nil && v != nil {
-		sess.AttachProofVault(v, restored.ProjectSlug, restored.ExplorationID)
-	}
-	if needsStateSync {
-		savedState := SavedStateFromValidator(sess.ExportRestoreState())
-		if err := store.PersistRestoredSessionState(restored.ProjectSlug, restored.ExplorationID, newSessID, savedState); err != nil {
-			return bridge.LaunchResult{}, err
+	if !federated && store != nil {
+		if v, vErr := store.OpenProofVault(restored.ProjectSlug); vErr == nil && v != nil {
+			sess.AttachProofVault(v, restored.ProjectSlug, restored.ExplorationID)
+		}
+		if needsStateSync {
+			savedState := SavedStateFromValidator(sess.ExportRestoreState())
+			if err := store.PersistRestoredSessionState(restored.ProjectSlug, restored.ExplorationID, newSessID, savedState); err != nil {
+				return bridge.LaunchResult{}, err
+			}
 		}
 	}
 	reg.Put(sess.ID, sess)
@@ -325,6 +357,7 @@ func RestoreWarmSession(
 }
 
 func (s *Server) finalizeLaunchedSession(
+	ctx context.Context,
 	sess *validator.Session,
 	req planner.PlanRequest,
 	plan planner.SwarmPlan,
@@ -347,13 +380,16 @@ func (s *Server) finalizeLaunchedSession(
 	if strings.TrimSpace(string(req.PolicyMode)) != "" {
 		sess.SetPolicyMode(req.PolicyMode)
 	}
+	s.applyActiveRCIPolicyToSession(sess, slug)
 
-	if s.cfg.Hive != nil && s.canAccessProject(httpReq) {
-		if v, vErr := s.cfg.Hive.OpenProofVault(slug); vErr == nil && v != nil {
-			sess.AttachProofVault(v, slug, expID)
+	if s.canAccessProject(httpReq) {
+		if s.cfg.MeshClient == nil && s.cfg.Hive != nil {
+			if v, vErr := s.cfg.Hive.OpenProofVault(slug); vErr == nil && v != nil {
+				sess.AttachProofVault(v, slug, expID)
+			}
 		}
 		savedState := SavedStateFromValidator(sess.ExportRestoreState())
-		if hook, err := s.cfg.Hive.UpsertCheckpoint(hive.CheckpointInput{
+		chkIn := hive.CheckpointInput{
 			ExplorationID:   expID,
 			TargetURL:       req.TargetURL,
 			Project:         slug,
@@ -362,7 +398,19 @@ func (s *Server) finalizeLaunchedSession(
 			ActivitySummary: "session started",
 			SessionState:    &savedState,
 			BanditSnapshot:  savedState.BanditSnapshot,
-		}); err == nil {
+		}
+		var (
+			hook hive.RestoreHook
+			err  error
+		)
+		if s.cfg.MeshClient != nil {
+			hook, err = s.syncMeshCheckpoint(ctx, chkIn)
+		} else if s.cfg.Hive != nil {
+			hook, err = s.cfg.Hive.UpsertCheckpoint(chkIn)
+		} else {
+			err = errors.New("checkpoint store unavailable")
+		}
+		if err == nil {
 			res.ExplorationID = hook.ExplorationID
 			res.RestoreToken = hook.RestoreToken
 			res.RestoreExpiresUTC = hook.ExpiresUTC
@@ -378,13 +426,69 @@ func (s *Server) finalizeLaunchedSession(
 }
 
 func (s *Server) refreshUsefulCheckpoint(
+	ctx context.Context,
 	httpReq *http.Request,
 	sessionID, targetURL, project, taskMode, summary string,
 ) *hive.RestoreHook {
-	if s.cfg.Hive == nil || !s.canAccessProject(httpReq) {
+	if !s.canAccessProject(httpReq) {
+		return nil
+	}
+	if s.cfg.MeshClient != nil {
+		chkIn, ok := buildCheckpointInput(s.cfg.Registry, sessionID, targetURL, project, taskMode, summary)
+		if !ok {
+			return nil
+		}
+		hook, err := s.syncMeshCheckpoint(ctx, chkIn)
+		if err != nil {
+			return nil
+		}
+		return &hook
+	}
+	if s.cfg.Hive == nil {
 		return nil
 	}
 	return RefreshSessionCheckpoint(s.cfg.Hive, s.cfg.Registry, sessionID, targetURL, project, taskMode, summary)
+}
+
+func buildCheckpointInput(
+	reg *validator.Registry,
+	sessionID, targetURL, project, taskMode, summary string,
+) (hive.CheckpointInput, bool) {
+	var (
+		expID      string
+		savedState *hive.SavedSessionState
+	)
+	if sid := strings.TrimSpace(sessionID); sid != "" && reg != nil {
+		if sess, ok := reg.Get(sid); ok && sess != nil {
+			snap := sess.ExportRestoreState()
+			expID = snap.ExplorationID
+			st := SavedStateFromValidator(snap)
+			savedState = &st
+			if targetURL == "" {
+				targetURL = snap.TargetURL
+			}
+			if project == "" {
+				project = snap.ProjectSlug
+			}
+		}
+	}
+	if strings.TrimSpace(targetURL) == "" && strings.TrimSpace(project) == "" {
+		return hive.CheckpointInput{}, false
+	}
+	var banditSnap *bandit.Snapshot
+	if savedState != nil {
+		banditSnap = savedState.BanditSnapshot
+	}
+	return hive.CheckpointInput{
+		ExplorationID:   expID,
+		TargetURL:       targetURL,
+		Project:         project,
+		TaskMode:        taskMode,
+		SessionID:       sessionID,
+		ActivitySummary: summary,
+		SessionState:    savedState,
+		BanditSnapshot:  banditSnap,
+	}, true
 }
 
 // RefreshSessionCheckpoint atomically exports live guard Session state (single lock acquisition) and refreshes the exploration checkpoint.

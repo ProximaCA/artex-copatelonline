@@ -87,16 +87,16 @@ type ContextSavingsEstimate struct {
 
 // CheckpointInput updates or initializes a persisted exploration checkpoint during useful agent activity.
 type CheckpointInput struct {
-	ExplorationID   string
-	TargetURL       string
-	Project         string
-	TaskMode        string
-	SessionID       string
-	ActivitySummary string
-	TTL             time.Duration
-	SessionState    *SavedSessionState
-	BanditSnapshot  *bandit.Snapshot
-	Now             time.Time
+	ExplorationID   string             `json:"exploration_id"`
+	TargetURL       string             `json:"target_url"`
+	Project         string             `json:"project"`
+	TaskMode        string             `json:"task_mode"`
+	SessionID       string             `json:"session_id"`
+	ActivitySummary string             `json:"activity_summary"`
+	TTL             time.Duration      `json:"ttl"`
+	SessionState    *SavedSessionState `json:"session_state,omitempty"`
+	BanditSnapshot  *bandit.Snapshot   `json:"bandit_snapshot,omitempty"`
+	Now             time.Time          `json:"-"`
 }
 
 // UpsertCheckpoint creates or refreshes a persisted exploration checkpoint and returns its deterministic short-lived restore_token.

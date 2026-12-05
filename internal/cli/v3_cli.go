@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -11,9 +12,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -24,7 +27,13 @@ import (
 	"github.com/ProximaCA/artex-copatelonline/internal/validator"
 )
 
-const maxVerifyBundleBytes = 64 << 20 // 64 MiB
+const (
+	maxVerifyBundleBytes        = 64 << 20 // 64 MiB
+	defaultHealthcheckURL       = "http://127.0.0.1:8790/healthz"
+	defaultHealthcheckTimeout   = 3 * time.Second
+	maxHealthcheckBodyBytes     = 4096
+	defaultMCPHeartbeatInterval = 10 * time.Second
+)
 
 // ExitError pairs an operational CLI error with a deterministic process exit code.
 type ExitError struct {
@@ -146,11 +155,12 @@ func runArena(args []string, version string, stdout, stderr io.Writer) error {
 	)
 	if *serveSwarm {
 		var (
-			broker    *mesh.Broker
-			swarmAddr string
-			err       error
+			broker     *mesh.Broker
+			swarmAddr  string
+			swarmToken string
+			err        error
 		)
-		eng, broker, httpSrv, swarmAddr, err = startArenaSwarmCinema(version)
+		eng, broker, httpSrv, swarmAddr, swarmToken, err = startArenaSwarmCinema(version)
 		if err != nil {
 			return err
 		}
@@ -160,7 +170,7 @@ func runArena(args []string, version string, stdout, stderr io.Writer) error {
 			_ = httpSrv.Shutdown(shutCtx)
 			eng.Close()
 		}()
-		_, _ = fmt.Fprintf(stderr, "copatel arena /swarm cinema live at http://%s/swarm\n", swarmAddr)
+		_, _ = fmt.Fprintf(stderr, "copatel arena /swarm cinema live at http://%s/swarm\nAuthorization: Bearer %s\n", swarmAddr, swarmToken)
 		onEvent = func(ev arena.Event) {
 			broker.Publish("swarm", ev.Phase, ev)
 		}
@@ -194,17 +204,26 @@ func runArena(args []string, version string, stdout, stderr io.Writer) error {
 	return nil
 }
 
-func startArenaSwarmCinema(version string) (*server.Engine, *mesh.Broker, *http.Server, string, error) {
+func startArenaSwarmCinema(version string) (*server.Engine, *mesh.Broker, *http.Server, string, string, error) {
+	token := strings.TrimSpace(os.Getenv("COPATEL_ADMIN_TOKEN"))
+	if token == "" {
+		raw := make([]byte, 16)
+		if _, err := rand.Read(raw); err != nil {
+			return nil, nil, nil, "", "", errors.New("arena failed to generate ephemeral admin token")
+		}
+		token = hex.EncodeToString(raw)
+	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
-		return nil, nil, nil, "", errors.New("arena failed to bind loopback /swarm cinema listener")
+		return nil, nil, nil, "", "", errors.New("arena failed to bind loopback /swarm cinema listener")
 	}
 	broker := mesh.NewBroker(mesh.BrokerConfig{})
 	eng := server.NewWithOptions(server.Options{
-		Version:  version,
-		BindHost: "127.0.0.1",
-		Registry: validator.NewRegistry(),
-		Broker:   broker,
+		Version:    version,
+		AdminToken: token,
+		BindHost:   "127.0.0.1",
+		Registry:   validator.NewRegistry(),
+		Broker:     broker,
 	})
 	srv := &http.Server{
 		Handler:           eng.Handler(),
@@ -216,7 +235,49 @@ func startArenaSwarmCinema(version string) (*server.Engine, *mesh.Broker, *http.
 	go func() {
 		_ = srv.Serve(ln)
 	}()
-	return eng, broker, srv, ln.Addr().String(), nil
+	return eng, broker, srv, ln.Addr().String(), token, nil
+}
+
+func runHealthcheck(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("healthcheck", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	targetURL := fs.String("url", defaultHealthcheckURL, "HTTP(S) health endpoint URL to probe")
+	timeout := fs.Duration("timeout", defaultHealthcheckTimeout, "request timeout (e.g. 3s)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cleanURL := strings.TrimSpace(*targetURL)
+	parsed, err := url.Parse(cleanURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
+		return errors.New("healthcheck requires a valid http:// or https:// --url")
+	}
+	if *timeout <= 0 {
+		return errors.New("healthcheck --timeout must be positive")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, cleanURL, nil)
+	if err != nil {
+		return errors.New("healthcheck failed to construct request")
+	}
+	client := &http.Client{
+		Timeout: *timeout,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("healthcheck probe failed: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxHealthcheckBodyBytes))
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("healthcheck returned HTTP %d", resp.StatusCode)
+	}
+	_, _ = fmt.Fprintf(stdout, "ok status=%d\n", resp.StatusCode)
+	return nil
 }
 
 func runMesh(args []string, stdout, stderr io.Writer) error {
@@ -376,20 +437,72 @@ func buildServeMeshCoordinator(broker *mesh.Broker, keyFile, adminToken string) 
 	}), nil
 }
 
-func validateMCPMeshFlags(coordURL, meshToken string, allowH2C bool) error {
+func buildMCPMeshClient(coordURL, meshToken string, allowH2C bool) (*mesh.Client, error) {
 	cleanURL := strings.TrimSpace(coordURL)
 	cleanToken := strings.TrimSpace(meshToken)
 	if cleanURL == "" && cleanToken == "" {
-		return nil
+		return nil, nil
 	}
 	if cleanURL == "" {
-		return errors.New("mcp --mesh-token requires --coordinator <url>")
+		return nil, errors.New("mcp --mesh-token requires --coordinator <url>")
 	}
 	if cleanToken == "" {
-		return errors.New("mcp --coordinator requires --mesh-token <cmn1...>")
+		return nil, errors.New("mcp --coordinator requires --mesh-token <cmn1...>")
 	}
-	_, err := buildMeshClient(cleanURL, cleanToken, "mcp-worker", "", "worker", allowH2C)
-	return err
+	nodeID := "mcp-worker"
+	if host, err := os.Hostname(); err == nil {
+		cleanHost := strings.TrimSpace(host)
+		if mesh.ValidateNodeID(cleanHost) == nil {
+			nodeID = cleanHost
+		}
+	}
+	return buildMeshClient(cleanURL, cleanToken, nodeID, "", "worker", allowH2C)
+}
+
+func startMCPMeshHeartbeat(ctx context.Context, client *mesh.Client, activeTasksFn func() int, interval time.Duration) func() {
+	if client == nil {
+		return func() {}
+	}
+	if interval <= 0 {
+		interval = defaultMCPHeartbeatInterval
+	}
+	if activeTasksFn == nil {
+		activeTasksFn = func() int { return 0 }
+	}
+	hbCtx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		pulse := func() {
+			callTimeout := min(5*time.Second, interval)
+			if callTimeout < 200*time.Millisecond {
+				callTimeout = 200 * time.Millisecond
+			}
+			callCtx, callCancel := context.WithTimeout(hbCtx, callTimeout)
+			defer callCancel()
+			if client.NodeToken() == "" {
+				_, _ = client.Join(callCtx)
+				return
+			}
+			_, _ = client.Heartbeat(callCtx, activeTasksFn())
+		}
+		pulse()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-ticker.C:
+				pulse()
+			}
+		}
+	}()
+	return func() {
+		cancel()
+		wg.Wait()
+	}
 }
 
 func readBundleInput(target string, stdin io.Reader) ([]byte, error) {

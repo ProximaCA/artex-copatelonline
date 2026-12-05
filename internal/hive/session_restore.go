@@ -349,25 +349,42 @@ func (s *Store) VerifyAndRestoreCheckpoint(in RestoreInput) (RestoreResult, erro
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	cp, err := s.findCheckpointReadOnlyLocked(expID, in.TargetURL, in.Project)
-	if err != nil {
-		return RestoreResult{}, err
-	}
-	if cp == nil {
+	candidates, scanErr := s.findCheckpointCandidatesReadOnlyLocked(expID, in.TargetURL, in.Project)
+	if len(candidates) == 0 {
+		if scanErr != nil {
+			return RestoreResult{}, scanErr
+		}
 		return RestoreResult{}, ErrExplorationNotFound
 	}
 
-	key, err := s.loadRestoreKeyReadOnlyLocked(cp.ProjectSlug)
-	if err != nil {
-		return RestoreResult{}, err
+	var (
+		cp              *ExplorationCheckpoint
+		key             []byte
+		firstStorageErr = scanErr
+	)
+	for _, cand := range candidates {
+		candKey, keyErr := s.loadRestoreKeyReadOnlyLocked(cand.ProjectSlug)
+		if keyErr != nil {
+			if firstStorageErr == nil {
+				firstStorageErr = keyErr
+			}
+			continue
+		}
+		if len(candKey) == 0 {
+			continue
+		}
+		// Verify HMAC BEFORE checking expiration so forged expired tokens always fail as ErrInvalidRestoreToken.
+		expectedMAC := computeRestoreMAC(candKey, expID, cand.ProjectSlug, tokenExpUnix)
+		if hmac.Equal(tokenMAC, expectedMAC) {
+			cp = cand
+			key = candKey
+			break
+		}
 	}
-	if len(key) == 0 {
-		return RestoreResult{}, ErrInvalidRestoreToken
-	}
-
-	// Verify HMAC BEFORE checking expiration so forged expired tokens always fail as ErrInvalidRestoreToken.
-	expectedMAC := computeRestoreMAC(key, expID, cp.ProjectSlug, tokenExpUnix)
-	if !hmac.Equal(tokenMAC, expectedMAC) {
+	if cp == nil {
+		if firstStorageErr != nil {
+			return RestoreResult{}, firstStorageErr
+		}
 		return RestoreResult{}, ErrInvalidRestoreToken
 	}
 	if now.Unix() >= tokenExpUnix {
@@ -585,65 +602,62 @@ func (s *Store) buildWarmContextReadOnlyLocked(cp *ExplorationCheckpoint, worker
 	return warm, brief, savings
 }
 
-func (s *Store) findCheckpointReadOnlyLocked(expID, targetURL, explicitProject string) (*ExplorationCheckpoint, error) {
+func (s *Store) findCheckpointCandidatesReadOnlyLocked(expID, targetURL, explicitProject string) ([]*ExplorationCheckpoint, error) {
 	if strings.TrimSpace(targetURL) != "" || strings.TrimSpace(explicitProject) != "" {
 		slug := SlugifyTarget(targetURL, explicitProject)
 		cp, err := s.loadCheckpointReadOnlyLocked(slug, expID)
 		if err != nil {
 			return nil, err
 		}
-		if cp != nil {
-			return cp, nil
+		if cp == nil {
+			return nil, nil // strict scoping: never fall through to unrelated projects
 		}
+		return []*ExplorationCheckpoint{cp}, nil
 	}
 
-	// Scan in-memory cache first.
-	var matches []*ExplorationCheckpoint
+	bySlug := make(map[string]*ExplorationCheckpoint)
 	for _, cp := range s.checkpoints {
 		if cp != nil && strings.EqualFold(cp.ExplorationID, expID) {
-			matches = append(matches, cp)
+			bySlug[cp.ProjectSlug] = cp
 		}
-	}
-	if len(matches) > 0 {
-		sort.SliceStable(matches, func(i, j int) bool {
-			if matches[i].LastActivityUTC != matches[j].LastActivityUTC {
-				return matches[i].LastActivityUTC > matches[j].LastActivityUTC
-			}
-			return matches[i].ProjectSlug < matches[j].ProjectSlug
-		})
-		return matches[0], nil
 	}
 
-	if s.baseDir == "" {
-		return nil, nil
-	}
-	entries, err := os.ReadDir(s.baseDir)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, safeStorageErr(ErrCheckpointStorage, "readdir", ".", err)
-	}
-	fileName := checkpointFileName(expID)
-	for _, entry := range entries {
-		if !entry.IsDir() || entry.Name() == globalLessonsDirName {
-			continue
+	var firstErr error
+	if s.baseDir != "" {
+		entries, err := os.ReadDir(s.baseDir)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			firstErr = safeStorageErr(ErrCheckpointStorage, "readdir", ".", err)
+		} else if err == nil {
+			fileName := checkpointFileName(expID)
+			for _, entry := range entries {
+				if !entry.IsDir() || entry.Name() == globalLessonsDirName {
+					continue
+				}
+				slug := entry.Name()
+				if _, seen := bySlug[slug]; seen {
+					continue
+				}
+				candidatePath := filepath.Join(s.baseDir, slug, checkpointsDirName, fileName)
+				if _, statErr := os.Stat(candidatePath); statErr != nil {
+					continue
+				}
+				cp, loadErr := s.loadCheckpointReadOnlyLocked(slug, expID)
+				if loadErr != nil {
+					if firstErr == nil {
+						firstErr = loadErr
+					}
+					continue
+				}
+				if cp != nil {
+					bySlug[slug] = cp
+				}
+			}
 		}
-		slug := entry.Name()
-		candidatePath := filepath.Join(s.baseDir, slug, checkpointsDirName, fileName)
-		if _, statErr := os.Stat(candidatePath); statErr != nil {
-			continue
-		}
-		cp, loadErr := s.loadCheckpointReadOnlyLocked(slug, expID)
-		if loadErr != nil {
-			return nil, loadErr
-		}
-		if cp != nil {
-			matches = append(matches, cp)
-		}
 	}
-	if len(matches) == 0 {
-		return nil, nil
+
+	matches := make([]*ExplorationCheckpoint, 0, len(bySlug))
+	for _, cp := range bySlug {
+		matches = append(matches, cp)
 	}
 	sort.SliceStable(matches, func(i, j int) bool {
 		if matches[i].LastActivityUTC != matches[j].LastActivityUTC {
@@ -651,7 +665,7 @@ func (s *Store) findCheckpointReadOnlyLocked(expID, targetURL, explicitProject s
 		}
 		return matches[i].ProjectSlug < matches[j].ProjectSlug
 	})
-	return matches[0], nil
+	return matches, firstErr
 }
 
 func (s *Store) loadCheckpointReadOnlyLocked(slug, expID string) (*ExplorationCheckpoint, error) {

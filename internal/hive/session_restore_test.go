@@ -230,3 +230,107 @@ func TestTokenPrefixRedactionPunctuationAndRestoreTokens(t *testing.T) {
 		})
 	}
 }
+
+func TestSessionRestoreMultiProjectScopingAndCorruptIsolation(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	baseNow := time.Date(2026, 12, 5, 10, 0, 0, 0, time.UTC)
+
+	// Two distinct projects share the exact same exploration_id ("exp-shared").
+	hookA, err := store.UpsertCheckpoint(CheckpointInput{
+		ExplorationID: "exp-shared",
+		TargetURL:     "https://alpha.example",
+		SessionID:     "sess-alpha",
+		Now:           baseNow,
+	})
+	if err != nil {
+		t.Fatalf("UpsertCheckpoint alpha: %v", err)
+	}
+	hookB, err := store.UpsertCheckpoint(CheckpointInput{
+		ExplorationID: "exp-shared",
+		TargetURL:     "https://beta.example",
+		SessionID:     "sess-beta",
+		Now:           baseNow.Add(5 * time.Minute), // newer LastActivityUTC than alpha
+	})
+	if err != nil {
+		t.Fatalf("UpsertCheckpoint beta: %v", err)
+	}
+
+	// 1. Strict scoping: explicit target_url/project for gamma (no checkpoint) MUST NEVER fall through to alpha/beta.
+	if _, err := store.VerifyAndRestoreCheckpoint(RestoreInput{
+		ExplorationID: "exp-shared",
+		RestoreToken:  hookA.RestoreToken,
+		TargetURL:     "https://gamma.example",
+		Now:           baseNow.Add(10 * time.Minute),
+	}); !errors.Is(err, ErrExplorationNotFound) {
+		t.Fatalf("expected ErrExplorationNotFound for scoped gamma target, got %v", err)
+	}
+	if _, err := store.VerifyAndRestoreCheckpoint(RestoreInput{
+		ExplorationID: "exp-shared",
+		RestoreToken:  hookA.RestoreToken,
+		Project:       "gamma-only",
+		Now:           baseNow.Add(10 * time.Minute),
+	}); !errors.Is(err, ErrExplorationNotFound) {
+		t.Fatalf("expected ErrExplorationNotFound for scoped gamma project, got %v", err)
+	}
+	// Explicit beta scope with alpha's token must fail HMAC (not fall through to alpha).
+	if _, err := store.VerifyAndRestoreCheckpoint(RestoreInput{
+		ExplorationID: "exp-shared",
+		RestoreToken:  hookA.RestoreToken,
+		TargetURL:     "https://beta.example",
+		Now:           baseNow.Add(10 * time.Minute),
+	}); !errors.Is(err, ErrInvalidRestoreToken) {
+		t.Fatalf("expected ErrInvalidRestoreToken for beta scope with alpha token, got %v", err)
+	}
+
+	// 2. Unscoped restore after restart when ONLY beta is pre-cached in RAM and alpha lives on disk:
+	// alpha's valid token must still verify across RAM + disk candidates!
+	restarted, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("restarted NewStore: %v", err)
+	}
+	// Warm ONLY beta into restarted's RAM cache first.
+	resB, err := restarted.VerifyAndRestoreCheckpoint(RestoreInput{
+		ExplorationID: "exp-shared",
+		RestoreToken:  hookB.RestoreToken,
+		TargetURL:     "https://beta.example",
+		Now:           baseNow.Add(15 * time.Minute),
+	})
+	if err != nil || resB.TargetURL != "https://beta.example" {
+		t.Fatalf("beta scoped restore failed: res=%+v err=%v", resB, err)
+	}
+	// Now restore alpha UNSCOPED (beta is already in RAM and newer; disk scan must still find alpha).
+	resA, err := restarted.VerifyAndRestoreCheckpoint(RestoreInput{
+		ExplorationID: "exp-shared",
+		RestoreToken:  hookA.RestoreToken,
+		Now:           baseNow.Add(16 * time.Minute),
+	})
+	if err != nil || resA.TargetURL != "https://alpha.example" || resA.ResumedFromSessionID != "sess-alpha" {
+		t.Fatalf("alpha unscoped restore across RAM+disk failed: res=%+v err=%v", resA, err)
+	}
+
+	// 3. Corrupt checkpoint JSON in an unrelated project ("corrupt-proj") must NOT DoS unscoped restore of alpha/beta.
+	corruptDir := filepath.Join(dir, "aaa-corrupt-proj", checkpointsDirName)
+	if err := os.MkdirAll(corruptDir, 0o700); err != nil {
+		t.Fatalf("mkdir corruptDir: %v", err)
+	}
+	corruptFile := filepath.Join(corruptDir, checkpointFileName("exp-shared"))
+	if err := os.WriteFile(corruptFile, []byte("{not-valid-json"), 0o600); err != nil {
+		t.Fatalf("write corrupt checkpoint: %v", err)
+	}
+	restarted2, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("restarted2 NewStore: %v", err)
+	}
+	resA2, err := restarted2.VerifyAndRestoreCheckpoint(RestoreInput{
+		ExplorationID: "exp-shared",
+		RestoreToken:  hookA.RestoreToken,
+		Now:           baseNow.Add(20 * time.Minute),
+	})
+	if err != nil || resA2.TargetURL != "https://alpha.example" {
+		t.Fatalf("unscoped restore should isolate unrelated corrupt checkpoint: res=%+v err=%v", resA2, err)
+	}
+}

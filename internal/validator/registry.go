@@ -3,6 +3,7 @@ package validator
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"strings"
 	"sync"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
@@ -34,9 +35,17 @@ func (r *Registry) Create(plan planner.SwarmPlan) *Session {
 
 // CreateRestored allocates a new Session pre-hydrated from a saved exploration checkpoint.
 func (r *Registry) CreateRestored(plan planner.SwarmPlan, st SessionRestoreState) *Session {
-	id := generateSessionID()
-	sess := NewRestoredSession(id, plan, st)
-	r.Put(id, sess)
+	return r.CreateRestoredWithID(NewSessionID(), plan, st)
+}
+
+// CreateRestoredWithID registers a pre-hydrated Session under a pre-allocated session ID.
+func (r *Registry) CreateRestoredWithID(id string, plan planner.SwarmPlan, st SessionRestoreState) *Session {
+	cleanID := strings.TrimSpace(id)
+	if cleanID == "" {
+		cleanID = NewSessionID()
+	}
+	sess := NewRestoredSession(cleanID, plan, st)
+	r.Put(cleanID, sess)
 	return sess
 }
 
@@ -98,6 +107,11 @@ func (r *Registry) Snapshots(limit int) []SessionSnapshot {
 		out = append(out, sess.Snapshot())
 	}
 	return out
+}
+
+// NewSessionID generates a unique random guard session identifier.
+func NewSessionID() string {
+	return generateSessionID()
 }
 
 func generateSessionID() string {

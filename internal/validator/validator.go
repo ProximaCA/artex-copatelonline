@@ -1230,14 +1230,16 @@ type BranchRestoreState struct {
 
 // SessionRestoreState captures portable guard session spend, plan, and branch state for warm restarts.
 type SessionRestoreState struct {
-	SessionID     string
-	TargetURL     string
-	ProjectSlug   string
-	ExplorationID string
-	Plan          planner.SwarmPlan
-	Wave1Spent    float64
-	Wave2Spent    float64
-	Branches      map[string]BranchRestoreState
+	SessionID          string
+	TargetURL          string
+	ProjectSlug        string
+	ExplorationID      string
+	Plan               planner.SwarmPlan
+	InitialWave1CapUSD float64
+	InitialWave1Share  float64
+	Wave1Spent         float64
+	Wave2Spent         float64
+	Branches           map[string]BranchRestoreState
 }
 
 // ExportRestoreState returns a thread-safe deep copy of the session state suitable for checkpoint persistence.
@@ -1261,14 +1263,16 @@ func (s *Session) ExportRestoreState() SessionRestoreState {
 		}
 	}
 	return SessionRestoreState{
-		SessionID:     s.ID,
-		TargetURL:     s.TargetURL,
-		ProjectSlug:   s.ProjectSlug,
-		ExplorationID: s.ExplorationID,
-		Plan:          planCopy,
-		Wave1Spent:    s.Wave1Spent,
-		Wave2Spent:    s.Wave2Spent,
-		Branches:      branches,
+		SessionID:          s.ID,
+		TargetURL:          s.TargetURL,
+		ProjectSlug:        s.ProjectSlug,
+		ExplorationID:      s.ExplorationID,
+		Plan:               planCopy,
+		InitialWave1CapUSD: s.initialWave1Cap,
+		InitialWave1Share:  s.initialWave1Share,
+		Wave1Spent:         s.Wave1Spent,
+		Wave2Spent:         s.Wave2Spent,
+		Branches:           branches,
 	}
 }
 
@@ -1285,24 +1289,63 @@ func (s *Session) applyRestoreState(st SessionRestoreState) {
 	s.TargetURL = strings.TrimSpace(st.TargetURL)
 	s.ProjectSlug = strings.TrimSpace(st.ProjectSlug)
 	s.ExplorationID = strings.TrimSpace(st.ExplorationID)
+	if isFiniteNonNegative(st.InitialWave1CapUSD) && st.InitialWave1CapUSD > 0 {
+		capUSD := roundMicro(st.InitialWave1CapUSD)
+		if s.Plan.TotalBudgetUSD > 0 && capUSD > s.Plan.TotalBudgetUSD {
+			capUSD = roundMicro(s.Plan.TotalBudgetUSD)
+		}
+		s.initialWave1Cap = capUSD
+		if isFiniteNonNegative(st.InitialWave1Share) && st.InitialWave1Share > 0 && st.InitialWave1Share <= 1.0 {
+			s.initialWave1Share = st.InitialWave1Share
+		} else if s.Plan.TotalBudgetUSD > 0 {
+			s.initialWave1Share = math.Round((capUSD/s.Plan.TotalBudgetUSD)*10000.0) / 10000.0
+		}
+	}
 	if !math.IsNaN(st.Wave1Spent) && !math.IsInf(st.Wave1Spent, 0) && st.Wave1Spent > 0 {
 		s.Wave1Spent = roundMicro(st.Wave1Spent)
 	}
 	if !math.IsNaN(st.Wave2Spent) && !math.IsInf(st.Wave2Spent, 0) && st.Wave2Spent > 0 {
 		s.Wave2Spent = roundMicro(st.Wave2Spent)
 	}
-	for k, b := range st.Branches {
-		cleanKey := strings.TrimSpace(k)
+	keys := make([]string, 0, len(st.Branches))
+	for k := range st.Branches {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, k := range keys {
+		if len(s.Branches) >= maxTrackedBranches {
+			break
+		}
+		cleanKey := truncateUTF8(k, maxBranchKeyBytes)
 		if cleanKey == "" {
 			continue
 		}
-		s.Branches[cleanKey] = &branchState{
+		b := st.Branches[k]
+		hyps := slices.Clone(b.Hypotheses)
+		if len(hyps) > maxBranchNotes {
+			hyps = hyps[len(hyps)-maxBranchNotes:]
+		}
+		bs := &branchState{
 			turns:      max(0, b.Turns),
 			tokens:     max(int64(0), b.Tokens),
 			stalled:    max(0, b.Stalled),
 			tripped:    b.Tripped,
-			hypotheses: slices.Clone(b.Hypotheses),
+			hypotheses: hyps,
 		}
+		if bs.tripped {
+			ticket := HITLTicket{
+				SessionID:  s.ID,
+				BranchKey:  cleanKey,
+				Reason:     "m3_circuit_breaker_tripped",
+				TurnsUsed:  bs.turns,
+				TokensUsed: bs.tokens,
+				Hypotheses: slices.Clone(bs.hypotheses),
+			}
+			storedTicket := cloneHITLTicket(ticket)
+			bs.ticket = &storedTicket
+			s.Escalations = append(s.Escalations, cloneHITLTicket(ticket))
+		}
+		s.Branches[cleanKey] = bs
 	}
 }
 

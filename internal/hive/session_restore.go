@@ -71,11 +71,13 @@ type SavedBranchState struct {
 
 // SavedSessionState persists Wave-1/Wave-2 spend, SwarmPlan, and M3 branch telemetry for warm session restoration.
 type SavedSessionState struct {
-	SessionID     string                      `json:"session_id,omitempty"`
-	Plan          planner.SwarmPlan           `json:"plan"`
-	Wave1SpentUSD float64                     `json:"wave1_spent_usd,omitempty"`
-	Wave2SpentUSD float64                     `json:"wave2_spent_usd,omitempty"`
-	Branches      map[string]SavedBranchState `json:"branches,omitempty"`
+	SessionID          string                      `json:"session_id,omitempty"`
+	Plan               planner.SwarmPlan           `json:"plan"`
+	InitialWave1CapUSD float64                     `json:"initial_wave1_cap_usd,omitempty"`
+	InitialWave1Share  float64                     `json:"initial_wave1_share,omitempty"`
+	Wave1SpentUSD      float64                     `json:"wave1_spent_usd,omitempty"`
+	Wave2SpentUSD      float64                     `json:"wave2_spent_usd,omitempty"`
+	Branches           map[string]SavedBranchState `json:"branches,omitempty"`
 }
 
 // ExplorationCheckpoint stores persisted lineage and resumption metadata for one exploration_id.
@@ -413,6 +415,9 @@ func (s *Store) VerifyAndRestoreCheckpoint(in RestoreInput) (RestoreResult, erro
 	updated.LastActivityUTC = nowUTC
 	if sid := sanitizeLessonIdentifier(in.NewSessionID, 64); sid != "" {
 		updated.LastSessionID = sid
+		if updated.SessionState != nil {
+			updated.SessionState.SessionID = sid
+		}
 	}
 	if cleanTarget := sanitizeBoardTargetURL(in.TargetURL); cleanTarget != "" && updated.TargetURL == "" {
 		updated.TargetURL = cleanTarget
@@ -458,6 +463,52 @@ func (s *Store) VerifyAndRestoreCheckpoint(in RestoreInput) (RestoreResult, erro
 		Brief:                brief,
 		Savings:              savings,
 	}, nil
+}
+
+// PersistRestoredSessionState atomically updates the saved SessionState of a restored checkpoint
+// only if LastSessionID still matches expectedSessionID, preventing concurrent restores from overwriting newer iterations.
+func (s *Store) PersistRestoredSessionState(projectSlug, explorationID, expectedSessionID string, state SavedSessionState) error {
+	if s == nil {
+		return errors.New("hive store is not configured")
+	}
+	slug := SlugifyTarget("", projectSlug)
+	expID := sanitizeExplorationID(explorationID)
+	if slug == "" || expID == "" {
+		return nil
+	}
+	expected := sanitizeLessonIdentifier(expectedSessionID, 64)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	existing, err := s.loadCheckpointReadOnlyLocked(slug, expID)
+	if err != nil {
+		return err
+	}
+	if existing == nil {
+		return nil
+	}
+	if expected != "" && existing.LastSessionID != expected {
+		// Another concurrent restore already advanced this checkpoint; do not clobber newer state.
+		return nil
+	}
+
+	prevCopy := cloneCheckpoint(*existing)
+	updated := cloneCheckpoint(*existing)
+	cleaned := sanitizeSavedSessionState(state)
+	if existing.LastSessionID != "" {
+		cleaned.SessionID = existing.LastSessionID
+	}
+	updated.SessionState = &cleaned
+
+	cacheKey := checkpointCacheKey(updated.ProjectSlug, updated.ExplorationID)
+	s.cacheCheckpointLocked(cacheKey, &updated)
+	if err := s.persistCheckpointLocked(&updated); err != nil {
+		s.checkpoints[cacheKey] = &prevCopy
+		s.lastPersistErr = err
+		return err
+	}
+	return nil
 }
 
 func (s *Store) buildWarmContextReadOnlyLocked(cp *ExplorationCheckpoint, workers int, now time.Time) (WarmContext, ProjectBrief, ContextSavingsEstimate) {
@@ -1086,6 +1137,11 @@ func sanitizeSavedSessionState(src SavedSessionState) SavedSessionState {
 	st.Wave1SpentUSD = roundMicroUSD(clampFiniteRange(st.Wave1SpentUSD, 0, maxSavedBudgetUSD))
 	st.Wave2SpentUSD = roundMicroUSD(clampFiniteRange(st.Wave2SpentUSD, 0, maxSavedBudgetUSD))
 	st.Plan = sanitizeSavedPlan(st.Plan)
+	st.InitialWave1CapUSD = roundMicroUSD(clampFiniteRange(st.InitialWave1CapUSD, 0, maxSavedBudgetUSD))
+	if st.Plan.TotalBudgetUSD > 0 && st.InitialWave1CapUSD > st.Plan.TotalBudgetUSD {
+		st.InitialWave1CapUSD = roundMicroUSD(st.Plan.TotalBudgetUSD)
+	}
+	st.InitialWave1Share = clampFiniteRange(st.InitialWave1Share, 0, 1.0)
 	if len(st.Branches) > 0 {
 		cleanBranches := make(map[string]SavedBranchState, min(len(st.Branches), maxCheckpointBranches))
 		keys := make([]string, 0, len(st.Branches))

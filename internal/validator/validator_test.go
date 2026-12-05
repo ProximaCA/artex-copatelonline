@@ -583,3 +583,54 @@ func TestEvaluateBOLAUnderscoreKeysGraphQLErrorsAndFirstPartyCORS(t *testing.T) 
 		t.Fatalf("expected cross-tenant github.io CORS reflection accepted")
 	}
 }
+
+func TestRestoredSessionPreservesInitialWaveCapsAndTrippedEscalations(t *testing.T) {
+	plan := planner.Compute(planner.PlanRequest{
+		BudgetMode:   "usd",
+		BudgetUSD:    50.0,
+		MaxWorkers:   8,
+		EnableChains: true,
+		EarlyStopEV:  true,
+	}, nil)
+	orig := NewSession("sess-orig", plan)
+	origCap := plan.Wave1CapUSD
+	origShare := plan.Wave1Share
+
+	// Rebalance Wave-1 down due to pending chains.
+	rebalanced := orig.RebalanceWaveCaps(2)
+	if rebalanced.Wave1CapUSD >= origCap {
+		t.Fatalf("expected RebalanceWaveCaps(2) to reduce Wave1CapUSD below %v, got %v", origCap, rebalanced.Wave1CapUSD)
+	}
+
+	// Trip an M3 branch circuit breaker (2 consecutive stalled turns).
+	_ = orig.Authorize(2, MethodLogicChain, TierCritical, "CHAIN-007", 0.50, 9000, 1200, false, "hop 1")
+	_ = orig.Authorize(2, MethodLogicChain, TierCritical, "CHAIN-007", 0.50, 9000, 1200, false, "hop 2")
+	trippedDec := orig.Authorize(2, MethodLogicChain, TierCritical, "CHAIN-007", 0.50, 9000, 1200, false, "hop 3")
+	if trippedDec.Allowed || trippedDec.Escalation == nil {
+		t.Fatalf("expected M3 circuit breaker to trip with escalation ticket, got %+v", trippedDec)
+	}
+
+	exported := orig.ExportRestoreState()
+	if exported.InitialWave1CapUSD != origCap || exported.InitialWave1Share != origShare {
+		t.Fatalf("exported initial caps mismatch: got cap=%v share=%v want cap=%v share=%v",
+			exported.InitialWave1CapUSD, exported.InitialWave1Share, origCap, origShare)
+	}
+
+	// Restore into a new Session and verify BOTH initial caps recovery AND tripped HITL ticket/Escalations!
+	restored := NewRestoredSession("sess-restored", exported.Plan, exported)
+	snap := restored.Snapshot()
+	if len(snap.Escalations) != 1 || snap.Escalations[0].BranchKey != "CHAIN-007" || snap.Escalations[0].SessionID != "sess-restored" {
+		t.Fatalf("expected restored Snapshot().Escalations to include CHAIN-007 ticket, got %+v", snap.Escalations)
+	}
+	rehit := restored.Authorize(2, MethodLogicChain, TierCritical, "CHAIN-007", 0.50, 9000, 1200, true, "retry")
+	if rehit.Allowed || rehit.Reason != "m3_circuit_breaker_tripped" || rehit.Escalation == nil || rehit.Escalation.BranchKey != "CHAIN-007" {
+		t.Fatalf("expected tripped branch on restored session to return non-nil Escalation ticket, got %+v", rehit)
+	}
+
+	// Resetting pending chains to 0 must recover the ORIGINAL Wave-1 cap & share (not the reduced cap).
+	recovered := restored.RebalanceWaveCaps(0)
+	if recovered.Wave1CapUSD != origCap || recovered.Wave1Share != origShare {
+		t.Fatalf("expected RebalanceWaveCaps(0) to restore original Wave1CapUSD=%v share=%v, got cap=%v share=%v",
+			origCap, origShare, recovered.Wave1CapUSD, recovered.Wave1Share)
+	}
+}

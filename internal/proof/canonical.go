@@ -1,0 +1,549 @@
+// Package proof implements tamper-evident cryptographic ProofReceipts, RFC 6962 Merkle trees, and offline bundle verification.
+package proof
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"math/bits"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+const (
+	// ReceiptVersion identifies the canonical Copatel Proof Receipt v1 format.
+	ReceiptVersion = "cpr1"
+	// BundleSpecVersion identifies the offline-verifiable Copatel Proof Bundle envelope format.
+	BundleSpecVersion = "copatel-proof-bundle/1.0"
+	// DefaultRulesetVersion identifies the default deterministic validator ruleset bound into verdicts.
+	DefaultRulesetVersion = "copatel-validator/3.0"
+
+	// ChunkRequestLine labels the canonical HTTP request line evidence chunk.
+	ChunkRequestLine = "request_line"
+	// ChunkHeaders labels the normalized request and response headers evidence chunk.
+	ChunkHeaders = "headers"
+	// ChunkStatusMeta labels the non-sensitive HTTP status and classification metadata chunk.
+	ChunkStatusMeta = "status_meta"
+	// ChunkBodyDiff labels the response body and differential baseline digest evidence chunk.
+	ChunkBodyDiff = "body_diff"
+
+	dstGenesis = "cpr1:genesis:\x00"
+	dstReq     = "cpr1:req:\x00"
+	dstResp    = "cpr1:resp:\x00"
+	dstBase    = "cpr1:base:\x00"
+	dstVerdict = "cpr1:verdict:\x00"
+	dstReceipt = "cpr1:receipt:\x00"
+	dstWitness = "cpr1:witness:\x00"
+	dstSign    = "cpr1:sig:\x00"
+
+	merkleLeafPrefix = byte(0x00)
+	merkleNodePrefix = byte(0x01)
+	witnessSaltBytes = 32
+)
+
+// ErrCanonicalJSON indicates a value could not be serialized into deterministic canonical JSON.
+var ErrCanonicalJSON = errors.New("canonical JSON serialization failed")
+
+// BaselineInput carries the optional control HTTP response used for differential proof verification.
+type BaselineInput struct {
+	StatusCode   int    `json:"status_code"`
+	ResponseBody string `json:"response_body"`
+	PrincipalID  string `json:"principal_id,omitempty"`
+}
+
+// EvidenceInput captures the raw HTTP request, response, and optional baseline bound into a ProofReceipt.
+type EvidenceInput struct {
+	TargetURL       string            `json:"target_url"`
+	Layer           string            `json:"layer"`
+	Method          string            `json:"method"`
+	HTTPMethod      string            `json:"http_method"`
+	StatusCode      int               `json:"status_code"`
+	RequestRaw      string            `json:"request_raw"`
+	ResponseBody    string            `json:"response_body"`
+	ResponseHeaders map[string]string `json:"response_headers,omitempty"`
+	Baseline        *BaselineInput    `json:"baseline,omitempty"`
+}
+
+// VerdictInput captures the deterministic validator decision cryptographically bound to a ProofReceipt.
+type VerdictInput struct {
+	Accepted              bool     `json:"accepted"`
+	Reason                string   `json:"reason,omitempty"`
+	ResolvedAssetTier     string   `json:"resolved_asset_tier"`
+	CriticalityConfidence string   `json:"criticality_confidence,omitempty"`
+	CalibratedLossUSD     float64  `json:"calibrated_loss_usd"`
+	ExpectedValueUSD      float64  `json:"expected_value_usd"`
+	GoodhartRatio         float64  `json:"goodhart_ratio"`
+	SignalsMatched        []string `json:"signals_matched,omitempty"`
+}
+
+// EvidenceChunk represents one semantic leaf of a receipt's 4-chunk RFC 6962 evidence Merkle tree.
+type EvidenceChunk struct {
+	Label      string   `json:"label"`
+	Content    string   `json:"content,omitempty"`
+	SaltHex    string   `json:"salt_hex,omitempty"`
+	LeafHash   string   `json:"leaf_hash"`
+	Redacted   bool     `json:"redacted,omitempty"`
+	MerklePath []string `json:"merkle_path,omitempty"`
+}
+
+// canonicalChunkOrder defines the fixed 4-leaf semantic split order for every receipt.
+var canonicalChunkOrder = [4]string{
+	ChunkRequestLine,
+	ChunkHeaders,
+	ChunkStatusMeta,
+	ChunkBodyDiff,
+}
+
+// appendUint64BE appends an 8-byte big-endian unsigned integer.
+func appendUint64BE(dst []byte, v uint64) []byte {
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], v)
+	return append(dst, buf[:]...)
+}
+
+// sha256Tagged hashes a null-terminated domain separation tag followed by injective length-prefixed parts.
+func sha256Tagged(dst string, parts ...[]byte) [32]byte {
+	h := sha256.New()
+	_, _ = h.Write([]byte(dst))
+	var lenBuf [8]byte
+	for _, p := range parts {
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(p)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write(p)
+	}
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+// GenesisHash computes the deterministic domain-separated chain genesis root for a project exploration.
+func GenesisHash(projectSlug, explorationID string) string {
+	digest := sha256Tagged(dstGenesis, []byte(strings.TrimSpace(projectSlug)), []byte(strings.TrimSpace(explorationID)))
+	return hex.EncodeToString(digest[:])
+}
+
+// CanonicalJSON serializes any JSON-compatible value into RFC 8785-style deterministic compact UTF-8 JSON.
+func CanonicalJSON(v any) ([]byte, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil, fmt.Errorf("%w: marshal value", ErrCanonicalJSON)
+	}
+	return CanonicalizeJSONBytes(raw)
+}
+
+// CanonicalizeJSONBytes normalizes raw JSON bytes into lexicographically key-sorted compact UTF-8 JSON.
+func CanonicalizeJSONBytes(raw []byte) ([]byte, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var val any
+	if err := dec.Decode(&val); err != nil {
+		return nil, fmt.Errorf("%w: decode json", ErrCanonicalJSON)
+	}
+	var extra any
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("%w: trailing json token", ErrCanonicalJSON)
+	}
+	var out bytes.Buffer
+	if err := writeCanonicalValue(&out, val); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
+func writeCanonicalValue(buf *bytes.Buffer, v any) error {
+	switch x := v.(type) {
+	case nil:
+		buf.WriteString("null")
+		return nil
+	case bool:
+		if x {
+			buf.WriteString("true")
+		} else {
+			buf.WriteString("false")
+		}
+		return nil
+	case json.Number:
+		return writeCanonicalNumber(buf, x.String())
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return fmt.Errorf("%w: non-finite float", ErrCanonicalJSON)
+		}
+		if x == 0 {
+			buf.WriteByte('0')
+			return nil
+		}
+		buf.WriteString(strconv.FormatFloat(x, 'g', -1, 64))
+		return nil
+	case string:
+		return writeCanonicalString(buf, x)
+	case []any:
+		buf.WriteByte('[')
+		for i, elem := range x {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			if err := writeCanonicalValue(buf, elem); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte(']')
+		return nil
+	case map[string]any:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		buf.WriteByte('{')
+		for i, k := range keys {
+			if i > 0 {
+				buf.WriteByte(',')
+			}
+			if err := writeCanonicalString(buf, k); err != nil {
+				return err
+			}
+			buf.WriteByte(':')
+			if err := writeCanonicalValue(buf, x[k]); err != nil {
+				return err
+			}
+		}
+		buf.WriteByte('}')
+		return nil
+	default:
+		return fmt.Errorf("%w: unsupported json node", ErrCanonicalJSON)
+	}
+}
+
+func writeCanonicalNumber(buf *bytes.Buffer, raw string) error {
+	f, err := strconv.ParseFloat(raw, 64)
+	if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+		return fmt.Errorf("%w: invalid number", ErrCanonicalJSON)
+	}
+	if f == 0 {
+		buf.WriteByte('0')
+		return nil
+	}
+	if i, ierr := strconv.ParseInt(raw, 10, 64); ierr == nil && strconv.FormatInt(i, 10) == raw {
+		buf.WriteString(raw)
+		return nil
+	}
+	if u, uerr := strconv.ParseUint(raw, 10, 64); uerr == nil && strconv.FormatUint(u, 10) == raw {
+		buf.WriteString(raw)
+		return nil
+	}
+	buf.WriteString(strconv.FormatFloat(f, 'g', -1, 64))
+	return nil
+}
+
+func writeCanonicalString(buf *bytes.Buffer, s string) error {
+	var tmp bytes.Buffer
+	enc := json.NewEncoder(&tmp)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(s); err != nil {
+		return fmt.Errorf("%w: encode string", ErrCanonicalJSON)
+	}
+	b := tmp.Bytes()
+	if len(b) > 0 && b[len(b)-1] == '\n' {
+		b = b[:len(b)-1]
+	}
+	buf.Write(b)
+	return nil
+}
+
+// MerkleLeafHash computes the RFC 6962 domain-separated leaf hash SHA256(0x00 || data).
+func MerkleLeafHash(data []byte) [32]byte {
+	h := sha256.New()
+	_, _ = h.Write([]byte{merkleLeafPrefix})
+	_, _ = h.Write(data)
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+// MerkleNodeHash computes the RFC 6962 domain-separated interior node hash SHA256(0x01 || left || right).
+func MerkleNodeHash(left, right [32]byte) [32]byte {
+	h := sha256.New()
+	_, _ = h.Write([]byte{merkleNodePrefix})
+	_, _ = h.Write(left[:])
+	_, _ = h.Write(right[:])
+	var out [32]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+// ComputeMerkleRoot computes the exact RFC 6962 binary Merkle tree hash over pre-hashed leaf digests.
+func ComputeMerkleRoot(leafHashes [][32]byte) [32]byte {
+	n := len(leafHashes)
+	if n == 0 {
+		return sha256.Sum256(nil)
+	}
+	if n == 1 {
+		return leafHashes[0]
+	}
+	k := largestPowerOfTwoLessThan(n)
+	left := ComputeMerkleRoot(leafHashes[:k])
+	right := ComputeMerkleRoot(leafHashes[k:])
+	return MerkleNodeHash(left, right)
+}
+
+type merklePeak struct {
+	height uint8
+	hash   [32]byte
+}
+
+// merkleAccumulator maintains RFC 6962 subtree peaks for O(log n) incremental root computation.
+type merkleAccumulator struct {
+	peaks []merklePeak
+}
+
+func (m *merkleAccumulator) push(leafHash [32]byte) [32]byte {
+	cur := merklePeak{height: 0, hash: leafHash}
+	for len(m.peaks) > 0 && m.peaks[len(m.peaks)-1].height == cur.height {
+		left := m.peaks[len(m.peaks)-1].hash
+		m.peaks = m.peaks[:len(m.peaks)-1]
+		cur = merklePeak{height: cur.height + 1, hash: MerkleNodeHash(left, cur.hash)}
+	}
+	m.peaks = append(m.peaks, cur)
+	return m.root()
+}
+
+func (m *merkleAccumulator) root() [32]byte {
+	if len(m.peaks) == 0 {
+		return sha256.Sum256(nil)
+	}
+	acc := m.peaks[len(m.peaks)-1].hash
+	for i := len(m.peaks) - 2; i >= 0; i-- {
+		acc = MerkleNodeHash(m.peaks[i].hash, acc)
+	}
+	return acc
+}
+
+func (m *merkleAccumulator) clone() merkleAccumulator {
+	if len(m.peaks) == 0 {
+		return merkleAccumulator{}
+	}
+	cp := make([]merklePeak, len(m.peaks))
+	copy(cp, m.peaks)
+	return merkleAccumulator{peaks: cp}
+}
+
+// ComputeMerkleAuditPath computes the RFC 6962 inclusion proof path for leaf index in leafHashes.
+func ComputeMerkleAuditPath(leafHashes [][32]byte, index int) ([][32]byte, error) {
+	n := len(leafHashes)
+	if index < 0 || index >= n {
+		return nil, errors.New("merkle leaf index out of bounds")
+	}
+	if n == 1 {
+		return nil, nil
+	}
+	k := largestPowerOfTwoLessThan(n)
+	if index < k {
+		path, err := ComputeMerkleAuditPath(leafHashes[:k], index)
+		if err != nil {
+			return nil, err
+		}
+		return append(path, ComputeMerkleRoot(leafHashes[k:])), nil
+	}
+	path, err := ComputeMerkleAuditPath(leafHashes[k:], index-k)
+	if err != nil {
+		return nil, err
+	}
+	return append(path, ComputeMerkleRoot(leafHashes[:k])), nil
+}
+
+// VerifyMerkleAuditPath verifies an RFC 6962 inclusion proof for a single leaf against expectedRoot.
+func VerifyMerkleAuditPath(leafHash [32]byte, index, total int, path [][32]byte, expectedRoot [32]byte) bool {
+	if total <= 0 || index < 0 || index >= total {
+		return false
+	}
+	computed, consumed, ok := foldAuditPath(leafHash, index, total, path)
+	if !ok || consumed != len(path) {
+		return false
+	}
+	return computed == expectedRoot
+}
+
+func foldAuditPath(leafHash [32]byte, index, total int, path [][32]byte) ([32]byte, int, bool) {
+	if total == 1 {
+		return leafHash, 0, true
+	}
+	k := largestPowerOfTwoLessThan(total)
+	if index < k {
+		sub, used, ok := foldAuditPath(leafHash, index, k, path)
+		if !ok || used >= len(path) {
+			return [32]byte{}, 0, false
+		}
+		return MerkleNodeHash(sub, path[used]), used + 1, true
+	}
+	sub, used, ok := foldAuditPath(leafHash, index-k, total-k, path)
+	if !ok || used >= len(path) {
+		return [32]byte{}, 0, false
+	}
+	return MerkleNodeHash(path[used], sub), used + 1, true
+}
+
+func largestPowerOfTwoLessThan(n int) int {
+	if n <= 1 {
+		return 0
+	}
+	return 1 << (bits.Len(uint(n-1)) - 1)
+}
+
+func normalizeLineEndings(s string) string {
+	s = strings.ReplaceAll(s, "\r\n", "\n")
+	return strings.ReplaceAll(s, "\r", "\n")
+}
+
+func parseRequestParts(raw string) (string, map[string]string) {
+	norm := normalizeLineEndings(raw)
+	head := norm
+	if idx := strings.Index(norm, "\n\n"); idx >= 0 {
+		head = norm[:idx]
+	}
+	lines := strings.Split(head, "\n")
+	reqLine := ""
+	headers := make(map[string]string)
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if i == 0 {
+			reqLine = trimmed
+			continue
+		}
+		if trimmed == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(trimmed, ":")
+		if !ok {
+			continue
+		}
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if lk != "" {
+			headers[lk] = strings.TrimSpace(v)
+		}
+	}
+	return reqLine, headers
+}
+
+func normalizeHeaders(in map[string]string) map[string]string {
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		lk := strings.ToLower(strings.TrimSpace(k))
+		if lk != "" {
+			out[lk] = strings.TrimSpace(v)
+		}
+	}
+	return out
+}
+
+func computeChunkLeafHash(label string, salt []byte, content string) [32]byte {
+	witness := sha256Tagged(dstWitness, []byte(label), salt, []byte(content))
+	return MerkleLeafHash(witness[:])
+}
+
+// SplitEvidenceChunks splits an HTTP evidence bundle into 4 salted RFC 6962 semantic chunks and returns their Merkle root.
+func SplitEvidenceChunks(ev EvidenceInput, verdict VerdictInput) ([]EvidenceChunk, [32]byte, error) {
+	reqLine, reqHeaders := parseRequestParts(ev.RequestRaw)
+	respHeaders := normalizeHeaders(ev.ResponseHeaders)
+
+	reqLineBytes, err := CanonicalJSON(map[string]any{
+		"http_method":  strings.ToUpper(strings.TrimSpace(ev.HTTPMethod)),
+		"request_line": reqLine,
+		"target_url":   strings.TrimSpace(ev.TargetURL),
+	})
+	if err != nil {
+		return nil, [32]byte{}, err
+	}
+
+	headersBytes, err := CanonicalJSON(map[string]any{
+		"request_headers":  reqHeaders,
+		"response_headers": respHeaders,
+	})
+	if err != nil {
+		return nil, [32]byte{}, err
+	}
+
+	signals := append([]string(nil), verdict.SignalsMatched...)
+	sort.Strings(signals)
+	basePresent := ev.Baseline != nil
+	baseStatus := 0
+	if ev.Baseline != nil {
+		baseStatus = ev.Baseline.StatusCode
+	}
+	statusMetaBytes, err := CanonicalJSON(map[string]any{
+		"baseline_present":     basePresent,
+		"baseline_status_code": baseStatus,
+		"layer":                strings.TrimSpace(ev.Layer),
+		"method":               strings.TrimSpace(ev.Method),
+		"signals_matched":      signals,
+		"status_code":          ev.StatusCode,
+	})
+	if err != nil {
+		return nil, [32]byte{}, err
+	}
+
+	baseBodyHash := ""
+	basePrincipalHash := ""
+	if ev.Baseline != nil {
+		bSum := sha256.Sum256([]byte(normalizeLineEndings(ev.Baseline.ResponseBody)))
+		baseBodyHash = hex.EncodeToString(bSum[:])
+		if p := strings.TrimSpace(ev.Baseline.PrincipalID); p != "" {
+			pSum := sha256.Sum256([]byte(p))
+			basePrincipalHash = hex.EncodeToString(pSum[:])
+		}
+	}
+	bodyDiffBytes, err := CanonicalJSON(map[string]any{
+		"baseline_body_sha256":    baseBodyHash,
+		"baseline_principal_hash": basePrincipalHash,
+		"response_body":           normalizeLineEndings(ev.ResponseBody),
+	})
+	if err != nil {
+		return nil, [32]byte{}, err
+	}
+
+	contents := [4]string{
+		string(reqLineBytes),
+		string(headersBytes),
+		string(statusMetaBytes),
+		string(bodyDiffBytes),
+	}
+
+	chunks := make([]EvidenceChunk, 4)
+	leafHashes := make([][32]byte, 4)
+	for i, label := range canonicalChunkOrder {
+		var salt [witnessSaltBytes]byte
+		if _, rerr := rand.Read(salt[:]); rerr != nil {
+			return nil, [32]byte{}, errors.New("entropy read failed")
+		}
+		leaf := computeChunkLeafHash(label, salt[:], contents[i])
+		leafHashes[i] = leaf
+		chunks[i] = EvidenceChunk{
+			Label:    label,
+			Content:  contents[i],
+			SaltHex:  hex.EncodeToString(salt[:]),
+			LeafHash: hex.EncodeToString(leaf[:]),
+		}
+	}
+
+	root := ComputeMerkleRoot(leafHashes)
+	for i := range chunks {
+		path, perr := ComputeMerkleAuditPath(leafHashes, i)
+		if perr != nil {
+			return nil, [32]byte{}, perr
+		}
+		hexPath := make([]string, len(path))
+		for j, node := range path {
+			hexPath[j] = hex.EncodeToString(node[:])
+		}
+		chunks[i].MerklePath = hexPath
+	}
+
+	return chunks, root, nil
+}

@@ -1,6 +1,8 @@
 package hive
 
 import (
+	"errors"
+	"fmt"
 	"math"
 	"net/url"
 	"slices"
@@ -10,6 +12,259 @@ import (
 
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
 )
+
+// ProjectBrief is a compact onboarding summary attached automatically to copatel_session_start responses.
+type ProjectBrief struct {
+	ProjectSlug        string        `json:"project_slug"`
+	TaskMode           string        `json:"task_mode,omitempty"`
+	ProjectDir         string        `json:"-"`
+	Stats              ProjectStats  `json:"stats"`
+	BoardSummary       *BoardStats   `json:"board_summary,omitempty"`
+	KnownRoutes        []string      `json:"known_routes,omitempty"`
+	TopUnclaimedTasks  []string      `json:"top_unclaimed_tasks,omitempty"`
+	TopPendingChains   []string      `json:"top_pending_chains,omitempty"`
+	TopPendingLeads    []string      `json:"top_pending_leads,omitempty"`
+	LatestConsensus    string        `json:"latest_consensus,omitempty"`
+	RecommendedActions []string      `json:"recommended_actions,omitempty"`
+	GlobalCheatsheet   []string      `json:"global_cheatsheet,omitempty"`
+	ColonyRoster       []RoleSummary `json:"colony_roster,omitempty"`
+}
+
+// RoleSummary condenses how many worker slots are assigned to each colony caste.
+type RoleSummary struct {
+	Role  string `json:"role"`
+	Count int    `json:"count"`
+}
+
+// SessionBudgetState supplies optional runtime Wave-1/Wave-2 spend context to EvaluateFinishGate.
+type SessionBudgetState struct {
+	Attached       bool
+	TotalBudgetUSD float64
+	RemainingUSD   float64
+	Wave2SpentUSD  float64
+	EnableChains   bool
+}
+
+// FinishVerdict reports whether an agent or swarm is allowed to conclude or must continue investigating open signals.
+type FinishVerdict struct {
+	CanStop         bool         `json:"can_stop"`
+	ProjectSlug     string       `json:"project_slug"`
+	Reason          string       `json:"reason"`
+	BlockingReasons []string     `json:"blocking_reasons,omitempty"`
+	NextDirectives  []string     `json:"next_directives,omitempty"`
+	Stats           ProjectStats `json:"stats"`
+}
+
+// BriefForLaunch loads existing project memory (if any) and returns a compact onboarding brief for newly spawned agents.
+func (s *Store) BriefForLaunch(targetURL, explicitProject string, workerCount int) ProjectBrief {
+	return s.BriefForLaunchWithMode(targetURL, explicitProject, workerCount, "")
+}
+
+// BriefForLaunchWithMode loads existing project memory (if any) and returns a mode-aware onboarding brief for newly spawned agents.
+func (s *Store) BriefForLaunchWithMode(targetURL, explicitProject string, workerCount int, taskMode string) ProjectBrief {
+	return s.BriefForSession(targetURL, explicitProject, workerCount, taskMode, "")
+}
+
+// BriefForSession loads existing project memory (if any) and resolves TaskMode from explicitTaskMode, persisted project state, or objective.
+func (s *Store) BriefForSession(targetURL, explicitProject string, workerCount int, explicitTaskMode, objective string) ProjectBrief {
+	pm, err := s.LoadExisting(targetURL, explicitProject)
+	var resolvedMode string
+	switch {
+	case strings.TrimSpace(explicitTaskMode) != "":
+		resolvedMode = InferTaskMode(explicitTaskMode, "")
+	case err == nil && (pm.TaskMode != "" || effectiveMode(&pm) == ModeImprove):
+		resolvedMode = effectiveMode(&pm)
+	default:
+		resolvedMode = InferTaskMode("", objective)
+	}
+	roster := AssignColonyRolesForMode(workerCount, resolvedMode)
+	cheatsheet := s.TopCheatsheetLines(5)
+	boardStats, unclaimedTasks := s.BoardBriefSnapshot(targetURL, explicitProject, 4)
+	if err != nil {
+		slug := SlugifyTarget(targetURL, explicitProject)
+		return ProjectBrief{
+			ProjectSlug:       slug,
+			TaskMode:          resolvedMode,
+			BoardSummary:      boardStats,
+			TopUnclaimedTasks: unclaimedTasks,
+			GlobalCheatsheet:  cheatsheet,
+			ColonyRoster:      SummarizeRoles(roster),
+		}
+	}
+	routes := pm.KnownRoutes
+	if len(routes) > 64 {
+		routes = routes[len(routes)-64:]
+	}
+	pmCopy := pm
+	if pmCopy.TaskMode == "" {
+		pmCopy.TaskMode = resolvedMode
+	}
+	brief := ProjectBrief{
+		ProjectSlug:       pm.ProjectSlug,
+		TaskMode:          resolvedMode,
+		ProjectDir:        pm.ProjectDir,
+		Stats:             pm.Stats,
+		BoardSummary:      boardStats,
+		KnownRoutes:       slices.Clone(routes),
+		TopUnclaimedTasks: unclaimedTasks,
+		GlobalCheatsheet:  cheatsheet,
+		ColonyRoster:      SummarizeRoles(roster),
+	}
+	for _, c := range sortedPendingChains(pm.Chains) {
+		if len(brief.TopPendingChains) < 3 {
+			brief.TopPendingChains = append(brief.TopPendingChains, fmt.Sprintf("%s: %s (%s)", c.ID, c.Title, strings.Join(c.SourceFindings, "+")))
+		}
+	}
+	for _, l := range sortedPendingLeads(pm.OpenLeads) {
+		if len(brief.TopPendingLeads) < 3 {
+			brief.TopPendingLeads = append(brief.TopPendingLeads, fmt.Sprintf("%s: %s", l.ID, l.SuggestedPath))
+		}
+	}
+	for i := len(pm.Brainstorms) - 1; i >= 0; i-- {
+		if pm.Brainstorms[i].Consensus != nil {
+			brief.LatestConsensus = pm.Brainstorms[i].Consensus.SharedHypothesis
+			break
+		}
+	}
+	brief.RecommendedActions = computeDirectives(&pmCopy)
+	return brief
+}
+
+// EvaluateFinishGate checks whether an agent/swarm may stop or must continue investigating unchained mediums and sibling leads.
+func (s *Store) EvaluateFinishGate(targetURL, explicitProject string, budget SessionBudgetState) (FinishVerdict, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	pm, err := s.loadExistingLocked(targetURL, explicitProject)
+	if errors.Is(err, ErrProjectNotFound) {
+		empty := ProjectMemory{ProjectSlug: SlugifyTarget(targetURL, explicitProject)}
+		pm = &empty
+	} else if err != nil {
+		return FinishVerdict{}, err
+	}
+	recomputeStats(pm)
+
+	verdict := FinishVerdict{
+		ProjectSlug: pm.ProjectSlug,
+		Stats:       pm.Stats,
+	}
+
+	hasBudget := true
+	if budget.Attached && budget.TotalBudgetUSD > 0 {
+		floor := math.Min(0.75, budget.TotalBudgetUSD*0.12)
+		ratio := budget.RemainingUSD / budget.TotalBudgetUSD
+		if budget.RemainingUSD <= floor || ratio <= 0.12 {
+			hasBudget = false
+		}
+	}
+
+	if !hasBudget {
+		verdict.CanStop = true
+		verdict.Reason = "budget_exhausted_clean_stop"
+		return verdict, nil
+	}
+
+	var reasons []string
+	if pm.Stats.PendingChains > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d synthesized medium/low->critical chain candidate(s) remain unverified", pm.Stats.PendingChains))
+	}
+	if pm.Stats.UnexpandedMediums > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d medium finding(s) have not been expanded into deeper chain or sibling checks", pm.Stats.UnexpandedMediums))
+	}
+	if pm.Stats.PendingLeads > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d sibling endpoint lead(s) derived from active routes remain unchecked", pm.Stats.PendingLeads))
+	}
+
+	totalSignals := pm.Stats.LowCount + pm.Stats.MediumCount + pm.Stats.HighCriticalCount
+	if pm.Stats.HighCriticalCount == 0 && totalSignals > 0 && totalSignals <= 3 && budget.Attached && budget.EnableChains && budget.TotalBudgetUSD >= 5.0 && budget.Wave2SpentUSD <= 0 {
+		reasons = append(reasons, "shallow surface stop blocked: only low/medium findings recorded while Wave-2 M3 chain reserve is untouched")
+	}
+
+	if len(reasons) > 0 {
+		verdict.CanStop = false
+		verdict.Reason = "premature_stop_blocked_open_signals"
+		verdict.BlockingReasons = reasons
+		verdict.NextDirectives = computeDirectives(pm)
+		return verdict, nil
+	}
+
+	verdict.CanStop = true
+	verdict.Reason = "all_synthesized_chains_and_leads_resolved"
+	return verdict, nil
+}
+
+func renderContextMarkdown(pm *ProjectMemory) string {
+	var b strings.Builder
+	_, _ = fmt.Fprintf(&b, "# Project Context: %s\n\n", sanitizeMarkdownInline(pm.ProjectSlug, 64))
+	if cleanTarget := sanitizeMarkdownCode(pm.TargetURL, 512); cleanTarget != "" {
+		_, _ = fmt.Fprintf(&b, "- **Target**: `%s`\n", cleanTarget)
+	}
+	_, _ = fmt.Fprintf(&b, "- **Updated**: `%s`\n", sanitizeMarkdownCode(pm.UpdatedUTC, 64))
+	_, _ = fmt.Fprintf(&b, "- **Signals**: `%d` low · `%d` medium (`%d` unexpanded) · `%d` high/critical · `%d` pending chains · `%d` sibling leads\n\n",
+		pm.Stats.LowCount, pm.Stats.MediumCount, pm.Stats.UnexpandedMediums, pm.Stats.HighCriticalCount, pm.Stats.PendingChains, pm.Stats.PendingLeads)
+
+	if len(pm.Chains) > 0 {
+		b.WriteString("## Synthesized Chain Candidates (Low/Medium -> Critical)\n")
+		for _, c := range pm.Chains {
+			_, _ = fmt.Fprintf(&b, "- **[%s] %s** (`%s`, sources: `%s`, score=`%.2f`): %s\n",
+				strings.ToUpper(sanitizeMarkdownInline(c.Status, 32)),
+				sanitizeMarkdownInline(c.ID, 32),
+				sanitizeMarkdownCode(c.Title, 160),
+				sanitizeMarkdownCode(strings.Join(c.SourceFindings, "+"), 128),
+				c.PriorityScore,
+				sanitizeMarkdownInline(c.Hypothesis, maxTextBytes),
+			)
+		}
+		b.WriteString("\n")
+	}
+
+	if len(pm.OpenLeads) > 0 {
+		b.WriteString("## Open Sibling Surface Leads\n")
+		for _, l := range pm.OpenLeads {
+			_, _ = fmt.Fprintf(&b, "- **[%s] %s** (`%s`): %s\n",
+				strings.ToUpper(sanitizeMarkdownInline(l.Status, 32)),
+				sanitizeMarkdownInline(l.ID, 32),
+				sanitizeMarkdownCode(l.SuggestedPath, 256),
+				sanitizeMarkdownInline(l.Rationale, maxTextBytes),
+			)
+		}
+		b.WriteString("\n")
+	}
+
+	if len(pm.Findings) > 0 {
+		b.WriteString("## Recorded Findings Ledger\n")
+		for _, f := range pm.Findings {
+			_, _ = fmt.Fprintf(&b, "- **%s** [`%s` · `%s` · `%s`] `%s` — %s\n",
+				sanitizeMarkdownInline(f.ID, 32),
+				strings.ToUpper(sanitizeMarkdownCode(f.Severity, 16)),
+				sanitizeMarkdownCode(f.Category, 48),
+				sanitizeMarkdownCode(f.Layer, 32),
+				sanitizeMarkdownCode(f.Endpoint, 256),
+				sanitizeMarkdownInline(f.Summary, maxTextBytes),
+			)
+		}
+		b.WriteString("\n")
+	}
+
+	for i := len(pm.Brainstorms) - 1; i >= 0; i-- {
+		if pm.Brainstorms[i].Consensus != nil {
+			con := pm.Brainstorms[i].Consensus
+			_, _ = fmt.Fprintf(&b, "## Latest Colony Consensus (%s)\n- **Hypothesis**: %s\n",
+				sanitizeMarkdownInline(pm.Brainstorms[i].ID, 32),
+				sanitizeMarkdownInline(con.SharedHypothesis, maxTextBytes),
+			)
+			for _, sl := range con.RoleSlices {
+				_, _ = fmt.Fprintf(&b, "  - `%s` (%s): %s\n",
+					sanitizeMarkdownCode(sl.Role, 32),
+					sanitizeMarkdownInline(sl.ModelTier, 32),
+					sanitizeMarkdownInline(sl.Directive, maxTextBytes+128),
+				)
+			}
+			break
+		}
+	}
+	return b.String()
+}
 
 func addRouteIfMissing(pm *ProjectMemory, route string) bool {
 	if route == "" || len(pm.KnownRoutes) >= maxProjectRoutes || slices.Contains(pm.KnownRoutes, route) {

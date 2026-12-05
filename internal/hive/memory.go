@@ -1,0 +1,670 @@
+package hive
+
+import (
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+)
+
+// FindingSignal represents an observed low/medium/high/critical finding stored in project memory.
+type FindingSignal struct {
+	ID         string `json:"id"`
+	Severity   string `json:"severity"`
+	Category   string `json:"category"`
+	Layer      string `json:"layer"`
+	Endpoint   string `json:"endpoint"`
+	Summary    string `json:"summary"`
+	AgentID    string `json:"agent_id,omitempty"`
+	Verified   bool   `json:"verified"`
+	Expanded   bool   `json:"expanded"`
+	CreatedUTC string `json:"created_utc"`
+}
+
+// OpenLead represents a sibling route or follow-up surface hypothesis auto-derived from prior discoveries.
+type OpenLead struct {
+	ID            string  `json:"id"`
+	Kind          string  `json:"kind"`
+	ResourceScope string  `json:"resource_scope"`
+	SuggestedPath string  `json:"suggested_path"`
+	Rationale     string  `json:"rationale"`
+	SourceFinding string  `json:"source_finding,omitempty"`
+	PriorityScore float64 `json:"priority_score,omitempty"`
+	Status        string  `json:"status"` // pending | verified | ruled_out
+	CreatedUTC    string  `json:"created_utc"`
+}
+
+// ChainCandidate represents a composite high/critical risk hypothesis synthesized from multiple low/medium findings.
+type ChainCandidate struct {
+	ID             string   `json:"id"`
+	Title          string   `json:"title"`
+	Rule           string   `json:"rule"`
+	TargetSeverity string   `json:"target_severity"`
+	RecommendedW2  string   `json:"recommended_method"`
+	SourceFindings []string `json:"source_findings"`
+	HopCount       int      `json:"hop_count,omitempty"`
+	Hypothesis     string   `json:"hypothesis"`
+	PriorityScore  float64  `json:"priority_score"`
+	Status         string   `json:"status"` // pending | verified | ruled_out
+	CreatedUTC     string   `json:"created_utc"`
+}
+
+// RoleAssignment binds a swarm worker slot to a bio-inspired colony role and model tier.
+type RoleAssignment struct {
+	Seat      int    `json:"seat"`
+	AgentSlot string `json:"agent_slot"`
+	Role      string `json:"role"`
+	ModelTier string `json:"model_tier"`
+	WaveFocus int    `json:"wave_focus"`
+	Mandate   string `json:"mandate"`
+}
+
+// ProposalVote records a peer endorsement or critic challenge on a brainstorm proposal.
+type ProposalVote struct {
+	AgentID string `json:"agent_id"`
+	Role    string `json:"role,omitempty"`
+	Verdict string `json:"verdict"` // support | challenge
+	Note    string `json:"note,omitempty"`
+}
+
+// BarProposal represents a single non-interrupting contribution at the colony brainstorm table.
+type BarProposal struct {
+	ID             string         `json:"id"`
+	Round          int            `json:"round"`
+	Seat           int            `json:"seat"`
+	AgentID        string         `json:"agent_id"`
+	Role           string         `json:"role"`
+	Hypothesis     string         `json:"hypothesis"`
+	FindingIDs     []string       `json:"finding_ids,omitempty"`
+	Confidence     float64        `json:"confidence"`
+	EstimatedEVUSD float64        `json:"estimated_ev_usd"`
+	PheromoneScore float64        `json:"pheromone_score"`
+	Votes          []ProposalVote `json:"votes,omitempty"`
+	CreatedUTC     string         `json:"created_utc"`
+}
+
+// SwarmTaskSlice assigns a concrete collaborative sub-task to each colony role when executing a consensus hypothesis together.
+type SwarmTaskSlice struct {
+	Role      string `json:"role"`
+	ModelTier string `json:"model_tier"`
+	Directive string `json:"directive"`
+}
+
+// ConsensusDecision captures the winning collective plan elected by the colony brainstorm.
+type ConsensusDecision struct {
+	WinningProposalID string           `json:"winning_proposal_id"`
+	WinningAgentID    string           `json:"winning_agent_id"`
+	SharedHypothesis  string           `json:"shared_hypothesis"`
+	PheromoneScore    float64          `json:"pheromone_score"`
+	SourceFindings    []string         `json:"source_findings,omitempty"`
+	RoleSlices        []SwarmTaskSlice `json:"role_slices"`
+	DecidedUTC        string           `json:"decided_utc"`
+}
+
+// BarSession tracks a structured multi-agent brainstorm table ("10 agents in a bar") for a target project.
+type BarSession struct {
+	ID           string             `json:"id"`
+	Topic        string             `json:"topic"`
+	SharedTask   bool               `json:"shared_task"`
+	Participants int                `json:"participants"`
+	Round        int                `json:"round"`
+	CurrentSeat  int                `json:"current_seat"`
+	Status       string             `json:"status"` // open | converged
+	Seats        []RoleAssignment   `json:"seats"`
+	Proposals    []BarProposal      `json:"proposals"`
+	Consensus    *ConsensusDecision `json:"consensus,omitempty"`
+	CreatedUTC   string             `json:"created_utc"`
+	UpdatedUTC   string             `json:"updated_utc"`
+}
+
+// ProjectStats summarizes finding counts and unresolved investigative obligations for a target project.
+type ProjectStats struct {
+	TotalRoutes       int `json:"total_routes"`
+	LowCount          int `json:"low_count"`
+	MediumCount       int `json:"medium_count"`
+	HighCriticalCount int `json:"high_critical_count"`
+	UnexpandedMediums int `json:"unexpanded_mediums"`
+	PendingLeads      int `json:"pending_leads"`
+	PendingChains     int `json:"pending_chains"`
+	ActiveBrainstorms int `json:"active_brainstorms"`
+}
+
+// HarnessTelemetry tracks empirical vulnerability-discovery harness effectiveness across probes, chains, and proof gates.
+type HarnessTelemetry struct {
+	ProbesAuthorizedW1 int            `json:"probes_authorized_w1,omitempty"`
+	ProbesAuthorizedW2 int            `json:"probes_authorized_w2,omitempty"`
+	ProbesDenied       int            `json:"probes_denied,omitempty"`
+	DuplicateProbes    int            `json:"duplicate_probes,omitempty"`
+	ChainsVerified     int            `json:"chains_verified,omitempty"`
+	ChainsRuledOut     int            `json:"chains_ruled_out,omitempty"`
+	LeadsVerified      int            `json:"leads_verified,omitempty"`
+	LeadsRuledOut      int            `json:"leads_ruled_out,omitempty"`
+	ProofAccepted      int            `json:"proof_accepted,omitempty"`
+	ProofRejected      int            `json:"proof_rejected,omitempty"`
+	ProofRejectReasons map[string]int `json:"proof_reject_reasons,omitempty"`
+}
+
+// ProjectMemory holds the persistent cross-agent knowledge base for a single target project.
+type ProjectMemory struct {
+	ProjectSlug string            `json:"project_slug"`
+	TargetURL   string            `json:"target_url"`
+	TaskMode    string            `json:"task_mode,omitempty"`
+	ProjectDir  string            `json:"-"`
+	CreatedUTC  string            `json:"created_utc"`
+	UpdatedUTC  string            `json:"updated_utc"`
+	KnownRoutes []string          `json:"known_routes,omitempty"`
+	Findings    []FindingSignal   `json:"findings,omitempty"`
+	OpenLeads   []OpenLead        `json:"open_leads,omitempty"`
+	Chains      []ChainCandidate  `json:"chain_candidates,omitempty"`
+	Brainstorms []BarSession      `json:"brainstorms,omitempty"`
+	Telemetry   *HarnessTelemetry `json:"telemetry,omitempty"`
+	Stats       ProjectStats      `json:"stats"`
+}
+
+// RecordInput carries a new finding, discovered route, or lead/chain status resolution into project memory.
+type RecordInput struct {
+	Project    string `json:"project"`
+	TargetURL  string `json:"target_url"`
+	TaskMode   string `json:"task_mode,omitempty"`
+	SessionID  string `json:"session_id,omitempty"`
+	Endpoint   string `json:"endpoint"`
+	Severity   string `json:"severity"`
+	Category   string `json:"category"`
+	Layer      string `json:"layer"`
+	Summary    string `json:"summary"`
+	AgentID    string `json:"agent_id"`
+	Verified   bool   `json:"verified"`
+	ResolveID  string `json:"resolve_id"`
+	Resolution string `json:"resolution"` // verified | ruled_out
+}
+
+// UnmarshalJSON decodes RecordInput while accepting common agent field aliases (project_id, target/url, id, route/path, title).
+func (r *RecordInput) UnmarshalJSON(data []byte) error {
+	type alias RecordInput
+	aux := struct {
+		*alias
+		ProjectID string `json:"project_id"`
+		Target    string `json:"target"`
+		URL       string `json:"url"`
+		ID        string `json:"id"`
+		Route     string `json:"route"`
+		Path      string `json:"path"`
+		Title     string `json:"title"`
+		Mode      string `json:"mode"`
+	}{
+		alias: (*alias)(r),
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if strings.TrimSpace(r.Project) == "" && strings.TrimSpace(aux.ProjectID) != "" {
+		r.Project = aux.ProjectID
+	}
+	if strings.TrimSpace(r.TargetURL) == "" {
+		if strings.TrimSpace(aux.Target) != "" {
+			r.TargetURL = aux.Target
+		} else if strings.TrimSpace(aux.URL) != "" {
+			r.TargetURL = aux.URL
+		}
+	}
+	if strings.TrimSpace(r.SessionID) == "" && strings.TrimSpace(aux.ID) != "" {
+		r.SessionID = aux.ID
+	}
+	if strings.TrimSpace(r.Endpoint) == "" {
+		if strings.TrimSpace(aux.Route) != "" {
+			r.Endpoint = aux.Route
+		} else if strings.TrimSpace(aux.Path) != "" {
+			r.Endpoint = aux.Path
+		}
+	}
+	if strings.TrimSpace(r.Summary) == "" && strings.TrimSpace(aux.Title) != "" {
+		r.Summary = aux.Title
+	}
+	if strings.TrimSpace(r.TaskMode) == "" && strings.TrimSpace(aux.Mode) != "" {
+		r.TaskMode = aux.Mode
+	}
+	return nil
+}
+
+// RecordResult reports the updated state and newly synthesized leads/chains after recording a signal.
+type RecordResult struct {
+	ProjectSlug       string           `json:"project_slug"`
+	ProjectDir        string           `json:"-"`
+	RecordedFinding   *FindingSignal   `json:"recorded_finding,omitempty"`
+	FindingCreated    bool             `json:"finding_created,omitempty"`
+	FindingUpgraded   bool             `json:"finding_upgraded,omitempty"`
+	ResolvedItemID    string           `json:"resolved_item_id,omitempty"`
+	ResolutionChanged bool             `json:"resolution_changed,omitempty"`
+	NewLeads          []OpenLead       `json:"new_leads,omitempty"`
+	NewChains         []ChainCandidate `json:"new_chains,omitempty"`
+	Stats             ProjectStats     `json:"stats"`
+	NextDirectives    []string         `json:"next_directives,omitempty"`
+	SessionResume     *RestoreHook     `json:"session_resume,omitempty"`
+}
+
+// RCIBundle packages an anonymized, consent-gated upstream upgrade proposal for ProximaCA/artex-copatelonline.
+type RCIBundle struct {
+	Eligible             bool     `json:"eligible"`
+	RequiresUserApproval bool     `json:"requires_user_approval"`
+	TargetRepo           string   `json:"target_repo"`
+	ProjectSlug          string   `json:"project_slug"`
+	TaskMode             string   `json:"task_mode"`
+	Reason               string   `json:"reason"`
+	PheromoneScore       float64  `json:"pheromone_score,omitempty"`
+	Title                string   `json:"title,omitempty"`
+	MarkdownBody         string   `json:"markdown_body,omitempty"`
+	VerificationGates    []string `json:"verification_gates"`
+	ConsentPrompt        string   `json:"consent_prompt"`
+	SubmitGuide          string   `json:"submit_guide"`
+}
+
+// BrainstormInput parameterizes operations on the multi-agent Bar Brainstorm board.
+type BrainstormInput struct {
+	Project        string   `json:"project"`
+	TargetURL      string   `json:"target_url"`
+	TaskMode       string   `json:"task_mode,omitempty"`
+	SessionID      string   `json:"session_id,omitempty"`
+	Action         string   `json:"action"` // open | propose | vote | converge | status
+	BarID          string   `json:"bar_id"`
+	Topic          string   `json:"topic"`
+	SharedTask     bool     `json:"shared_task"`
+	Participants   int      `json:"participants"`
+	AdvanceRound   bool     `json:"advance_round"`
+	AgentID        string   `json:"agent_id"`
+	Role           string   `json:"role"`
+	Hypothesis     string   `json:"hypothesis"`
+	FindingIDs     []string `json:"finding_ids"`
+	Confidence     float64  `json:"confidence"`
+	EstimatedEVUSD float64  `json:"estimated_ev_usd"`
+	ProposalID     string   `json:"proposal_id"`
+	Verdict        string   `json:"verdict"` // support | challenge
+	Note           string   `json:"note"`
+}
+
+// UnmarshalJSON decodes BrainstormInput while accepting common agent field aliases (project_id, target/url, id, proposal, ev).
+func (b *BrainstormInput) UnmarshalJSON(data []byte) error {
+	type alias BrainstormInput
+	aux := struct {
+		*alias
+		ProjectID string   `json:"project_id"`
+		Target    string   `json:"target"`
+		URL       string   `json:"url"`
+		ID        string   `json:"id"`
+		Proposal  string   `json:"proposal"`
+		EV        *float64 `json:"ev"`
+		Mode      string   `json:"mode"`
+	}{
+		alias: (*alias)(b),
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if strings.TrimSpace(b.Project) == "" && strings.TrimSpace(aux.ProjectID) != "" {
+		b.Project = aux.ProjectID
+	}
+	if strings.TrimSpace(b.TargetURL) == "" {
+		if strings.TrimSpace(aux.Target) != "" {
+			b.TargetURL = aux.Target
+		} else if strings.TrimSpace(aux.URL) != "" {
+			b.TargetURL = aux.URL
+		}
+	}
+	if strings.TrimSpace(b.SessionID) == "" && strings.TrimSpace(aux.ID) != "" {
+		b.SessionID = aux.ID
+	}
+	if strings.TrimSpace(b.Hypothesis) == "" && strings.TrimSpace(aux.Proposal) != "" {
+		b.Hypothesis = aux.Proposal
+	}
+	if b.EstimatedEVUSD == 0 && aux.EV != nil {
+		b.EstimatedEVUSD = *aux.EV
+	}
+	if strings.TrimSpace(b.TaskMode) == "" && strings.TrimSpace(aux.Mode) != "" {
+		b.TaskMode = aux.Mode
+	}
+	return nil
+}
+
+// LoadExisting loads an existing project memory from RAM or disk without creating new directories or caching empty entries.
+func (s *Store) LoadExisting(targetURL, explicitProject string) (ProjectMemory, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	pm, err := s.loadExistingLocked(targetURL, explicitProject)
+	if err != nil {
+		return ProjectMemory{}, err
+	}
+	return cloneProjectMemory(pm), nil
+}
+
+// LoadOrInit loads an existing project memory from memory/disk or initializes a fresh one for targetURL/project.
+func (s *Store) LoadOrInit(targetURL, explicitProject string) (ProjectMemory, error) {
+	return s.LoadOrInitWithMode(targetURL, explicitProject, "")
+}
+
+// LoadOrInitWithMode loads or initializes project memory and persists explicitTaskMode when non-empty.
+func (s *Store) LoadOrInitWithMode(targetURL, explicitProject, explicitTaskMode string) (ProjectMemory, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	pm, existedBefore, rollback, err := s.beginTxLocked(targetURL, explicitProject)
+	if err != nil {
+		return ProjectMemory{}, err
+	}
+	modeDirty := false
+	if strings.TrimSpace(explicitTaskMode) != "" {
+		resolved := InferTaskMode(explicitTaskMode, "")
+		if pm.TaskMode != resolved {
+			pm.TaskMode = resolved
+			pm.UpdatedUTC = time.Now().UTC().Format(time.RFC3339)
+			modeDirty = true
+		}
+	}
+	if s.baseDir != "" && pm.ProjectDir != "" {
+		needCreate := !existedBefore
+		if !needCreate {
+			if _, statErr := os.Stat(filepath.Join(pm.ProjectDir, "memory.json")); os.IsNotExist(statErr) {
+				needCreate = true
+			}
+		}
+		if modeDirty || needCreate {
+			if err := s.persistLocked(pm); err != nil {
+				rollback()
+				return ProjectMemory{}, err
+			}
+		}
+	}
+	return cloneProjectMemory(pm), nil
+}
+
+// Record stores a discovered finding/route or resolves an open lead/chain, triggering chain synthesis and sibling expansion.
+func (s *Store) Record(in RecordInput) (RecordResult, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	pm, existedBefore, rollback, err := s.beginTxLocked(in.TargetURL, in.Project)
+	if err != nil {
+		return RecordResult{}, err
+	}
+	nowUTC := time.Now().UTC().Format(time.RFC3339)
+
+	var res RecordResult
+	res.ProjectSlug = pm.ProjectSlug
+	res.ProjectDir = pm.ProjectDir
+	dirty := false
+
+	if strings.TrimSpace(in.TaskMode) != "" {
+		if m := InferTaskMode(in.TaskMode, ""); pm.TaskMode != m {
+			pm.TaskMode = m
+			dirty = true
+		}
+	}
+
+	cleanEndpoint := normalizeEndpoint(in.Endpoint, in.TargetURL)
+	if cleanEndpoint != "" {
+		if pm.TaskMode == "" && isBackendSourceFile(cleanEndpoint) {
+			pm.TaskMode = ModeImprove
+			dirty = true
+		}
+		if addRouteIfMissing(pm, cleanEndpoint) {
+			dirty = true
+		}
+		if markMatchingLeadsVisited(pm, cleanEndpoint) {
+			dirty = true
+		}
+	}
+
+	if resID := strings.TrimSpace(in.ResolveID); resID != "" {
+		status := normalizeResolution(in.Resolution)
+		if matched, changed := resolveItemWithChange(pm, resID, status); matched {
+			res.ResolvedItemID = resID
+			res.ResolutionChanged = changed
+			dirty = true
+		}
+	}
+
+	cleanSummary := sanitizeSingleLine(in.Summary, maxTextBytes)
+	cleanSev := normalizeSeverity(in.Severity)
+	if cleanSummary != "" || cleanSev != "" {
+		if cleanSev == "" {
+			cleanSev = "low"
+		}
+		explicitCat := strings.ToLower(sanitizeSingleLine(in.Category, 48))
+		if pm.TaskMode == "" && isEngineeringCategory(explicitCat) {
+			pm.TaskMode = ModeImprove
+			dirty = true
+		}
+		cat := inferCategory(in.Category, cleanSummary, cleanEndpoint, effectiveMode(pm))
+		layer := normalizeLayer(in.Layer, cleanEndpoint, cat)
+
+		if dupIdx := findDuplicateFindingIndex(pm, cleanEndpoint, cat, cleanSummary); dupIdx >= 0 {
+			existing := &pm.Findings[dupIdx]
+			upgraded := false
+			if in.Verified && !existing.Verified {
+				existing.Verified = true
+				upgraded = true
+			}
+			if severityRank(cleanSev) > severityRank(existing.Severity) {
+				existing.Severity = cleanSev
+				if cleanSev == "medium" {
+					existing.Expanded = false
+				}
+				upgraded = true
+			}
+			cp := *existing
+			res.RecordedFinding = &cp
+			if upgraded {
+				res.FindingUpgraded = true
+				dirty = true
+				res.NewChains = append(res.NewChains, synthesizeChains(pm, nowUTC)...)
+			}
+		} else {
+			sigID := nextFindingID(pm)
+			sig := FindingSignal{
+				ID:         sigID,
+				Severity:   cleanSev,
+				Category:   cat,
+				Layer:      layer,
+				Endpoint:   cleanEndpoint,
+				Summary:    cleanSummary,
+				AgentID:    sanitizeSingleLine(in.AgentID, 64),
+				Verified:   in.Verified,
+				Expanded:   cleanSev != "medium",
+				CreatedUTC: nowUTC,
+			}
+			markPriorMediumsExpandedIfRelated(pm, sig)
+			if len(pm.Findings) >= maxProjectFindings {
+				evictOldestFinding(pm)
+			}
+			pm.Findings = append(pm.Findings, sig)
+			cp := sig
+			res.RecordedFinding = &cp
+			res.FindingCreated = true
+			dirty = true
+
+			if cleanEndpoint != "" {
+				res.NewLeads = append(res.NewLeads, deriveSiblingLeads(pm, cleanEndpoint, sig.ID, nowUTC)...)
+			}
+			res.NewChains = append(res.NewChains, synthesizeChains(pm, nowUTC)...)
+		}
+	} else if cleanEndpoint != "" && dirty {
+		res.NewLeads = append(res.NewLeads, deriveSiblingLeads(pm, cleanEndpoint, "", nowUTC)...)
+	}
+
+	if dirty {
+		pm.UpdatedUTC = nowUTC
+		recomputeStats(pm)
+		if err := s.persistLocked(pm); err != nil {
+			rollback()
+			return RecordResult{}, err
+		}
+	} else if !existedBefore && s.baseDir != "" {
+		rollback()
+	}
+	res.Stats = pm.Stats
+	res.NextDirectives = computeDirectives(pm)
+	return res, nil
+}
+
+// MarkEndpointVerified upgrades matching findings on an active project's endpoint to Verified=true after copatel_validate accepts HTTP proof.
+func (s *Store) MarkEndpointVerified(targetURL string) error {
+	if s == nil || strings.TrimSpace(targetURL) == "" {
+		return nil
+	}
+	ep := normalizeEndpoint("", targetURL)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	matched := s.loadMatchingHostProjectsLocked(targetURL)
+	if len(matched) == 0 {
+		return nil
+	}
+
+	nowUTC := time.Now().UTC().Format(time.RFC3339)
+	var persistErrs []error
+	for _, pm := range matched {
+		backup := cloneProjectMemory(pm)
+		upgradedFinding := false
+		if ep != "" {
+			for i := range pm.Findings {
+				if pm.Findings[i].Endpoint == ep && !pm.Findings[i].Verified {
+					pm.Findings[i].Verified = true
+					upgradedFinding = true
+				}
+			}
+		}
+		pm.UpdatedUTC = nowUTC
+		tel := ensureTelemetry(pm)
+		tel.ProofAccepted++
+		if ep != "" && markMatchingLeadsVisited(pm, ep) {
+			tel.LeadsVerified++
+			upgradedFinding = true
+		}
+		if upgradedFinding {
+			synthesizeChains(pm, nowUTC)
+			recomputeStats(pm)
+		}
+		if err := s.persistLocked(pm); err != nil {
+			*pm = backup
+			s.lastPersistErr = err
+			persistErrs = append(persistErrs, err)
+		}
+	}
+	return errors.Join(persistErrs...)
+}
+
+// RecordProbeOutcome updates harness probe telemetry on an already-initialized project without creating new project directories.
+func (s *Store) RecordProbeOutcome(targetURL, explicitProject, endpoint string, wave int, allowed bool) {
+	if s == nil || (strings.TrimSpace(targetURL) == "" && strings.TrimSpace(explicitProject) == "") {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	pm, err := s.loadExistingLocked(targetURL, explicitProject)
+	if err != nil || pm == nil {
+		return
+	}
+	backup := cloneProjectMemory(pm)
+	tel := ensureTelemetry(pm)
+	if allowed {
+		if wave >= 2 {
+			tel.ProbesAuthorizedW2++
+		} else {
+			tel.ProbesAuthorizedW1++
+		}
+		ep := normalizeEndpoint(endpoint, targetURL)
+		if ep != "" && slices.Contains(pm.KnownRoutes, ep) && !routeHasOpenWork(pm, ep) {
+			tel.DuplicateProbes++
+		}
+	} else {
+		tel.ProbesDenied++
+	}
+	pm.UpdatedUTC = time.Now().UTC().Format(time.RFC3339)
+	if err := s.persistLocked(pm); err != nil {
+		*pm = backup
+		s.lastPersistErr = err
+	}
+}
+
+// RecordProofVerdict records HTTP proof acceptance or rejection telemetry and upgrades matching verified endpoints.
+func (s *Store) RecordProofVerdict(targetURL string, accepted bool, reason string) error {
+	if s == nil || strings.TrimSpace(targetURL) == "" {
+		return nil
+	}
+	if accepted {
+		return s.MarkEndpointVerified(targetURL)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	matched := s.loadMatchingHostProjectsLocked(targetURL)
+	if len(matched) == 0 {
+		return nil
+	}
+	nowUTC := time.Now().UTC().Format(time.RFC3339)
+	bucket := classifyRejectBucket(reason)
+	var persistErrs []error
+	for _, pm := range matched {
+		backup := cloneProjectMemory(pm)
+		tel := ensureTelemetry(pm)
+		tel.ProofRejected++
+		if tel.ProofRejectReasons == nil {
+			tel.ProofRejectReasons = make(map[string]int)
+		}
+		if _, exists := tel.ProofRejectReasons[bucket]; exists || len(tel.ProofRejectReasons) < 16 {
+			tel.ProofRejectReasons[bucket]++
+		}
+		pm.UpdatedUTC = nowUTC
+		if err := s.persistLocked(pm); err != nil {
+			*pm = backup
+			s.lastPersistErr = err
+			persistErrs = append(persistErrs, err)
+		}
+	}
+	return errors.Join(persistErrs...)
+}
+
+func ensureTelemetry(pm *ProjectMemory) *HarnessTelemetry {
+	if pm.Telemetry == nil {
+		pm.Telemetry = &HarnessTelemetry{}
+	}
+	return pm.Telemetry
+}
+
+func routeHasOpenWork(pm *ProjectMemory, ep string) bool {
+	for _, l := range pm.OpenLeads {
+		if l.Status == "pending" && (l.SuggestedPath == ep || inLeadResourceScope(ep, l.ResourceScope)) {
+			return true
+		}
+	}
+	for _, f := range pm.Findings {
+		if f.Endpoint == ep && (!f.Verified || (f.Severity == "medium" && !f.Expanded)) {
+			return true
+		}
+	}
+	return false
+}
+
+func classifyRejectBucket(reason string) string {
+	lower := strings.ToLower(strings.TrimSpace(reason))
+	switch {
+	case strings.Contains(lower, "graphql introspection"):
+		return "graphql_introspection_decoy"
+	case strings.Contains(lower, "banner-only"):
+		return "banner_noise"
+	case strings.Contains(lower, "error response"):
+		return "error_body"
+	case strings.Contains(lower, "status"):
+		return "non_2xx_status"
+	case strings.Contains(lower, "lacks verifiable"):
+		return "short_body"
+	case strings.Contains(lower, "missing target_url"):
+		return "incomplete_bundle"
+	default:
+		return "no_exploit_indicator"
+	}
+}

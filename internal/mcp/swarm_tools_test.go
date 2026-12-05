@@ -313,3 +313,77 @@ func TestMCPSessionProjectSlugChainXPStdioFallbackAndStorageErrors(t *testing.T)
 		t.Fatalf("expected INTERNAL_ERROR without host path %q, got %s", dir, rawOvBad)
 	}
 }
+
+func TestMCPv3SwarmBoardFenceEpochAndMemoryBriefGraph(t *testing.T) {
+	dir := t.TempDir()
+	store, err := hive.NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	srv := New(Config{Version: "3.0.0-test", Hive: store})
+
+	// 1. copatel_swarm_board forwards fence_epoch and maps ErrStaleFenceEpoch -> MESH_EPOCH_STALE.
+	addRes := srv.executeTool(context.Background(), "copatel_swarm_board", json.RawMessage(`{"project":"mcp-epoch","action":"add","title":"Verify SSRF"}`), nil)
+	if addRes.IsError {
+		t.Fatalf("add error: %s", addRes.Content[0].Text)
+	}
+	var added hive.BoardResult
+	bAdd, _ := json.Marshal(addRes.StructuredContent)
+	_ = json.Unmarshal(bAdd, &added)
+
+	claimRes := srv.executeTool(context.Background(), "copatel_swarm_board", json.RawMessage(`{"project":"mcp-epoch","action":"claim","task_id":"`+added.Task.ID+`","agent_id":"bee-a"}`), nil)
+	if claimRes.IsError {
+		t.Fatalf("claim error: %s", claimRes.Content[0].Text)
+	}
+	var claimed hive.BoardResult
+	bClaim, _ := json.Marshal(claimRes.StructuredContent)
+	_ = json.Unmarshal(bClaim, &claimed)
+	if claimed.Task == nil || claimed.Task.FenceEpoch != 1 {
+		t.Fatalf("expected FenceEpoch==1 after claim, got %+v", claimed.Task)
+	}
+	// Handoff advances epoch to 2; stale complete with epoch 1 must return MESH_EPOCH_STALE.
+	hoRes := srv.executeTool(context.Background(), "copatel_swarm_board", json.RawMessage(`{"project":"mcp-epoch","action":"handoff","task_id":"`+added.Task.ID+`","agent_id":"bee-a","to_agent":"bee-b","message":"handoff","fence_epoch":1}`), nil)
+	if hoRes.IsError {
+		t.Fatalf("handoff error: %s", hoRes.Content[0].Text)
+	}
+	staleRes := srv.executeTool(context.Background(), "copatel_swarm_board", json.RawMessage(`{"project":"mcp-epoch","action":"complete","task_id":"`+added.Task.ID+`","agent_id":"bee-a","fence_epoch":1}`), nil)
+	if !staleRes.IsError {
+		t.Fatalf("expected MESH_EPOCH_STALE error for stale fence_epoch")
+	}
+	rawStale, _ := json.Marshal(staleRes.StructuredContent)
+	if !strings.Contains(string(rawStale), "MESH_EPOCH_STALE") {
+		t.Fatalf("expected MESH_EPOCH_STALE error code, got %s", string(rawStale))
+	}
+
+	// 2. copatel_project_context (and alias copatel_memory_brief) returns read-only graph_summary & proof_count.
+	if CanonicalToolName("copatel_memory_brief") != "copatel_project_context" {
+		t.Fatalf("expected copatel_memory_brief alias -> copatel_project_context")
+	}
+	briefDir := t.TempDir()
+	briefStore, _ := hive.NewStore(briefDir)
+	briefSrv := New(Config{Version: "3.0.0-test", Hive: briefStore})
+	target := "https://brief-graph.example.com"
+	_ = briefSrv.executeTool(context.Background(), "copatel_memory_record", json.RawMessage(`{"target_url":"`+target+`","endpoint":"/api/v1/pay/config","severity":"low","category":"config_exposure","summary":"config leak","verified":true}`), nil)
+	_ = briefSrv.executeTool(context.Background(), "copatel_memory_record", json.RawMessage(`{"target_url":"`+target+`","endpoint":"/api/v1/pay/42","severity":"medium","category":"idor_read","summary":"idor leak","verified":true}`), nil)
+
+	ctxRes := briefSrv.executeTool(context.Background(), CanonicalToolName("copatel_memory_brief"), json.RawMessage(`{"target_url":"`+target+`"}`), nil)
+	if ctxRes.IsError {
+		t.Fatalf("copatel_project_context error: %s", ctxRes.Content[0].Text)
+	}
+	rawCtx, _ := json.Marshal(ctxRes.StructuredContent)
+	var parsedCtx struct {
+		GraphSummary struct {
+			NodeCount int `json:"node_count"`
+			EdgeCount int `json:"edge_count"`
+		} `json:"graph_summary"`
+		ProofCount int `json:"proof_count"`
+	}
+	_ = json.Unmarshal(rawCtx, &parsedCtx)
+	if parsedCtx.GraphSummary.NodeCount < 3 || parsedCtx.GraphSummary.EdgeCount < 1 || parsedCtx.ProofCount != 0 {
+		t.Fatalf("expected populated read-only graph_summary and proof_count=0, got %+v (%s)", parsedCtx, string(rawCtx))
+	}
+	slug := hive.SlugifyTarget(target, "")
+	if _, statErr := os.Stat(filepath.Join(briefDir, slug, "proofs")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected read-only brief not to create proofs/ directory")
+	}
+}

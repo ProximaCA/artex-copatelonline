@@ -50,20 +50,53 @@ jobs:
           tar -xzf "${tmp}/${ART}" -C "${tmp}"
           "${tmp}/deslop-please" --lang go
 
-      - name: build
-        run: go build ./...
-
-      - name: test
-        run: go test -race -count=2 ./...
-
       - name: zero-external-deps
         run: |
+          set -euo pipefail
           if grep -Eq '^[[:space:]]*require([[:space:]]|\()' go.mod; then
             echo "External dependencies are disallowed in go.mod (pure Go stdlib required)"
             exit 1
           fi
+          if [ -f go.sum ]; then
+            echo "go.sum must not exist for a zero-dependency stdlib repository"
+            exit 1
+          fi
 
-      - name: rci-benchmark-smoke
+      - name: loc-ceiling-1000
+        run: |
+          set -euo pipefail
+          fail=0
+          while IFS= read -r file; do
+            case "$file" in
+              *_test.go) continue ;;
+            esac
+            lines=$(wc -l < "$file")
+            if [ "$lines" -gt 1000 ]; then
+              echo "LOC ceiling exceeded (>1000): $file ($lines lines)"
+              fail=1
+            fi
+          done < <(git ls-files '*.go' '*.html' '*.css' '*.js')
+          exit "$fail"
+
+      - name: build-and-binary-size-gate
+        run: |
+          set -euo pipefail
+          go build ./...
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "${tmp}/copatel" ./cmd/copatel
+          size=$(wc -c < "${tmp}/copatel")
+          echo "Stripped static binary size: ${size} bytes (limit: 12582912 bytes / 12 MiB)"
+          if [ "$size" -gt 12582912 ]; then
+            echo "Binary size gate failed: ${size} > 12582912 bytes"
+            exit 1
+          fi
+
+      - name: test
+        run: go test -race -count=2 ./...
+
+      - name: benchmark-smoke
         run: |
           go test -run=^$ -bench=BenchmarkConcurrentColony -benchmem -benchtime=200ms ./internal/hive
           go test -run=^$ -bench=BenchmarkRCICycleParallel -benchmem -benchtime=200ms ./internal/rci
+          go test -run=^$ -bench=BenchmarkPropagate512x256 -benchmem -benchtime=200ms ./internal/graph

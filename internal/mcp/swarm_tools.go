@@ -36,6 +36,9 @@ func (s *Server) executeSwarmBoardTool(rawArgs json.RawMessage, httpReq *http.Re
 			}
 			return errToolDetail(apperr.New(apperr.CodeTaskAlreadyClaimed, err.Error(), hint, true))
 		}
+		if errors.Is(err, hive.ErrStaleFenceEpoch) {
+			return errToolDetail(apperr.New("MESH_EPOCH_STALE", err.Error(), "Refresh the task via copatel_swarm_board(action=\"status\") or re-claim to get the latest fence_epoch.", true))
+		}
 		if errors.Is(err, hive.ErrTaskNotFound) {
 			return errToolDetail(apperr.New(apperr.CodeTaskNotFound, err.Error(), "Call copatel_swarm_board(action=\"sync\") or action=\"status\" to list active task IDs.", false))
 		}
@@ -175,7 +178,7 @@ func swarmToolDefinitions() []map[string]any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"action":         map[string]any{"type": "string", "enum": []string{"status", "sync", "add", "claim", "complete", "release", "block", "post", "handoff"}, "description": "Kanban/relay action (default: status)"},
+					"action":         map[string]any{"type": "string", "enum": []string{"status", "sync", "add", "claim", "heartbeat", "update", "complete", "release", "block", "post", "handoff"}, "description": "Kanban/relay action (default: status)"},
 					"target_url":     map[string]any{"type": "string", "description": "Target URL (aliases: target, url)"},
 					"project":        map[string]any{"type": "string", "description": "Project slug or key (alias: project_id)"},
 					"session_id":     map[string]any{"type": "string", "description": "Active guard session ID (alias: id)"},
@@ -196,6 +199,7 @@ func swarmToolDefinitions() []map[string]any {
 					"cost_usd":       map[string]any{"type": "number", "description": "USD cost spent on this task (alias: cost)"},
 					"duration_sec":   map[string]any{"type": "number", "description": "Wall-clock seconds spent on this task (alias: duration)"},
 					"ev_usd":         map[string]any{"type": "number", "description": "Estimated expected value captured in USD (alias: ev)"},
+					"fence_epoch":    map[string]any{"type": "integer", "description": "Optional monotonic fencing epoch for split-brain safe updates/heartbeats/releases/completions (aliases: epoch, fencing_token)"},
 				},
 			},
 		},

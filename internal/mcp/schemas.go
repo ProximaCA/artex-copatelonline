@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/apperr"
+	"github.com/ProximaCA/artex-copatelonline/internal/bandit"
 )
 
 // ValidateTargetURL verifies that raw is a clean http or https URL with a non-empty host and no control characters.
@@ -55,7 +56,7 @@ func CanonicalToolName(name string) string {
 		return "copatel_session_status"
 	case "copatel_profiles", "profiles", "list_profiles", "copatel_list_profiles":
 		return "copatel_profiles"
-	case "copatel_project_context", "project_context", "memory_load", "project_memory", "load_context":
+	case "copatel_project_context", "project_context", "memory_load", "project_memory", "load_context", "copatel_memory_brief", "memory_brief":
 		return "copatel_project_context"
 	case "copatel_memory_record", "memory_record", "record_finding", "add_finding", "resolve_lead":
 		return "copatel_memory_record"
@@ -132,18 +133,25 @@ func toolDefinitions() []map[string]any {
 					"early_stop_ev":       map[string]any{"type": "boolean", "description": "Enable Marginal-EV Early Stop (default true)"},
 					"routine_profile_id":  map[string]any{"type": "string", "description": "Routine worker model ID or 'auto'"},
 					"flagship_profile_id": map[string]any{"type": "string", "description": "Flagship orchestrator model ID or 'auto'"},
+					"policy_mode":         map[string]any{"type": "string", "enum": []string{"thompson_whittle", "ucb_ev", "static_legacy"}, "description": "Optional v3 Bandit allocation policy (alias: allocation_mode)"},
+					"allocation_mode":     map[string]any{"type": "string", "description": "Alias for policy_mode"},
 				},
 			},
 		},
 		{
 			"name":        "copatel_validate",
-			"description": "Independently validate raw HTTP request/response evidence for concrete exploitation proof and calibrate Expected Value (EV) against 3-tier asset criticality (0% FP, Goodhart 1.00x). Tool alias: validate.",
+			"description": "Independently validate raw HTTP request/response evidence for concrete exploitation proof and calibrate Expected Value (EV) against 3-tier asset criticality (0% FP, Goodhart 1.00x). Automatically seals a cryptographic cpr1 ProofReceipt when a project or session is attached. Tool alias: validate.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"target_url":       map[string]any{"type": "string", "description": "Target URL (aliases: target, url)"},
 					"target":           map[string]any{"type": "string", "description": "Alias for target_url"},
 					"url":              map[string]any{"type": "string", "description": "Alias for target_url"},
+					"project_slug":     map[string]any{"type": "string", "description": "Optional project slug for per-project cpr1 ProofReceipt sealing (aliases: project, project_id)"},
+					"project":          map[string]any{"type": "string", "description": "Alias for project_slug"},
+					"project_id":       map[string]any{"type": "string", "description": "Alias for project_slug"},
+					"session_id":       map[string]any{"type": "string", "description": "Optional active session ID to seal ProofReceipt and update Bandit posteriors (alias: id)"},
+					"id":               map[string]any{"type": "string", "description": "Alias for session_id"},
 					"layer":            map[string]any{"type": "string", "description": "L1_WEB | L2_BACKEND | L3_INFRA | L4_SUPPLY_ACCESS"},
 					"method":           map[string]any{"type": "string", "description": "M1_KNOWN_SIG | M2_CONFIG_ENUM | M3_LOGIC_CHAIN"},
 					"asset_tier":       map[string]any{"type": "string", "description": "Optional explicit A1_LOW | A2_MED | A3_CRITICAL"},
@@ -205,6 +213,8 @@ func toolDefinitions() []map[string]any {
 					"early_stop_ev":       map[string]any{"type": "boolean"},
 					"routine_profile_id":  map[string]any{"type": "string"},
 					"flagship_profile_id": map[string]any{"type": "string"},
+					"policy_mode":         map[string]any{"type": "string", "enum": []string{"thompson_whittle", "ucb_ev", "static_legacy"}, "description": "Optional v3 Bandit allocation policy (alias: allocation_mode)"},
+					"allocation_mode":     map[string]any{"type": "string", "description": "Alias for policy_mode"},
 				},
 			},
 		},
@@ -411,4 +421,76 @@ func toolDefinitions() []map[string]any {
 	}
 	defs = append(defs, swarmToolDefinitions()...)
 	return append(defs, restoreToolDefinitions()...)
+}
+
+type mcpAuthorizeArgs struct {
+	SessionID    string   `json:"session_id"`
+	ID           string   `json:"id"`
+	Session      string   `json:"session"`
+	Wave         int      `json:"wave"`
+	Method       string   `json:"method"`
+	AssetTier    string   `json:"asset_tier"`
+	BranchKey    string   `json:"branch_key"`
+	Branch       string   `json:"branch"`
+	TargetID     string   `json:"target_id"`
+	Endpoint     string   `json:"endpoint"`
+	Route        string   `json:"route"`
+	Path         string   `json:"path"`
+	CostUSD      *float64 `json:"cost_usd"`
+	Cost         *float64 `json:"cost"`
+	EstimatedEV  *float64 `json:"estimated_ev_usd"`
+	EstimatedEV2 *float64 `json:"estimated_ev"`
+	EV           *float64 `json:"ev"`
+	Tokens       int64    `json:"tokens"`
+	MadeProgress bool     `json:"made_progress"`
+	Hypothesis   string   `json:"hypothesis"`
+}
+
+func (a mcpAuthorizeArgs) resolvedSessionID() string {
+	for _, v := range []string{a.SessionID, a.ID, a.Session} {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func (a mcpAuthorizeArgs) resolvedBranch() string {
+	return firstNonEmpty(a.BranchKey, a.Branch, a.TargetID)
+}
+
+func (a mcpAuthorizeArgs) resolvedEndpoint() string {
+	return firstNonEmpty(a.Endpoint, a.Route, a.Path)
+}
+
+func (a mcpAuthorizeArgs) resolvedCost() float64 {
+	if a.CostUSD != nil {
+		return *a.CostUSD
+	}
+	if a.Cost != nil {
+		return *a.Cost
+	}
+	return 0
+}
+
+func (a mcpAuthorizeArgs) resolvedEV() float64 {
+	if a.EstimatedEV != nil {
+		return *a.EstimatedEV
+	}
+	if a.EstimatedEV2 != nil {
+		return *a.EstimatedEV2
+	}
+	if a.EV != nil {
+		return *a.EV
+	}
+	return 0
+}
+
+func isValidPolicyModeArg(mode bandit.PolicyMode) bool {
+	switch bandit.PolicyMode(strings.ToLower(strings.TrimSpace(string(mode)))) {
+	case "", bandit.PolicyThompsonWhittle, bandit.PolicyUCBEV, bandit.PolicyStaticLegacy:
+		return true
+	default:
+		return false
+	}
 }

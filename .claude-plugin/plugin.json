@@ -1,7 +1,7 @@
 {
   "name": "copatel",
-  "version": "2.9.0",
-  "description": "Adaptive 3D-matrix swarm orchestrator, bidirectional token-USD planner, and HTTP proof validator (MCP + Skill).",
+  "version": "3.0.0",
+  "description": "Zero-dependency Go 1.26 swarm orchestrator: Whittle/Thompson Bandit EV-Engine, Bayesian Causal Kill-Chain Hypergraph, cpr1 Merkle Proof Vault, HTTP/2+SSE Mesh, and copatel arena (MCP + Skill).",
   "author": {
     "name": "lucipure"
   },

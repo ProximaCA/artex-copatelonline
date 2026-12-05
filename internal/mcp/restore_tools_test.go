@@ -11,9 +11,11 @@ import (
 	"testing"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/apperr"
+	"github.com/ProximaCA/artex-copatelonline/internal/bandit"
 	"github.com/ProximaCA/artex-copatelonline/internal/bridge"
 	"github.com/ProximaCA/artex-copatelonline/internal/hive"
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
+	"github.com/ProximaCA/artex-copatelonline/internal/proof"
 	"github.com/ProximaCA/artex-copatelonline/internal/validator"
 )
 
@@ -482,5 +484,145 @@ func TestMCPRestorePlanFlagsPersistedSpendTrippedM3AuthOrderingAndConcurrency(t 
 	close(errs)
 	for msg := range errs {
 		t.Fatalf("WR-08 concurrent restore failed: %s", msg)
+	}
+}
+
+func TestMCPv3BanditRestoreProofSealingAndPlanPolicy(t *testing.T) {
+	// 1. Canonical tool count MUST remain strictly 16 (+0 new tools).
+	if got := len(toolDefinitions()); got != 16 {
+		t.Fatalf("expected strictly 16 canonical MCP tools, got %d", got)
+	}
+
+	dir := t.TempDir()
+	store1, err := hive.NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	srv1 := New(Config{Version: "3.0.0-test", Hive: store1})
+
+	// 2. copatel_plan forwards policy_mode and returns shadow_price + top_arms; invalid mode fails closed.
+	planRes := srv1.executeTool(context.Background(), "copatel_plan", json.RawMessage(`{"target_url":"https://v3.example.com","budget_usd":25,"policy_mode":"thompson_whittle"}`), nil)
+	if planRes.IsError {
+		t.Fatalf("copatel_plan error: %s", planRes.Content[0].Text)
+	}
+	var planOut planner.SwarmPlan
+	rawPlan, _ := json.Marshal(planRes.StructuredContent)
+	_ = json.Unmarshal(rawPlan, &planOut)
+	if planOut.PolicyMode != bandit.PolicyThompsonWhittle || planOut.ShadowPrice <= 0 || len(planOut.TopArms) == 0 {
+		t.Fatalf("expected v3 bandit fields on copatel_plan, got %+v", planOut)
+	}
+	if badPlan := srv1.executeTool(context.Background(), "copatel_plan", json.RawMessage(`{"budget_usd":25,"policy_mode":"invalid_mode"}`), nil); !badPlan.IsError {
+		t.Fatalf("expected invalid policy_mode rejected")
+	}
+
+	// 3. copatel_session_start with deterministic ucb_ev + copatel_session_authorize surfacing bandit_decision + copatel_validate sealing cpr1 receipt.
+	startRes := srv1.executeTool(context.Background(), "copatel_session_start", json.RawMessage(`{
+		"target_url": "https://v3.example.com",
+		"exploration_id": "exp-v3-warm",
+		"budget_usd": 30,
+		"policy_mode": "ucb_ev"
+	}`), nil)
+	if startRes.IsError {
+		t.Fatalf("copatel_session_start error: %s", startRes.Content[0].Text)
+	}
+	var launched bridge.LaunchResult
+	rawStart, _ := json.Marshal(startRes.StructuredContent)
+	_ = json.Unmarshal(rawStart, &launched)
+
+	authRes := srv1.executeTool(context.Background(), "copatel_session_authorize", json.RawMessage(`{
+		"session_id": "`+launched.SessionID+`",
+		"wave": 1,
+		"method": "M2_CONFIG_ENUM",
+		"asset_tier": "A3_CRITICAL",
+		"cost_usd": 0.25,
+		"estimated_ev_usd": 25000,
+		"made_progress": true
+	}`), nil)
+	if authRes.IsError {
+		t.Fatalf("copatel_session_authorize error: %s", authRes.Content[0].Text)
+	}
+	var dec validator.ProbeDecision
+	rawAuth, _ := json.Marshal(authRes.StructuredContent)
+	_ = json.Unmarshal(rawAuth, &dec)
+	if !dec.Allowed || dec.BanditDecision == nil || dec.BanditDecision.ShadowPrice <= 0 {
+		t.Fatalf("expected allowed decision with BanditDecision populated, got %+v", dec)
+	}
+
+	valRes := srv1.executeTool(context.Background(), "copatel_validate", json.RawMessage(`{
+		"session_id": "`+launched.SessionID+`",
+		"target_url": "https://v3.example.com/api/v1/admin/secrets",
+		"layer": "L2_BACKEND",
+		"method": "M2_CONFIG_ENUM",
+		"http_method": "GET",
+		"status_code": 200,
+		"request_raw": "GET /api/v1/admin/secrets HTTP/1.1\r\nHost: v3.example.com\r\nAuthorization: Bearer tok-secret-1\r\n\r\n",
+		"response_body": "{\"aws_access_key_id\":\"AKIAIOSFODNN7EXAMPLE\",\"role\":\"superadmin\",\"email\":\"ceo@v3.example.com\"}",
+		"baseline": {"status_code": 403, "response_body": "{\"error\":\"forbidden\"}"}
+	}`), nil)
+	if valRes.IsError {
+		t.Fatalf("copatel_validate error: %s", valRes.Content[0].Text)
+	}
+	var verdict validator.Verdict
+	rawVal, _ := json.Marshal(valRes.StructuredContent)
+	_ = json.Unmarshal(rawVal, &verdict)
+	if !verdict.Accepted || verdict.Receipt == nil || verdict.Receipt.Seq != 1 || verdict.Receipt.Signature == "" {
+		t.Fatalf("expected accepted verdict with sealed cpr1 receipt #1, got %+v", verdict)
+	}
+	slug := hive.SlugifyTarget("https://v3.example.com", "")
+	sess1, _ := srv1.cfg.Registry.Get(launched.SessionID)
+	snapBefore := sess1.BanditSnapshot()
+
+	// 4. Cold restart with fresh Store + Registry: warm restore preserves BanditSnapshot & chains receipt #2 onto receipt #1.
+	store2, err := hive.NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore restart: %v", err)
+	}
+	srv2 := New(Config{Version: "3.0.0-test", Hive: store2})
+	restRes := srv2.executeTool(context.Background(), "copatel_session_restore", json.RawMessage(`{
+		"exploration_id": "`+launched.ExplorationID+`",
+		"restore_token": "`+launched.RestoreToken+`"
+	}`), nil)
+	if restRes.IsError {
+		t.Fatalf("copatel_session_restore error: %s", restRes.Content[0].Text)
+	}
+	var restored bridge.LaunchResult
+	rawRest, _ := json.Marshal(restRes.StructuredContent)
+	_ = json.Unmarshal(rawRest, &restored)
+
+	sess2, ok := srv2.cfg.Registry.Get(restored.SessionID)
+	if !ok {
+		t.Fatalf("restored session %q missing from registry", restored.SessionID)
+	}
+	snapAfter := sess2.BanditSnapshot()
+	if snapAfter.Mode != bandit.PolicyUCBEV || snapAfter.TotalPulls != snapBefore.TotalPulls || snapAfter.ShadowPrice != snapBefore.ShadowPrice {
+		t.Fatalf("BanditSnapshot not preserved across warm restore: before=%+v after=%+v", snapBefore, snapAfter)
+	}
+	// Validate via restored session -> seals receipt #2 chained cleanly onto receipt #1!
+	valRes2 := srv2.executeTool(context.Background(), "copatel_validate", json.RawMessage(`{
+		"session_id": "`+restored.SessionID+`",
+		"target_url": "https://v3.example.com/api/v1/admin/audit",
+		"layer": "L2_BACKEND",
+		"method": "M2_CONFIG_ENUM",
+		"http_method": "GET",
+		"status_code": 200,
+		"request_raw": "GET /api/v1/admin/audit HTTP/1.1\r\nHost: v3.example.com\r\n\r\n",
+		"response_body": "{\"aws_access_key_id\":\"AKIAIOSFODNN7EXAMPLE\",\"role\":\"admin\",\"token\":\"sec2\"}",
+		"baseline": {"status_code": 401, "response_body": "{\"error\":\"unauthorized\"}"}
+	}`), nil)
+	if valRes2.IsError {
+		t.Fatalf("copatel_validate2 error: %s", valRes2.Content[0].Text)
+	}
+	var verdict2 validator.Verdict
+	rawVal2, _ := json.Marshal(valRes2.StructuredContent)
+	_ = json.Unmarshal(rawVal2, &verdict2)
+	if !verdict2.Accepted || verdict2.Receipt == nil || verdict2.Receipt.Seq != 2 {
+		t.Fatalf("expected chained cpr1 receipt #2 from restored session, got %+v", verdict2)
+	}
+	bundle, err := store2.ExportProofBundle(slug, false)
+	if err != nil {
+		t.Fatalf("ExportProofBundle: %v", err)
+	}
+	if rep := proof.VerifyBundle(bundle, bundle.SignerPubKey); !rep.Verified || rep.ExitCode != proof.ExitValid || rep.ReceiptsChecked != 2 {
+		t.Fatalf("offline VerifyBundle failed for 2-receipt chain: %+v", rep)
 	}
 }

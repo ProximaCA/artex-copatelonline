@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/apperr"
+	"github.com/ProximaCA/artex-copatelonline/internal/bandit"
 	"github.com/ProximaCA/artex-copatelonline/internal/bridge"
 	"github.com/ProximaCA/artex-copatelonline/internal/hive"
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
@@ -279,10 +280,12 @@ func RestoreWarmSession(
 			ExplorationID: restored.ExplorationID,
 			Plan:          plan,
 		}
-		if restored.Checkpoint.SessionState != nil {
+		if restored.Checkpoint.SessionState != nil || restored.Checkpoint.BanditSnapshot != nil {
 			prior := ValidatorStateFromCheckpoint(restored.Checkpoint)
-			// Keep M3 branch history so restored worker never loops on already-tripped branches.
+			// Keep M3 branch history and learned Bandit posteriors so restored workers retain adaptation across crashes.
 			st.Branches = prior.Branches
+			st.PolicyMode = prior.PolicyMode
+			st.BanditSnapshot = prior.BanditSnapshot
 			if opts.BudgetUSD <= 0 && opts.TokenBudget <= 0 && hasSavedPlan {
 				st.Wave1Spent = prior.Wave1Spent
 				st.Wave2Spent = prior.Wave2Spent
@@ -292,6 +295,9 @@ func RestoreWarmSession(
 	}
 
 	sess := validator.NewRestoredSession(newSessID, plan, st)
+	if v, vErr := store.OpenProofVault(restored.ProjectSlug); vErr == nil && v != nil {
+		sess.AttachProofVault(v, restored.ProjectSlug, restored.ExplorationID)
+	}
 	if needsStateSync {
 		savedState := SavedStateFromValidator(sess.ExportRestoreState())
 		if err := store.PersistRestoredSessionState(restored.ProjectSlug, restored.ExplorationID, newSessID, savedState); err != nil {
@@ -338,8 +344,14 @@ func (s *Server) finalizeLaunchedSession(
 		expID = hive.DefaultExplorationID(slug)
 	}
 	sess.SetExplorationID(expID)
+	if strings.TrimSpace(string(req.PolicyMode)) != "" {
+		sess.SetPolicyMode(req.PolicyMode)
+	}
 
 	if s.cfg.Hive != nil && s.canAccessProject(httpReq) {
+		if v, vErr := s.cfg.Hive.OpenProofVault(slug); vErr == nil && v != nil {
+			sess.AttachProofVault(v, slug, expID)
+		}
 		savedState := SavedStateFromValidator(sess.ExportRestoreState())
 		if hook, err := s.cfg.Hive.UpsertCheckpoint(hive.CheckpointInput{
 			ExplorationID:   expID,
@@ -349,6 +361,7 @@ func (s *Server) finalizeLaunchedSession(
 			SessionID:       sess.ID,
 			ActivitySummary: "session started",
 			SessionState:    &savedState,
+			BanditSnapshot:  savedState.BanditSnapshot,
 		}); err == nil {
 			res.ExplorationID = hook.ExplorationID
 			res.RestoreToken = hook.RestoreToken
@@ -404,6 +417,10 @@ func RefreshSessionCheckpoint(
 	if strings.TrimSpace(targetURL) == "" && strings.TrimSpace(project) == "" {
 		return nil
 	}
+	var banditSnap *bandit.Snapshot
+	if savedState != nil {
+		banditSnap = savedState.BanditSnapshot
+	}
 	hook, err := store.UpsertCheckpoint(hive.CheckpointInput{
 		ExplorationID:   expID,
 		TargetURL:       targetURL,
@@ -412,6 +429,7 @@ func RefreshSessionCheckpoint(
 		SessionID:       sessionID,
 		ActivitySummary: summary,
 		SessionState:    savedState,
+		BanditSnapshot:  banditSnap,
 	})
 	if err != nil {
 		return nil
@@ -428,6 +446,7 @@ func SavedStateFromValidator(st validator.SessionRestoreState) hive.SavedSession
 		InitialWave1Share:  st.InitialWave1Share,
 		Wave1SpentUSD:      st.Wave1Spent,
 		Wave2SpentUSD:      st.Wave2Spent,
+		BanditSnapshot:     cloneBanditSnap(st.BanditSnapshot),
 	}
 	if len(st.Branches) > 0 {
 		out.Branches = make(map[string]hive.SavedBranchState, len(st.Branches))
@@ -470,8 +489,28 @@ func ValidatorStateFromCheckpoint(cp hive.ExplorationCheckpoint) validator.Sessi
 				}
 			}
 		}
+		if cp.SessionState.BanditSnapshot != nil {
+			out.BanditSnapshot = cloneBanditSnap(cp.SessionState.BanditSnapshot)
+			out.PolicyMode = cp.SessionState.BanditSnapshot.Mode
+		}
+	}
+	if cp.BanditSnapshot != nil {
+		out.BanditSnapshot = cloneBanditSnap(cp.BanditSnapshot)
+		out.PolicyMode = cp.BanditSnapshot.Mode
+	}
+	if out.PolicyMode == "" && out.Plan.PolicyMode != "" {
+		out.PolicyMode = out.Plan.PolicyMode
 	}
 	return out
+}
+
+func cloneBanditSnap(src *bandit.Snapshot) *bandit.Snapshot {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	cp.Arms = slices.Clone(src.Arms)
+	return &cp
 }
 
 func classifyRestoreError(err error) apperr.Detail {

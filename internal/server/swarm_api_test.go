@@ -15,9 +15,11 @@ import (
 	"time"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/apperr"
+	"github.com/ProximaCA/artex-copatelonline/internal/graph"
 	"github.com/ProximaCA/artex-copatelonline/internal/hive"
 	"github.com/ProximaCA/artex-copatelonline/internal/mesh"
 	"github.com/ProximaCA/artex-copatelonline/internal/proof"
+	"github.com/ProximaCA/artex-copatelonline/internal/validator"
 )
 
 func TestSwarmHQEndpointAuthAndBoardLifecycle(t *testing.T) {
@@ -543,5 +545,314 @@ func TestMeshRoutesDisabledAndAttachedCoordinator(t *testing.T) {
 	h.ServeHTTP(recStat, reqStat)
 	if recStat.Code != http.StatusOK {
 		t.Fatalf("GET /api/v1/mesh/status = %d: %s", recStat.Code, recStat.Body.String())
+	}
+
+	// Verify automatic hive sync callbacks (board/task + stale epoch 409, proof, graph, restore).
+	callRPC := func(body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/mesh/rpc", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+joinOut.NodeToken)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Task add -> claim (epoch 1) -> release (epoch 2) -> reclaim (epoch 3) -> stale epoch 1 rejected with 409 MESH_EPOCH_STALE.
+	recAdd := callRPC(`{"op":"board.add","project":"mesh-proj","payload":{"title":"Mesh synced IDOR check","priority":"P0"}}`)
+	if recAdd.Code != http.StatusOK {
+		t.Fatalf("mesh rpc board.add = %d: %s", recAdd.Code, recAdd.Body.String())
+	}
+	var addSync mesh.SyncResponse
+	_ = json.Unmarshal(recAdd.Body.Bytes(), &addSync)
+	var addBoard hive.BoardResult
+	_ = json.Unmarshal(addSync.Data, &addBoard)
+
+	recClaim := callRPC(`{"op":"board.claim","project":"mesh-proj","payload":{"task_id":"` + addBoard.Task.ID + `"}}`)
+	if recClaim.Code != http.StatusOK {
+		t.Fatalf("mesh rpc board.claim = %d: %s", recClaim.Code, recClaim.Body.String())
+	}
+	var claimSync mesh.SyncResponse
+	_ = json.Unmarshal(recClaim.Body.Bytes(), &claimSync)
+	if claimSync.FenceEpoch == 0 {
+		t.Fatalf("expected non-zero fence_epoch from mesh board.claim: %+v", claimSync)
+	}
+	_ = callRPC(`{"op":"board.release","project":"mesh-proj","payload":{"task_id":"` + addBoard.Task.ID + `"}}`)
+	_ = callRPC(`{"op":"board.claim","project":"mesh-proj","payload":{"task_id":"` + addBoard.Task.ID + `"}}`)
+
+	recStale := callRPC(`{"op":"board.complete","project":"mesh-proj","fence_epoch":1,"payload":{"task_id":"` + addBoard.Task.ID + `"}}`)
+	if recStale.Code != http.StatusConflict || !strings.Contains(recStale.Body.String(), "MESH_EPOCH_STALE") {
+		t.Fatalf("mesh rpc stale complete expected 409 MESH_EPOCH_STALE, got %d %s", recStale.Code, recStale.Body.String())
+	}
+
+	// 2. Proof append -> list -> redacted export over mesh RPC.
+	recProofAppend := callRPC(`{"op":"proof.append","project":"mesh-proj","payload":{"append":{"evidence":{"target_url":"https://mesh.example/api","layer":"L2_BACKEND","method":"M1_AUTH","http_method":"GET","status_code":200,"request_raw":"GET /api HTTP/1.1\r\nAuthorization: Bearer TOPSECRET\r\n","response_body":"{\"leak\":true}"},"verdict":{"accepted":true,"resolved_asset_tier":"A2_MED","calibrated_loss_usd":5000,"expected_value_usd":5000,"goodhart_ratio":1.0}}}}`)
+	if recProofAppend.Code != http.StatusOK {
+		t.Fatalf("mesh rpc proof.append = %d: %s", recProofAppend.Code, recProofAppend.Body.String())
+	}
+	recProofExp := callRPC(`{"op":"proof.export","project":"mesh-proj","payload":{"redact":true}}`)
+	if recProofExp.Code != http.StatusOK || strings.Contains(recProofExp.Body.String(), "TOPSECRET") {
+		t.Fatalf("mesh rpc proof.export redact failed: code=%d body=%s", recProofExp.Code, recProofExp.Body.String())
+	}
+
+	// 3. Graph sync over mesh RPC (after recording a finding).
+	if _, err := store.Record(hive.RecordInput{Project: "mesh-proj", Endpoint: "/api/debug", Severity: "high", Summary: "Config disclosure"}); err != nil {
+		t.Fatalf("store.Record: %v", err)
+	}
+	recGraph := callRPC(`{"op":"graph.get","project":"mesh-proj"}`)
+	if recGraph.Code != http.StatusOK || !strings.Contains(recGraph.Body.String(), `"snapshot"`) {
+		t.Fatalf("mesh rpc graph.get = %d: %s", recGraph.Code, recGraph.Body.String())
+	}
+
+	// 4. Restore checkpoint upsert + verify over mesh RPC.
+	recCp := callRPC(`{"op":"restore.checkpoint","project":"mesh-proj","payload":{"target_url":"https://mesh.example","session_id":"sess-mesh-1","summary":"pre-crash"}}`)
+	if recCp.Code != http.StatusOK {
+		t.Fatalf("mesh rpc restore.checkpoint = %d: %s", recCp.Code, recCp.Body.String())
+	}
+	var cpSync mesh.SyncResponse
+	_ = json.Unmarshal(recCp.Body.Bytes(), &cpSync)
+	var hook hive.RestoreHook
+	_ = json.Unmarshal(cpSync.Data, &hook)
+
+	recVerify := callRPC(`{"op":"restore.verify","project":"mesh-proj","payload":{"restore_token":"` + hook.RestoreToken + `","exploration_id":"` + hook.ExplorationID + `"}}`)
+	if recVerify.Code != http.StatusOK {
+		t.Fatalf("mesh rpc restore.verify = %d: %s", recVerify.Code, recVerify.Body.String())
+	}
+
+	// 5. Caller-overridden OnSyncTask on Coordinator must NOT be clobbered by default fallback.
+	customCalled := false
+	customCoord := mesh.NewCoordinator(mesh.CoordinatorConfig{
+		JoinSecret: "custom-secret",
+		Broker:     eng.Broker(),
+		OnSyncTask: func(_ context.Context, _ mesh.SyncRequest) (mesh.SyncResponse, error) {
+			customCalled = true
+			return mesh.SyncResponse{OK: true, Data: json.RawMessage(`{"custom":true}`)}, nil
+		},
+	})
+	eng.AttachMeshCoordinator(customCoord)
+	reqCustomJoin := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/mesh/join", strings.NewReader(`{"node_id":"worker-custom"}`))
+	reqCustomJoin.Header.Set("Content-Type", "application/json")
+	reqCustomJoin.Header.Set("Authorization", "Bearer custom-secret")
+	recCustomJoin := httptest.NewRecorder()
+	h.ServeHTTP(recCustomJoin, reqCustomJoin)
+	var customJoin mesh.JoinResponse
+	_ = json.Unmarshal(recCustomJoin.Body.Bytes(), &customJoin)
+
+	reqCustomRPC := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/mesh/rpc", strings.NewReader(`{"op":"board.status","project":"mesh-proj"}`))
+	reqCustomRPC.Header.Set("Content-Type", "application/json")
+	reqCustomRPC.Header.Set("Authorization", "Bearer "+customJoin.NodeToken)
+	recCustomRPC := httptest.NewRecorder()
+	h.ServeHTTP(recCustomRPC, reqCustomRPC)
+	if recCustomRPC.Code != http.StatusOK || !customCalled {
+		t.Fatalf("expected caller-overridden OnSyncTask to run, code=%d called=%v", recCustomRPC.Code, customCalled)
+	}
+}
+
+func TestProjectGraphEndpointReadOnlyFailClosedAndPopulated(t *testing.T) {
+	dir := t.TempDir()
+	store, err := hive.NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	eng := NewWithOptions(Options{Version: "3.0.0-test", AdminToken: "graph-secret", Hive: store})
+	defer eng.Close()
+	h := eng.Handler()
+
+	// 1. Fail-closed auth check.
+	recUnauth := httptest.NewRecorder()
+	h.ServeHTTP(recUnauth, httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/v1/projects/demo/graph", nil))
+	if recUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("GET graph unauth = %d, want 401", recUnauth.Code)
+	}
+
+	// 2. Invalid/reserved slug returns 400.
+	reqBad := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/v1/projects/_global/graph", nil)
+	reqBad.Header.Set("Authorization", "Bearer graph-secret")
+	recBad := httptest.NewRecorder()
+	h.ServeHTTP(recBad, reqBad)
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("GET _global graph = %d, want 400", recBad.Code)
+	}
+
+	// 3. Missing project returns 404 with zero disk side effects.
+	reqMiss := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/v1/projects/never-created/graph", nil)
+	reqMiss.Header.Set("Authorization", "Bearer graph-secret")
+	recMiss := httptest.NewRecorder()
+	h.ServeHTTP(recMiss, reqMiss)
+	if recMiss.Code != http.StatusNotFound {
+		t.Fatalf("GET nonexistent graph = %d, want 404 (%s)", recMiss.Code, recMiss.Body.String())
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("read-only graph GET created disk entries: len=%d err=%v", len(entries), err)
+	}
+
+	// 4. Populate project memory and verify live graph snapshot & summary.
+	reqRec := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/projects/record", strings.NewReader(`{"project":"alpha-graph","endpoint":"/api/public/debug-config","severity":"medium","title":"Signing salt disclosure"}`))
+	reqRec.Header.Set("Content-Type", "application/json")
+	reqRec.Header.Set("Authorization", "Bearer graph-secret")
+	recRec := httptest.NewRecorder()
+	h.ServeHTTP(recRec, reqRec)
+	if recRec.Code != http.StatusOK {
+		t.Fatalf("POST record = %d: %s", recRec.Code, recRec.Body.String())
+	}
+
+	reqGraph := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/api/v1/projects/alpha-graph/graph", nil)
+	reqGraph.Header.Set("Authorization", "Bearer graph-secret")
+	recGraph := httptest.NewRecorder()
+	h.ServeHTTP(recGraph, reqGraph)
+	if recGraph.Code != http.StatusOK {
+		t.Fatalf("GET populated graph = %d: %s", recGraph.Code, recGraph.Body.String())
+	}
+	var out struct {
+		Project  string         `json:"project"`
+		Snapshot graph.Snapshot `json:"snapshot"`
+		Summary  graph.Summary  `json:"summary"`
+	}
+	if err := json.Unmarshal(recGraph.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode graph response: %v", err)
+	}
+	if out.Project != "alpha-graph" || out.Summary.NodeCount == 0 || len(out.Snapshot.Nodes) == 0 {
+		t.Fatalf("unexpected graph response: %+v", out)
+	}
+}
+
+func TestSwarmBoardStaleFenceEpochReturns409MeshEpochStale(t *testing.T) {
+	store, err := hive.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	eng := NewWithOptions(Options{Version: "3.0.0-test", AdminToken: "epoch-secret", Hive: store})
+	defer eng.Close()
+	h := eng.Handler()
+
+	postBoard := func(path, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1"+path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer epoch-secret")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	recAdd := postBoard("/api/v1/swarm/board", `{"project":"epoch-proj","action":"add","title":"Check admin payout","priority":"P0"}`)
+	if recAdd.Code != http.StatusOK {
+		t.Fatalf("add = %d: %s", recAdd.Code, recAdd.Body.String())
+	}
+	var addOut hive.BoardResult
+	_ = json.Unmarshal(recAdd.Body.Bytes(), &addOut)
+
+	recClaim1 := postBoard("/api/v1/swarm/board", `{"project":"epoch-proj","action":"claim","task_id":"`+addOut.Task.ID+`","agent_id":"a1"}`)
+	var c1 hive.BoardResult
+	_ = json.Unmarshal(recClaim1.Body.Bytes(), &c1)
+	if c1.Task.FenceEpoch == 0 {
+		t.Fatalf("expected non-zero initial fence_epoch")
+	}
+
+	_ = postBoard("/api/v1/swarm/board", `{"project":"epoch-proj","action":"release","task_id":"`+addOut.Task.ID+`","agent_id":"a1"}`)
+	_ = postBoard("/api/v1/swarm/board", `{"project":"epoch-proj","action":"claim","task_id":"`+addOut.Task.ID+`","agent_id":"a2"}`)
+
+	for _, path := range []string{"/api/v1/swarm/board", "/api/v1/projects/board"} {
+		recStale := postBoard(path, `{"project":"epoch-proj","action":"complete","task_id":"`+addOut.Task.ID+`","agent_id":"a2","fence_epoch":1}`)
+		if recStale.Code != http.StatusConflict {
+			t.Fatalf("%s stale epoch status = %d, want 409 (%s)", path, recStale.Code, recStale.Body.String())
+		}
+		var errEnv apperr.HTTPEnvelope
+		_ = json.Unmarshal(recStale.Body.Bytes(), &errEnv)
+		if errEnv.Code != "MESH_EPOCH_STALE" || !errEnv.Retryable {
+			t.Fatalf("%s unexpected stale epoch envelope: %+v", path, errEnv)
+		}
+	}
+}
+
+func TestValidateAutoSealsProofReceiptAndBroadcastsEvent(t *testing.T) {
+	dir := t.TempDir()
+	store, err := hive.NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	eng := NewWithOptions(Options{
+		Version:    "3.0.0-test",
+		AdminToken: "val-secret",
+		Hive:       store,
+		Broker:     mesh.NewBroker(mesh.BrokerConfig{DisableKeepalive: true}),
+	})
+	defer eng.Close()
+	h := eng.Handler()
+
+	// 1. Validate without project_slug/session_id must NOT create any proof vault directories on disk.
+	reqPlain := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/validate", strings.NewReader(`{"target_url":"https://plain.example/api","layer":"L2_BACKEND","method":"M1_AUTH","http_method":"GET","status_code":200,"request_raw":"GET /api HTTP/1.1","response_body":"{\"ok\":true}"}`))
+	reqPlain.Header.Set("Content-Type", "application/json")
+	reqPlain.Header.Set("Authorization", "Bearer val-secret")
+	recPlain := httptest.NewRecorder()
+	h.ServeHTTP(recPlain, reqPlain)
+	if recPlain.Code != http.StatusOK {
+		t.Fatalf("plain validate = %d: %s", recPlain.Code, recPlain.Body.String())
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
+		t.Fatalf("validate without project_slug unexpectedly created %d dir entries", len(entries))
+	}
+
+	// 2. Validate with explicit project_slug auto-seals cpr1 receipt and broadcasts proof_sealed.
+	sub := eng.Broker().Subscribe(context.Background(), "swarm", eng.Broker().LatestID())
+	defer sub.Close()
+
+	reqSeal := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/validate", strings.NewReader(`{
+		"project_slug": "seal-proj",
+		"target_url": "https://seal.example/api/v2/invoices/1002",
+		"layer": "L2_BACKEND",
+		"method": "M1_AUTH",
+		"asset_tier": "A2_MED",
+		"http_method": "GET",
+		"status_code": 200,
+		"request_raw": "GET /api/v2/invoices/1002 HTTP/1.1\r\nAuthorization: Bearer tenant-a\r\n",
+		"response_body": "{\"invoice_id\":1002,\"tenant\":\"tenant-b\",\"ssn\":\"123-45-6789\",\"balance\":95000}",
+		"baseline": {"status_code": 403, "response_body": "{\"error\":\"forbidden\"}"}
+	}`))
+	reqSeal.Header.Set("Content-Type", "application/json")
+	reqSeal.Header.Set("Authorization", "Bearer val-secret")
+	recSeal := httptest.NewRecorder()
+	h.ServeHTTP(recSeal, reqSeal)
+	if recSeal.Code != http.StatusOK {
+		t.Fatalf("sealed validate = %d: %s", recSeal.Code, recSeal.Body.String())
+	}
+	var verdict validator.Verdict
+	if err := json.Unmarshal(recSeal.Body.Bytes(), &verdict); err != nil {
+		t.Fatalf("decode verdict: %v", err)
+	}
+	if verdict.Receipt == nil || verdict.Receipt.ReceiptHash == "" {
+		t.Fatalf("expected auto-sealed cpr1 Receipt on Verdict, got %+v", verdict)
+	}
+
+	// Confirm proof_sealed event was published to Broker.
+	sawSealed := false
+	for !sawSealed {
+		select {
+		case ev := <-sub.Events():
+			if ev.Type == "proof_sealed" {
+				sawSealed = true
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for proof_sealed event on broker")
+		}
+	}
+
+	// Verify exported bundle passes offline Ed25519 + RFC 6962 Merkle verification.
+	reqExp := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/projects/seal-proj/proofs/export", strings.NewReader(`{"redact":false}`))
+	reqExp.Header.Set("Content-Type", "application/json")
+	reqExp.Header.Set("Authorization", "Bearer val-secret")
+	recExp := httptest.NewRecorder()
+	h.ServeHTTP(recExp, reqExp)
+	if recExp.Code != http.StatusOK {
+		t.Fatalf("export seal-proj = %d: %s", recExp.Code, recExp.Body.String())
+	}
+	var bundle proof.Bundle
+	if err := json.Unmarshal(recExp.Body.Bytes(), &bundle); err != nil {
+		t.Fatalf("decode exported bundle: %v", err)
+	}
+	rep := proof.VerifyBundle(bundle, "")
+	if !rep.Verified || rep.ExitCode != proof.ExitValid || rep.ReceiptsChecked != 1 {
+		t.Fatalf("auto-sealed bundle failed offline verification: %+v", rep)
 	}
 }

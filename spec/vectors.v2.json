@@ -1,0 +1,94 @@
+{
+  "spec_version": "copatel-protocol/2.0",
+  "bandit_shadow_price_vectors": [
+    {"budget_usd": 12.0, "expect_lambda": 3792.75, "tolerance": 0.05},
+    {"budget_usd": 15.0, "expect_lambda": 3280.67, "tolerance": 0.05},
+    {"budget_usd": 50.0, "expect_lambda": 1500.00, "tolerance": 0.01},
+    {"budget_usd": 100.0, "expect_lambda": 955.92, "tolerance": 0.05},
+    {"budget_usd": 1000.0, "expect_lambda": 214.00, "tolerance": 0.05}
+  ],
+  "bandit_voi_vectors": [
+    {
+      "name": "case2_chain_unlocking_probe",
+      "pi0": 0.0153,
+      "rho_pos": 0.084,
+      "pi_pos": 0.16392857142857142,
+      "pi_neg": 0.0016703056768558952,
+      "crit_value_usd": 578000.0,
+      "verify_cost_usd": 1.5,
+      "probe_cost_usd": 0.15,
+      "shadow_price": 10000.0,
+      "expect_delta_ev_risk_usd": 6699.06,
+      "expect_voi_risk_usd": 5199.06,
+      "expect_should_probe": true
+    },
+    {
+      "name": "case3_falsification_spend_saving_probe",
+      "pi0": 0.0306,
+      "rho_pos": 0.118,
+      "pi_pos": 0.23338983050847458,
+      "pi_neg": 0.0034693877551020408,
+      "crit_value_usd": 578000.0,
+      "verify_cost_usd": 1.5,
+      "probe_cost_usd": 0.10,
+      "shadow_price": 10000.0,
+      "expect_delta_ev_risk_usd": 11461.32,
+      "expect_voi_risk_usd": 10461.32,
+      "expect_should_probe": true
+    },
+    {
+      "name": "case1_decision_irrelevant_probe",
+      "pi0": 0.50,
+      "rho_pos": 0.50,
+      "pi_pos": 0.80,
+      "pi_neg": 0.20,
+      "crit_value_usd": 578000.0,
+      "verify_cost_usd": 1.5,
+      "probe_cost_usd": 0.10,
+      "shadow_price": 10000.0,
+      "expect_delta_ev_risk_usd": 0.0,
+      "expect_voi_risk_usd": -1000.0,
+      "expect_should_probe": false
+    }
+  ],
+  "graph_cutset_vectors": [
+    {
+      "name": "disjunctive_diamond_exact_cutset",
+      "root_prob_a": 0.60,
+      "w_ab": 0.80,
+      "w_ac": 0.70,
+      "w_bd": 0.90,
+      "w_cd": 0.85,
+      "expect_posterior_d": 0.53196,
+      "expect_max_cutset": 1,
+      "expect_approx_lower_bound": false
+    }
+  ],
+  "proof_vectors": {
+    "canonical_json_input": "{ \"b\": 2, \"a\": [true, null, {\"z\": 1, \"a\": \"ok\"}] }",
+    "canonical_json_expect": "{\"a\":[true,null,{\"a\":\"ok\",\"z\":1}],\"b\":2}",
+    "genesis_project_slug": "acme-bank",
+    "genesis_exploration_id": "exp-acme-bank",
+    "expect_genesis_hash": "0362b42c16b269e258b93d4853c74e5ec2452312f12b96b218525bc2da011d17",
+    "merkle_leaf0_input": "copatel-leaf-0",
+    "merkle_leaf1_input": "copatel-leaf-1",
+    "expect_leaf0_hex": "40a2c0aa2e576d18ca3acadaaadeae990f36bdfb171bd9d38db770e4ef7689f5",
+    "expect_leaf1_hex": "1b549512cb49161224e280f0d7acad53d48c564dced9f6fd379c907281d37b08",
+    "expect_root01_hex": "bd44e22732174e3df248720ecbec74be0560fdc6b5e8cf03bcae7659e08b8e6c",
+    "expect_exit_codes": {
+      "valid": 0,
+      "tamper": 2,
+      "broken_chain": 3,
+      "bad_signature": 4
+    }
+  },
+  "mesh_auth_vectors": {
+    "key_hex": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "node_id": "worker-eu-1",
+    "issued_unix": 1799996400,
+    "ttl_seconds": 3600,
+    "expect_token": "cmn1.worker-eu-1.1800000000.4201a6f97ae8b58f8e95130a4773343a41215afd59596a968b192f561617a610",
+    "verify_valid_unix": 1799999000,
+    "verify_expired_unix": 1800000000
+  }
+}

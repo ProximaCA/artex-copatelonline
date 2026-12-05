@@ -88,6 +88,10 @@ func (e *Engine) handleProjectBoardPost(w http.ResponseWriter, r *http.Request) 
 	}
 	res, err := e.hive.SwarmBoardOp(in)
 	if err != nil {
+		if errors.Is(err, hive.ErrStaleFenceEpoch) {
+			writeDetailError(w, http.StatusConflict, apperr.New(codeMeshEpochStale, err.Error(), "Refresh the swarm board or re-claim the task to obtain the current fence_epoch.", true))
+			return
+		}
 		var conflict *hive.TaskClaimConflictError
 		if errors.As(err, &conflict) {
 			hint := "Omit task_id on claim to auto-assign the next available task."

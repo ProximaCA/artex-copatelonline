@@ -14,6 +14,6 @@ var version = buildversion.Default
 func main() {
 	if err := cli.Run(os.Args[1:], buildversion.Resolve(version), os.Stdout, os.Stderr); err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "copatel: %v\n", err)
-		os.Exit(1)
+		os.Exit(cli.ExitCodeOf(err))
 	}
 }

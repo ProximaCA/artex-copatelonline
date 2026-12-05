@@ -3,8 +3,8 @@ services:
     build:
       context: .
       args:
-        VERSION: ${COPATEL_VERSION:-v2.9.0}
-    image: copatel:${COPATEL_VERSION:-v2.9.0}
+        VERSION: ${COPATEL_VERSION:-v3.0.0}
+    image: copatel:${COPATEL_VERSION:-v3.0.0}
     ports:
       - "${COPATEL_BIND_ADDR:-127.0.0.1}:8790:8790"
     environment:
@@ -15,6 +15,27 @@ services:
       COPATEL_TRUST_PROXY: ${COPATEL_TRUST_PROXY:-false}
       COPATEL_ARTEX_URL: ${COPATEL_ARTEX_URL:-}
       COPATEL_ARTEX_TOKEN: ${COPATEL_ARTEX_TOKEN:-}
+    volumes:
+      - copatel_data:/data
+    restart: unless-stopped
+
+  copatel-mesh:
+    profiles: ["mesh"]
+    build:
+      context: .
+      args:
+        VERSION: ${COPATEL_VERSION:-v3.0.0}
+    image: copatel:${COPATEL_VERSION:-v3.0.0}
+    command: ["serve", "--host", "0.0.0.0", "--port", "8790", "--mesh", "--mesh-key-file", "/data/mesh.key", "--allow-h2c"]
+    ports:
+      - "${COPATEL_BIND_ADDR:-127.0.0.1}:8790:8790"
+    environment:
+      COPATEL_TELEMETRY_FILE: /data/telemetry.jsonl
+      COPATEL_PROJECTS_DIR: /data/projects
+      COPATEL_ADMIN_TOKEN: ${COPATEL_ADMIN_TOKEN:-}
+      COPATEL_MESH_JOIN_SECRET: ${COPATEL_MESH_JOIN_SECRET:-}
+      COPATEL_ALLOWED_HOSTS: ${COPATEL_ALLOWED_HOSTS:-}
+      COPATEL_TRUST_PROXY: ${COPATEL_TRUST_PROXY:-false}
     volumes:
       - copatel_data:/data
     restart: unless-stopped

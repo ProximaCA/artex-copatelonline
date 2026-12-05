@@ -1,6 +1,7 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -45,14 +46,28 @@ func (e *Engine) handleValidate(w http.ResponseWriter, r *http.Request) {
 		writeDetailError(w, code, apperr.FromHTTPGuard(code, msg))
 		return
 	}
-	var bundle validator.EvidenceBundle
-	if err := decodeBoundedJSONLimit(w, r, maxValidateBytes, &bundle); err != nil {
+	var rawPayload json.RawMessage
+	if err := decodeBoundedJSONLimit(w, r, maxValidateBytes, &rawPayload); err != nil {
 		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidJSON, "invalid JSON payload: "+err.Error(), "Send a valid JSON object matching EvidenceBundle (up to 2 MiB).", false))
 		return
 	}
+	var bundle validator.EvidenceBundle
+	if err := json.Unmarshal(rawPayload, &bundle); err != nil {
+		writeDetailError(w, http.StatusBadRequest, apperr.New(apperr.CodeInvalidJSON, "invalid JSON payload: "+err.Error(), "Send a valid JSON object matching EvidenceBundle (up to 2 MiB).", false))
+		return
+	}
+	var meta struct {
+		ProjectSlug string `json:"project_slug"`
+		Project     string `json:"project"`
+		SessionID   string `json:"session_id"`
+		ID          string `json:"id"`
+	}
+	_ = json.Unmarshal(rawPayload, &meta)
+
 	e.telemetry.TrackHTTP(r, "api_validate", "", bundle.Layer)
 	var evalOpts validator.EvalOptions
-	if e.authorizedProjectAccess(r) && e.rci != nil {
+	authed := e.authorizedProjectAccess(r)
+	if authed && e.rci != nil {
 		slugs := []string{hive.SlugifyTarget(bundle.TargetURL, "")}
 		if e.hive != nil {
 			slugs = append(slugs, e.hive.MatchingProjectSlugs(bundle.TargetURL)...)
@@ -64,14 +79,46 @@ func (e *Engine) handleValidate(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+
+	sealSlug := ""
+	if authed && e.hive != nil {
+		sealSlug = firstNonEmptyHTTP(meta.ProjectSlug, meta.Project)
+		if sealSlug == "" {
+			if sid := firstNonEmptyHTTP(meta.SessionID, meta.ID); sid != "" && e.registry != nil {
+				if sess, ok := e.registry.Get(sid); ok {
+					_, sealSlug = sess.TargetProject()
+				}
+			}
+		}
+		if sealSlug != "" {
+			vault, vErr := e.hive.OpenProofVault(sealSlug)
+			if vErr != nil {
+				writeProofError(w, vErr)
+				return
+			}
+			evalOpts.ProofVault = vault
+			evalOpts.ProjectSlug = sealSlug
+		}
+	}
+
 	verdict := validator.EvaluateWithOptions(bundle, evalOpts)
-	if e.hive != nil && e.authorizedProjectAccess(r) {
+	if e.hive != nil && authed {
 		if err := e.hive.RecordProofVerdict(bundle.TargetURL, verdict.Accepted, verdict.Reason); err != nil {
 			e.telemetry.TrackHTTP(r, "hive_persist_error", "", "validate")
 		}
 		if verdict.Accepted {
 			_ = e.refreshHTTPCheckpoint("", bundle.TargetURL, "", "", "verified HTTP proof")
 		}
+	}
+	if verdict.Receipt != nil {
+		e.publishSwarmEvent("proof_sealed", map[string]any{
+			"project_slug":       sealSlug,
+			"receipt_hash":       verdict.Receipt.ReceiptHash,
+			"seq":                verdict.Receipt.Seq,
+			"layer":              bundle.Layer,
+			"accepted":           verdict.Accepted,
+			"expected_value_usd": verdict.ExpectedValueUSD,
+		})
 	}
 	e.publishSwarmEvent("proof.validated", map[string]any{
 		"layer":                  bundle.Layer,

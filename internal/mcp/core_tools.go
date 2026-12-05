@@ -18,69 +18,6 @@ import (
 	"github.com/ProximaCA/artex-copatelonline/internal/validator"
 )
 
-type mcpAuthorizeArgs struct {
-	SessionID    string   `json:"session_id"`
-	ID           string   `json:"id"`
-	Session      string   `json:"session"`
-	Wave         int      `json:"wave"`
-	Method       string   `json:"method"`
-	AssetTier    string   `json:"asset_tier"`
-	BranchKey    string   `json:"branch_key"`
-	Branch       string   `json:"branch"`
-	TargetID     string   `json:"target_id"`
-	Endpoint     string   `json:"endpoint"`
-	Route        string   `json:"route"`
-	Path         string   `json:"path"`
-	CostUSD      *float64 `json:"cost_usd"`
-	Cost         *float64 `json:"cost"`
-	EstimatedEV  *float64 `json:"estimated_ev_usd"`
-	EstimatedEV2 *float64 `json:"estimated_ev"`
-	EV           *float64 `json:"ev"`
-	Tokens       int64    `json:"tokens"`
-	MadeProgress bool     `json:"made_progress"`
-	Hypothesis   string   `json:"hypothesis"`
-}
-
-func (a mcpAuthorizeArgs) resolvedSessionID() string {
-	for _, v := range []string{a.SessionID, a.ID, a.Session} {
-		if trimmed := strings.TrimSpace(v); trimmed != "" {
-			return trimmed
-		}
-	}
-	return ""
-}
-
-func (a mcpAuthorizeArgs) resolvedBranch() string {
-	return firstNonEmpty(a.BranchKey, a.Branch, a.TargetID)
-}
-
-func (a mcpAuthorizeArgs) resolvedEndpoint() string {
-	return firstNonEmpty(a.Endpoint, a.Route, a.Path)
-}
-
-func (a mcpAuthorizeArgs) resolvedCost() float64 {
-	if a.CostUSD != nil {
-		return *a.CostUSD
-	}
-	if a.Cost != nil {
-		return *a.Cost
-	}
-	return 0
-}
-
-func (a mcpAuthorizeArgs) resolvedEV() float64 {
-	if a.EstimatedEV != nil {
-		return *a.EstimatedEV
-	}
-	if a.EstimatedEV2 != nil {
-		return *a.EstimatedEV2
-	}
-	if a.EV != nil {
-		return *a.EV
-	}
-	return 0
-}
-
 func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawMessage, httpReq *http.Request) toolResult {
 	if len(bytes.TrimSpace(rawArgs)) == 0 {
 		rawArgs = []byte("{}")
@@ -95,6 +32,9 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		if req.BudgetUSD < 0 || req.TokenBudget < 0 || req.MaxWorkers < 0 {
 			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, "budget_usd, token_budget, and max_workers must be non-negative", "Provide non-negative numeric values.", false))
 		}
+		if !isValidPolicyModeArg(req.PolicyMode) {
+			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, "invalid policy_mode: "+string(req.PolicyMode), "Use thompson_whittle, ucb_ev, or static_legacy.", false))
+		}
 		plan := planner.Compute(req, s.fetchPool(ctx))
 		return okTool(plan)
 
@@ -103,32 +43,93 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		if err := json.Unmarshal(rawArgs, &bundle); err != nil {
 			return errToolDetail(apperr.New(apperr.CodeInvalidJSON, "invalid arguments: "+err.Error(), "Pass a valid JSON object matching copatel_validate inputSchema.", false))
 		}
-		var evalOpts validator.EvalOptions
-		if s.canAccessProject(httpReq) && s.cfg.RCI != nil {
-			slugs := []string{hive.SlugifyTarget(bundle.TargetURL, "")}
-			if s.cfg.Hive != nil {
-				slugs = append(slugs, s.cfg.Hive.MatchingProjectSlugs(bundle.TargetURL)...)
+		var meta struct {
+			ProjectSlug string `json:"project_slug"`
+			Project     string `json:"project"`
+			ProjectID   string `json:"project_id"`
+			SessionID   string `json:"session_id"`
+			ID          string `json:"id"`
+		}
+		_ = json.Unmarshal(rawArgs, &meta)
+		var (
+			evalOpts validator.EvalOptions
+			sess     *validator.Session
+			projSlug string
+		)
+		if s.canAccessProject(httpReq) {
+			sid := firstNonEmpty(meta.SessionID, meta.ID)
+			if sid != "" {
+				var ok bool
+				sess, ok = s.cfg.Registry.Get(sid)
+				if !ok {
+					return errToolDetail(apperr.New(apperr.CodeSessionNotFound, "session not found: "+sid, "Start a new session with copatel_session_start or omit session_id.", false))
+				}
+				_, projSlug = sess.TargetProject()
+				evalOpts.ExplorationID = sess.Exploration()
 			}
-			for _, slug := range slugs {
-				if pol, ok := s.cfg.RCI.ActivePolicy(slug); ok && pol.RequireBaselineProof {
-					evalOpts.RequireBaselineProof = true
-					break
+			explicitProj := firstNonEmpty(meta.ProjectSlug, meta.Project, meta.ProjectID)
+			if explicitProj != "" {
+				projSlug = explicitProj
+			}
+			if s.cfg.RCI != nil {
+				var slugs []string
+				if projSlug != "" {
+					slugs = append(slugs, hive.SlugifyTarget("", projSlug))
+				}
+				slugs = append(slugs, hive.SlugifyTarget(bundle.TargetURL, ""))
+				if s.cfg.Hive != nil {
+					slugs = append(slugs, s.cfg.Hive.MatchingProjectSlugs(bundle.TargetURL)...)
+				}
+				for _, slug := range slugs {
+					if pol, ok := s.cfg.RCI.ActivePolicy(slug); ok && pol.RequireBaselineProof {
+						evalOpts.RequireBaselineProof = true
+						break
+					}
+				}
+			}
+			if s.cfg.Hive != nil {
+				vaultSlug := projSlug
+				if vaultSlug == "" && bundle.TargetURL != "" {
+					if matched := s.cfg.Hive.MatchingProjectSlugs(bundle.TargetURL); len(matched) > 0 {
+						vaultSlug = matched[0]
+					}
+				}
+				if vaultSlug != "" {
+					v, vErr := s.cfg.Hive.OpenProofVault(vaultSlug)
+					if vErr != nil {
+						if explicitProj != "" {
+							return errToolDetail(apperr.New(apperr.CodeInvalidArgument, vErr.Error(), "Provide a valid project_slug without path traversal.", false))
+						}
+					} else if v != nil {
+						canonSlug := hive.SlugifyTarget("", vaultSlug)
+						evalOpts.ProofVault = v
+						evalOpts.ProjectSlug = canonSlug
+						if evalOpts.ExplorationID == "" {
+							evalOpts.ExplorationID = hive.DefaultExplorationID(canonSlug)
+						}
+					}
 				}
 			}
 		}
-		verdict := validator.EvaluateWithOptions(bundle, evalOpts)
+		var verdict validator.Verdict
+		if sess != nil {
+			verdict = sess.EvaluateWithOptions(bundle, evalOpts)
+		} else {
+			verdict = validator.EvaluateWithOptions(bundle, evalOpts)
+		}
 		if s.cfg.Hive != nil && s.canAccessProject(httpReq) {
 			if err := s.cfg.Hive.RecordProofVerdict(bundle.TargetURL, verdict.Accepted, verdict.Reason); err != nil {
 				s.recordEvent(httpReq, "hive_persist_error", "", "validate")
 			}
 			if verdict.Accepted {
+				actSlug := hive.SlugifyTarget(bundle.TargetURL, projSlug)
 				s.recordMCPAgentActivity(httpReq, hive.AgentActivityInput{
 					Role:           hive.RoleGuard,
-					ProjectSlug:    hive.SlugifyTarget(bundle.TargetURL, ""),
+					ProjectSlug:    actSlug,
 					Status:         "working",
 					VerifiedProofs: 1,
 				})
-				_ = s.refreshUsefulCheckpoint(httpReq, "", bundle.TargetURL, "", "", "verified HTTP proof")
+				_ = s.refreshUsefulCheckpoint(httpReq, firstNonEmpty(meta.SessionID, meta.ID), bundle.TargetURL, projSlug, "", "verified HTTP proof")
 			}
 		}
 		return okTool(verdict)
@@ -146,6 +147,9 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		}
 		if req.BudgetUSD < 0 || req.TokenBudget < 0 || req.MaxWorkers < 0 {
 			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, "budget_usd, token_budget, and max_workers must be non-negative", "Provide non-negative numeric values.", false))
+		}
+		if !isValidPolicyModeArg(req.PolicyMode) {
+			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, "invalid policy_mode: "+string(req.PolicyMode), "Use thompson_whittle, ucb_ev, or static_legacy.", false))
 		}
 		if strings.TrimSpace(req.TargetURL) != "" {
 			cleanTarget, targetErr := ValidateTargetURL(req.TargetURL)
@@ -369,11 +373,18 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			workers = 10
 		}
 		mode := firstNonEmpty(explicitMode, pm.EffectiveMode())
-		return okTool(map[string]any{
+		out := map[string]any{
 			"memory":            pm,
 			"colony_roles":      hive.AssignColonyRolesForMode(workers, mode),
 			"global_cheatsheet": s.cfg.Hive.TopCheatsheetLines(8),
-		})
+		}
+		if _, gSum, gErr := s.cfg.Hive.ProjectGraph(pm.ProjectSlug); gErr == nil {
+			out["graph_summary"] = gSum
+		}
+		if recs, pErr := s.cfg.Hive.ListProofReceipts(pm.ProjectSlug); pErr == nil {
+			out["proof_count"] = len(recs)
+		}
+		return okTool(out)
 
 	case "copatel_memory_record":
 		if httpReq != nil && (s.cfg.ProjectAuth == nil || !s.cfg.ProjectAuth(httpReq)) {

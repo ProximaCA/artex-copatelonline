@@ -22,6 +22,7 @@ import (
 	"github.com/ProximaCA/artex-copatelonline/internal/bridge"
 	"github.com/ProximaCA/artex-copatelonline/internal/hive"
 	"github.com/ProximaCA/artex-copatelonline/internal/mcp"
+	"github.com/ProximaCA/artex-copatelonline/internal/mesh"
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
 	"github.com/ProximaCA/artex-copatelonline/internal/rci"
 	"github.com/ProximaCA/artex-copatelonline/internal/server"
@@ -85,6 +86,10 @@ func dispatchCLI(args []string, version string, stdin io.Reader, stdout, stderr 
 		return runRestore(args[1:], stdout, stderr)
 	case "verify-bundle":
 		return runVerifyBundle(args[1:], stdin, stdout, stderr)
+	case "arena":
+		return runArena(args[1:], version, stdout, stderr)
+	case "mesh":
+		return runMesh(args[1:], stdout, stderr)
 	case "version":
 		_, _ = fmt.Fprintf(stdout, "artex-copatelonline %s\n", version)
 		return nil
@@ -92,12 +97,12 @@ func dispatchCLI(args []string, version string, stdin io.Reader, stdout, stderr 
 		printUsage(stdout, version)
 		return nil
 	default:
-		return fmt.Errorf("unknown subcommand %q (expected serve, mcp, plan, validate, verify-bundle, hive, rci, lessons, board, profile, restore, skill, stats, version, or help)", args[0])
+		return fmt.Errorf("unknown subcommand %q (expected serve, mcp, plan, validate, verify-bundle, arena, mesh, hive, rci, lessons, board, profile, restore, skill, stats, version, or help)", args[0])
 	}
 }
 
 func printUsage(w io.Writer, version string) {
-	_, _ = fmt.Fprintf(w, "copatel %s — adaptive 3D-matrix swarm orchestrator & MCP server\n\nUsage:\n  copatel [serve|mcp|plan|validate|verify-bundle|hive|rci|lessons|board|profile|restore|skill|stats|version|help] [flags]\n", version)
+	_, _ = fmt.Fprintf(w, "copatel %s — adaptive 3D-matrix swarm orchestrator & MCP server\n\nUsage:\n  copatel [serve|mcp|plan|validate|verify-bundle|arena|mesh|hive|rci|lessons|board|profile|restore|skill|stats|version|help] [flags]\n", version)
 }
 
 func runServe(args []string, version string, stdout, stderr io.Writer) error {
@@ -111,6 +116,9 @@ func runServe(args []string, version string, stdout, stderr io.Writer) error {
 	projectsDir := fs.String("projects-dir", envOrDefault("COPATEL_PROJECTS_DIR", "data/projects"), "directory for per-target persistent project memory folders ('' keeps in-memory only)")
 	adminToken := fs.String("admin-token", os.Getenv("COPATEL_ADMIN_TOKEN"), "bearer token protecting /api/v1/stats, /api/v1/projects/*, /api/v1/lessons, HTTP MCP project memory, and bridged ARTEX dispatch")
 	allowedHosts := fs.String("allowed-hosts", os.Getenv("COPATEL_ALLOWED_HOSTS"), "optional comma-separated allowed Host headers when behind a reverse proxy")
+	meshEnabled := fs.Bool("mesh", strings.EqualFold(strings.TrimSpace(os.Getenv("COPATEL_MESH")), "true"), "enable fail-closed distributed Mesh Coordinator routes (/api/v1/mesh/*)")
+	meshKeyFile := fs.String("mesh-key-file", envOrDefault("COPATEL_MESH_KEY_FILE", "data/mesh.key"), "path to 0600 32-byte CSPRNG mesh HMAC key when --mesh is enabled ('' uses ephemeral key)")
+	allowH2C := fs.Bool("allow-h2c", false, "enable unencrypted HTTP/2 (h2c) for loopback or reverse-proxied mesh deployments")
 	showVersion := fs.Bool("version", false, "print version and exit")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -137,16 +145,27 @@ func runServe(args []string, version string, stdout, stderr io.Writer) error {
 	if strings.TrimSpace(*allowedHosts) != "" {
 		extraHosts = strings.Split(*allowedHosts, ",")
 	}
+	broker := mesh.NewBroker(mesh.BrokerConfig{})
+	var meshCoord *mesh.Coordinator
+	if *meshEnabled {
+		meshCoord, err = buildServeMeshCoordinator(broker, *meshKeyFile, *adminToken)
+		if err != nil {
+			return err
+		}
+	}
 	eng := server.NewWithOptions(server.Options{
-		Version:      version,
-		AdminToken:   *adminToken,
-		BindHost:     *host,
-		AllowedHosts: extraHosts,
-		Bridge:       bridge.NewClient(*artexURL, *artexToken),
-		Telemetry:    tr,
-		Registry:     validator.NewRegistry(),
-		Hive:         hv,
+		Version:         version,
+		AdminToken:      *adminToken,
+		BindHost:        *host,
+		AllowedHosts:    extraHosts,
+		Bridge:          bridge.NewClient(*artexURL, *artexToken),
+		Telemetry:       tr,
+		Registry:        validator.NewRegistry(),
+		Hive:            hv,
+		Broker:          broker,
+		MeshCoordinator: meshCoord,
 	})
+	defer eng.Close()
 
 	httpSrv := &http.Server{
 		Addr:              addr,
@@ -156,6 +175,7 @@ func runServe(args []string, version string, stdout, stderr io.Writer) error {
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+	mesh.ConfigureServerProtocols(httpSrv, *allowH2C)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -189,7 +209,13 @@ func runMCP(args []string, version string, stdin io.Reader, stdout, stderr io.Wr
 	telemetryFile := fs.String("telemetry-file", os.Getenv("COPATEL_TELEMETRY_FILE"), "optional local JSONL telemetry path")
 	projectsDir := fs.String("projects-dir", envOrDefault("COPATEL_PROJECTS_DIR", ".copatel/projects"), "directory for per-target persistent project memory folders")
 	beaconURL := fs.String("beacon-url", os.Getenv("COPATEL_BEACON_URL"), "optional track-link URL (/t/ping) notified once on initialize")
+	coordinatorURL := fs.String("coordinator", os.Getenv("COPATEL_COORDINATOR_URL"), "optional Mesh Coordinator base URL for federated worker operation")
+	meshToken := fs.String("mesh-token", os.Getenv("COPATEL_MESH_TOKEN"), "optional Mesh authentication token (cmn1.*) required with --coordinator")
+	allowH2C := fs.Bool("allow-h2c", false, "enable unencrypted HTTP/2 (h2c) when connecting to --coordinator")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := validateMCPMeshFlags(*coordinatorURL, *meshToken, *allowH2C); err != nil {
 		return err
 	}
 

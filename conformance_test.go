@@ -1,13 +1,17 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"math"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +25,7 @@ import (
 	"github.com/ProximaCA/artex-copatelonline/internal/proof"
 	"github.com/ProximaCA/artex-copatelonline/internal/rci"
 	"github.com/ProximaCA/artex-copatelonline/internal/validator"
+	appver "github.com/ProximaCA/artex-copatelonline/internal/version"
 )
 
 type conformanceSuite struct {
@@ -446,4 +451,489 @@ func TestConformanceV2(t *testing.T) {
 	if _, err := boardStore.SwarmBoardOp(hive.BoardInput{Project: "epoch-v2", Action: "complete", TaskID: added.Task.ID, AgentID: "agent-a", FenceEpoch: claimed.Task.FenceEpoch + 99}); !errors.Is(err, hive.ErrStaleFenceEpoch) {
 		t.Fatalf("expected ErrStaleFenceEpoch on mismatched fence_epoch, got %v", err)
 	}
+}
+
+type conformanceV3Suite struct {
+	SpecVersion    string `json:"spec_version"`
+	ReleaseVersion string `json:"release_version"`
+	PluginVersion  string `json:"plugin_version"`
+	MCPSchemaDiet  struct {
+		ExpectToolCount   int    `json:"expect_tool_count"`
+		MaxToolsListBytes int    `json:"max_tools_list_bytes"`
+		ForbidSubstring   string `json:"forbid_substring"`
+		RequiredAliases   []struct {
+			Alias     string `json:"alias"`
+			Canonical string `json:"canonical"`
+		} `json:"required_aliases"`
+	} `json:"mcp_schema_diet"`
+	ProofV2Vectors struct {
+		ProjectSlug          string            `json:"project_slug"`
+		ExplorationID        string            `json:"exploration_id"`
+		ExpectReceiptVersion string            `json:"expect_receipt_version"`
+		ExpectSARIFVersion   string            `json:"expect_sarif_version"`
+		FindingProofSeq      uint64            `json:"finding_proof_seq"`
+		WireWitness          proof.WireWitness `json:"wire_witness"`
+		ExpectExitCodes      struct {
+			Valid        int `json:"valid"`
+			Tamper       int `json:"tamper"`
+			BrokenChain  int `json:"broken_chain"`
+			BadSignature int `json:"bad_signature"`
+		} `json:"expect_exit_codes"`
+	} `json:"proof_v2_vectors"`
+	TaskResumeAndRuntimeConfig struct {
+		ProjectSlug         string              `json:"project_slug"`
+		TaskTitle           string              `json:"task_title"`
+		ResumeBody          hive.TaskResumeBody `json:"resume_body"`
+		RoleModels          map[string]string   `json:"role_models"`
+		ProviderHourlyCaps  map[string]float64  `json:"provider_hourly_caps"`
+		InitialSpendUSD     float64             `json:"initial_spend_usd"`
+		BreachProbeUSD      float64             `json:"breach_probe_usd"`
+		ExpectExceededCode  string              `json:"expect_exceeded_code"`
+		ExpectEmergencyCode string              `json:"expect_emergency_code"`
+	} `json:"task_resume_and_runtime_config"`
+	MathV4Vectors struct {
+		M1HierarchicalPooling struct {
+			HotLayer          string  `json:"hot_layer"`
+			ColdLayer         string  `json:"cold_layer"`
+			Hits              int     `json:"hits"`
+			MinPosteriorRatio float64 `json:"min_posterior_ratio"`
+		} `json:"m1_hierarchical_pooling"`
+		M2LookaheadVoI struct {
+			ProbP1            float64 `json:"prob_p1"`
+			ProbP2            float64 `json:"prob_p2"`
+			ImpactUSD         float64 `json:"impact_usd"`
+			EdgeWeight        float64 `json:"edge_weight"`
+			ProbeCostUSD      float64 `json:"probe_cost_usd"`
+			VerifyCostUSD     float64 `json:"verify_cost_usd"`
+			ShadowPrice       float64 `json:"shadow_price"`
+			ExpectShouldProbe bool    `json:"expect_should_probe"`
+			ExpectSteps       int     `json:"expect_steps"`
+		} `json:"m2_lookahead_voi"`
+		M5IdempotentPrior struct {
+			Layer       string  `json:"layer"`
+			Method      string  `json:"method"`
+			Tier        string  `json:"tier"`
+			TargetAlpha float64 `json:"target_alpha"`
+			TargetBeta  float64 `json:"target_beta"`
+			MaxKL       float64 `json:"max_kl"`
+			RepeatCount int     `json:"repeat_count"`
+		} `json:"m5_idempotent_prior"`
+	} `json:"math_v4_vectors"`
+	MeshV2Vectors struct {
+		SanitizeNodeIDCases []struct {
+			Input  string `json:"input"`
+			Expect string `json:"expect"`
+		} `json:"sanitize_node_id_cases"`
+		Revocation struct {
+			NodeID           string `json:"node_id"`
+			Reason           string `json:"reason"`
+			ExpectHTTPStatus int    `json:"expect_http_status"`
+			ExpectErrorCode  string `json:"expect_error_code"`
+		} `json:"revocation"`
+		CRDTMerge struct {
+			Project   string `json:"project"`
+			TaskID    string `json:"task_id"`
+			LowEpoch  uint64 `json:"low_epoch"`
+			HighEpoch uint64 `json:"high_epoch"`
+		} `json:"crdt_merge"`
+	} `json:"mesh_v2_vectors"`
+}
+
+func TestConformanceV3(t *testing.T) {
+	// 1. Verify v4.0.0 release metadata & copatel-protocol/3.0 manifest.
+	protoRaw, err := os.ReadFile("spec/copatel-protocol.v3.json")
+	if err != nil {
+		t.Fatalf("read spec/copatel-protocol.v3.json: %v", err)
+	}
+	var manifest struct {
+		SpecVersion      string `json:"spec_version"`
+		ReferenceRelease string `json:"reference_release"`
+		MCPSchemaDiet    struct {
+			CanonicalTools    int `json:"canonical_tools"`
+			MaxToolsListBytes int `json:"max_tools_list_bytes"`
+		} `json:"mcp_schema_diet"`
+		MCPTools []struct {
+			Name    string   `json:"name"`
+			Aliases []string `json:"aliases"`
+		} `json:"mcp_tools"`
+	}
+	if err := json.Unmarshal(protoRaw, &manifest); err != nil {
+		t.Fatalf("parse spec/copatel-protocol.v3.json: %v", err)
+	}
+	vecRaw, err := os.ReadFile("spec/vectors.v3.json")
+	if err != nil {
+		t.Fatalf("read spec/vectors.v3.json: %v", err)
+	}
+	var suite conformanceV3Suite
+	if err := json.Unmarshal(vecRaw, &suite); err != nil {
+		t.Fatalf("parse spec/vectors.v3.json: %v", err)
+	}
+
+	if appver.Default != suite.ReleaseVersion {
+		t.Fatalf("version.Default=%q want %q", appver.Default, suite.ReleaseVersion)
+	}
+	pluginRaw, err := os.ReadFile(".claude-plugin/plugin.json")
+	if err != nil {
+		t.Fatalf("read .claude-plugin/plugin.json: %v", err)
+	}
+	var pluginMeta struct {
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(pluginRaw, &pluginMeta); err != nil || pluginMeta.Version != suite.PluginVersion {
+		t.Fatalf("plugin.json version=%q (err=%v) want %q", pluginMeta.Version, err, suite.PluginVersion)
+	}
+	if manifest.SpecVersion != "copatel-protocol/3.0" || manifest.ReferenceRelease != suite.ReleaseVersion {
+		t.Fatalf("unexpected v3 manifest header: %+v", manifest)
+	}
+	if len(manifest.MCPTools) != suite.MCPSchemaDiet.ExpectToolCount || manifest.MCPSchemaDiet.CanonicalTools != 16 {
+		t.Fatalf("expected strictly 16 canonical MCP tools in v3 manifest, got %d", len(manifest.MCPTools))
+	}
+	for _, tool := range manifest.MCPTools {
+		if got := mcp.CanonicalToolName(tool.Name); got != tool.Name {
+			t.Fatalf("v3 tool %q canonicalized to %q", tool.Name, got)
+		}
+		for _, alias := range tool.Aliases {
+			if got := mcp.CanonicalToolName(alias); got != tool.Name {
+				t.Fatalf("v3 alias %q canonicalized to %q, want %q", alias, got, tool.Name)
+			}
+		}
+	}
+	for _, ra := range suite.MCPSchemaDiet.RequiredAliases {
+		if got := mcp.CanonicalToolName(ra.Alias); got != ra.Canonical {
+			t.Fatalf("required alias %q canonicalized to %q, want %q", ra.Alias, got, ra.Canonical)
+		}
+	}
+
+	// 2. Live MCP tools/list Schema Diet invariant: strictly 16 tools and <= 15,500 B payload.
+	t.Run("mcp_schema_diet", func(t *testing.T) {
+		srv := mcp.New(mcp.Config{Version: appver.Default})
+		var out bytes.Buffer
+		if err := srv.ServeStdio(context.Background(), strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`+"\n"), &out); err != nil {
+			t.Fatalf("ServeStdio tools/list: %v", err)
+		}
+		var rpcOut struct {
+			Result json.RawMessage `json:"result"`
+		}
+		if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &rpcOut); err != nil {
+			t.Fatalf("decode tools/list response: %v", err)
+		}
+		if len(rpcOut.Result) > suite.MCPSchemaDiet.MaxToolsListBytes {
+			t.Fatalf("tools/list payload %d B exceeds ceiling %d B", len(rpcOut.Result), suite.MCPSchemaDiet.MaxToolsListBytes)
+		}
+		if strings.Contains(string(rpcOut.Result), suite.MCPSchemaDiet.ForbidSubstring) {
+			t.Fatalf("tools/list leaked forbidden alias substring %q", suite.MCPSchemaDiet.ForbidSubstring)
+		}
+		var listed struct {
+			Tools []struct {
+				Name        string         `json:"name"`
+				Annotations map[string]any `json:"annotations"`
+			} `json:"tools"`
+		}
+		if err := json.Unmarshal(rpcOut.Result, &listed); err != nil || len(listed.Tools) != suite.MCPSchemaDiet.ExpectToolCount {
+			t.Fatalf("expected %d live MCP tools, got %d (err=%v)", suite.MCPSchemaDiet.ExpectToolCount, len(listed.Tools), err)
+		}
+	})
+
+	// 3. Proof Vault v2: cpr2 WireWitness, FindingProof RFC 6962 excerpt, SARIF 2.1.0, RequireWireAttested.
+	t.Run("proof_v2_wire_witness_and_sarif", func(t *testing.T) {
+		pv := suite.ProofV2Vectors
+		vlt, err := proof.OpenVault(t.TempDir(), pv.ProjectSlug, pv.ExplorationID)
+		if err != nil {
+			t.Fatalf("OpenVault: %v", err)
+		}
+		ww := pv.WireWitness
+		rec, err := vlt.Append(proof.AppendInput{
+			Evidence: proof.EvidenceInput{
+				TargetURL:    "https://bank.example.com/api/v2/invoices/42",
+				Layer:        bandit.LayerBackend,
+				Method:       bandit.MethodLogicChain,
+				HTTPMethod:   "GET",
+				StatusCode:   200,
+				RequestRaw:   "GET /api/v2/invoices/42 HTTP/1.1\r\nHost: bank.example.com\r\n",
+				ResponseBody: `{"invoice_id":"42","email":"victim@acme.test","iban":"DE89370400440532013000"}`,
+				Baseline:     &proof.BaselineInput{StatusCode: 403, ResponseBody: `{"error":"forbidden"}`, PrincipalID: "peer"},
+			},
+			Verdict: proof.VerdictInput{
+				Accepted:          true,
+				ResolvedAssetTier: bandit.TierCritical,
+				CalibratedLossUSD: 800_000,
+				ExpectedValueUSD:  520_000,
+				GoodhartRatio:     1.0,
+				SignalsMatched:    []string{"differential_authz_bypass"},
+			},
+			WireWitness: &ww,
+			Timestamp:   time.Unix(1800000100, 0).UTC(),
+		})
+		if err != nil {
+			t.Fatalf("Vault.Append cpr2: %v", err)
+		}
+		if rec.Version != pv.ExpectReceiptVersion || rec.WireWitness == nil || rec.WireWitness.CaptureID != ww.CaptureID {
+			t.Fatalf("unexpected wire-attested receipt: version=%q witness=%+v", rec.Version, rec.WireWitness)
+		}
+		bundle, err := vlt.ExportBundle(true)
+		if err != nil {
+			t.Fatalf("ExportBundle: %v", err)
+		}
+		if rep := proof.VerifyBundleWithOptions(bundle, proof.VerifyOptions{
+			ExpectedPubKeyHex:   vlt.PublicKeyHex(),
+			RequireWireAttested: true,
+		}); !rep.Verified || rep.ExitCode != pv.ExpectExitCodes.Valid {
+			t.Fatalf("VerifyBundleWithOptions(RequireWireAttested=true) failed: %+v", rep)
+		}
+		// Tampering WireWitness must fail with ExitTamper (proving cryptographic binding into ReceiptHash).
+		tamperedWire := bundle
+		tamperedWire.Receipts = append([]proof.Receipt(nil), bundle.Receipts...)
+		twCopy := *tamperedWire.Receipts[0].WireWitness
+		twCopy.PeerIP = "203.0.113.99"
+		tamperedWire.Receipts[0].WireWitness = &twCopy
+		if rep := proof.VerifyBundleWithOptions(tamperedWire, proof.VerifyOptions{
+			ExpectedPubKeyHex:   vlt.PublicKeyHex(),
+			RequireWireAttested: true,
+		}); rep.Verified || rep.ExitCode != pv.ExpectExitCodes.Tamper {
+			t.Fatalf("expected ExitTamper(%d) on tampered WireWitness, got %+v", pv.ExpectExitCodes.Tamper, rep)
+		}
+		// Plain cpr1 bundle without WireWitness must be rejected when RequireWireAttested is true.
+		plainVlt, err := proof.OpenVault(t.TempDir(), pv.ProjectSlug+"-plain", pv.ExplorationID)
+		if err != nil {
+			t.Fatalf("OpenVault plain: %v", err)
+		}
+		if _, err := plainVlt.Append(proof.AppendInput{
+			Evidence: proof.EvidenceInput{
+				TargetURL:    "https://bank.example.com/api/v2/invoices/42",
+				Layer:        bandit.LayerBackend,
+				Method:       bandit.MethodLogicChain,
+				HTTPMethod:   "GET",
+				StatusCode:   200,
+				RequestRaw:   "GET /api/v2/invoices/42 HTTP/1.1\r\nHost: bank.example.com\r\n",
+				ResponseBody: `{"role":"admin"}`,
+			},
+			Verdict:   proof.VerdictInput{Accepted: true, ResolvedAssetTier: bandit.TierMed},
+			Timestamp: time.Unix(1800000101, 0).UTC(),
+		}); err != nil {
+			t.Fatalf("Append plain: %v", err)
+		}
+		plainBundle, _ := plainVlt.ExportBundle(true)
+		if rep := proof.VerifyBundleWithOptions(plainBundle, proof.VerifyOptions{
+			ExpectedPubKeyHex:   plainVlt.PublicKeyHex(),
+			RequireWireAttested: true,
+		}); rep.Verified {
+			t.Fatalf("expected plain cpr1 bundle rejected under RequireWireAttested=true")
+		}
+
+		// FindingProof RFC 6962 inclusion excerpt.
+		fp, err := vlt.ExportFindingProof(pv.FindingProofSeq, true)
+		if err != nil {
+			t.Fatalf("ExportFindingProof: %v", err)
+		}
+		if rep := proof.VerifyFindingProof(fp, vlt.PublicKeyHex()); !rep.Verified || rep.ExitCode != pv.ExpectExitCodes.Valid {
+			t.Fatalf("VerifyFindingProof failed: %+v", rep)
+		}
+
+		// SARIF 2.1.0 export.
+		sarifRaw, err := proof.ExportSARIF(bundle)
+		if err != nil {
+			t.Fatalf("ExportSARIF: %v", err)
+		}
+		var sarifDoc struct {
+			Version string `json:"version"`
+			Runs    []struct {
+				Results []map[string]any `json:"results"`
+			} `json:"runs"`
+		}
+		if err := json.Unmarshal(sarifRaw, &sarifDoc); err != nil || sarifDoc.Version != pv.ExpectSARIFVersion || len(sarifDoc.Runs) == 0 || len(sarifDoc.Runs[0].Results) == 0 {
+			t.Fatalf("invalid SARIF 2.1.0 export: err=%v doc=%+v", err, sarifDoc)
+		}
+	})
+
+	// 4. TaskResumeBody (checkpoint/reclaim/resume) + RuntimeConfig (RoleModels, $/hr Stop-Cock, EmergencyStop).
+	t.Run("task_resume_and_runtime_config", func(t *testing.T) {
+		tv := suite.TaskResumeAndRuntimeConfig
+		store, err := hive.NewStore(t.TempDir())
+		if err != nil {
+			t.Fatalf("NewStore: %v", err)
+		}
+		defer func() { _ = store.Close() }()
+
+		added, err := store.SwarmBoardOp(hive.BoardInput{Project: tv.ProjectSlug, Action: "add", Title: tv.TaskTitle, Priority: "P0", Role: hive.RoleAlchemist})
+		if err != nil || added.Task == nil {
+			t.Fatalf("board add: %v", err)
+		}
+		claimed, err := store.SwarmBoardOp(hive.BoardInput{Project: tv.ProjectSlug, Action: "claim", TaskID: added.Task.ID, AgentID: "worker-1", Role: hive.RoleAlchemist})
+		if err != nil || claimed.Task == nil {
+			t.Fatalf("board claim: %v", err)
+		}
+		bodyCopy := tv.ResumeBody
+		if _, err := store.SwarmBoardOp(hive.BoardInput{Project: tv.ProjectSlug, Action: "checkpoint", TaskID: added.Task.ID, AgentID: "worker-1", ResumeBody: &bodyCopy}); err != nil {
+			t.Fatalf("board checkpoint: %v", err)
+		}
+		if _, err := store.SwarmBoardOp(hive.BoardInput{Project: tv.ProjectSlug, Action: "release", TaskID: added.Task.ID, AgentID: "worker-1"}); err != nil {
+			t.Fatalf("board release: %v", err)
+		}
+		reclaimed, err := store.SwarmBoardOp(hive.BoardInput{Project: tv.ProjectSlug, Action: "reclaim", TaskID: added.Task.ID, AgentID: "worker-2", Role: hive.RoleAlchemist})
+		if err != nil || reclaimed.Task == nil || reclaimed.Task.ResumeBody == nil || reclaimed.Task.FenceEpoch <= claimed.Task.FenceEpoch {
+			t.Fatalf("board reclaim failed: %+v err=%v", reclaimed, err)
+		}
+		restoredTask, err := store.RestoreTaskContext(tv.ProjectSlug, added.Task.ID)
+		if err != nil || restoredTask.ResumeBody == nil || restoredTask.ResumeBody.LastEndpoint != tv.ResumeBody.LastEndpoint || len(restoredTask.ResumeBody.Facts) != len(tv.ResumeBody.Facts) {
+			t.Fatalf("RestoreTaskContext mismatch: %+v err=%v", restoredTask, err)
+		}
+
+		if _, err := store.UpdateRuntimeConfig(hive.RuntimeConfig{
+			RoleModels:         tv.RoleModels,
+			ProviderHourlyCaps: tv.ProviderHourlyCaps,
+		}); err != nil {
+			t.Fatalf("UpdateRuntimeConfig: %v", err)
+		}
+		cfg, err := store.GetRuntimeConfig()
+		if err != nil || cfg.RoleModels["scout"] != tv.RoleModels["scout"] || cfg.RoleModels["alchemist"] != tv.RoleModels["alchemist"] {
+			t.Fatalf("GetRuntimeConfig mismatch: %+v err=%v", cfg, err)
+		}
+		now := time.Unix(1800001000, 0).UTC()
+		if err := store.RecordProviderSpend("anthropic", tv.InitialSpendUSD, now); err != nil {
+			t.Fatalf("RecordProviderSpend: %v", err)
+		}
+		chk, bErr := store.CheckProviderBudgetErr("anthropic", tv.BreachProbeUSD, now)
+		if !errors.Is(bErr, hive.ErrProviderHourlyBudgetExceeded) || chk.Code != tv.ExpectExceededCode || chk.RetryAfterSec <= 0 {
+			t.Fatalf("expected %s with retry_after_sec>0, got chk=%+v err=%v", tv.ExpectExceededCode, chk, bErr)
+		}
+		if _, err := store.UpdateRuntimeConfig(hive.RuntimeConfig{EmergencyStop: true}); err != nil {
+			t.Fatalf("enable emergency stop: %v", err)
+		}
+		eChk, eErr := store.CheckProviderBudgetErr("global", 0.01, now)
+		if !errors.Is(eErr, hive.ErrEmergencyStopActive) || eChk.Code != tv.ExpectEmergencyCode {
+			t.Fatalf("expected %s, got chk=%+v err=%v", tv.ExpectEmergencyCode, eChk, eErr)
+		}
+	})
+
+	// 5. Math Engine v4: M1 EB hierarchical pooling, M2 Smith-Kadane LookaheadVoI, M5 idempotent ApplyAnchoredPrior.
+	t.Run("math_v4_m1_m2_m5", func(t *testing.T) {
+		mv := suite.MathV4Vectors
+		// M1: Empirical-Bayes hierarchical pooling lifts cold sibling in hot layer above cold arm in noisy layer.
+		eng := bandit.NewEngine(bandit.Config{Mode: bandit.PolicyUCBEV, TotalBudgetUSD: 50.0, Seed: 11})
+		hotArm := bandit.ArmKey{Layer: mv.M1HierarchicalPooling.HotLayer, Method: bandit.MethodConfigEnum, AssetTier: bandit.TierMed}
+		coldSibling := bandit.ArmKey{Layer: mv.M1HierarchicalPooling.HotLayer, Method: bandit.MethodKnownSig, AssetTier: bandit.TierMed}
+		coldOther := bandit.ArmKey{Layer: mv.M1HierarchicalPooling.ColdLayer, Method: bandit.MethodKnownSig, AssetTier: bandit.TierMed}
+		noisyOther := bandit.ArmKey{Layer: mv.M1HierarchicalPooling.ColdLayer, Method: bandit.MethodConfigEnum, AssetTier: bandit.TierLow}
+		for i := range mv.M1HierarchicalPooling.Hits {
+			eng.Observe(hotArm, true, 0.05, 49.0-float64(i)*0.05, 0)
+			eng.Observe(noisyOther, false, 0.05, 48.0-float64(i)*0.05, 0)
+		}
+		sibDec := eng.ScoreProbe(coldSibling, 1, 0, 0.05)
+		otherDec := eng.ScoreProbe(coldOther, 1, 0, 0.05)
+		if sibDec.PosteriorHit <= otherDec.PosteriorHit*mv.M1HierarchicalPooling.MinPosteriorRatio {
+			t.Fatalf("M1 hierarchical pooling ratio too low: sibling=%.4f other=%.4f", sibDec.PosteriorHit, otherDec.PosteriorHit)
+		}
+
+		// M2: Smith-Kadane LookaheadVoI recovers multi-step conjunctive chain.
+		m2 := mv.M2LookaheadVoI
+		g := graph.New()
+		lo1 := math.Log(m2.ProbP1 / (1.0 - m2.ProbP1))
+		lo2 := math.Log(m2.ProbP2 / (1.0 - m2.ProbP2))
+		_ = g.AddNode(graph.Node{ID: "p1", Kind: graph.KindDisclosure, LogOdds: lo1})
+		_ = g.AddNode(graph.Node{ID: "p2", Kind: graph.KindAccess, LogOdds: lo2})
+		_ = g.AddNode(graph.Node{ID: "imp", Kind: graph.KindImpact, LogOdds: -5.0, ImpactUSD: m2.ImpactUSD})
+		_ = g.AddHyperedge(graph.Hyperedge{ID: "e_conj", TailIDs: []string{"p1", "p2"}, HeadID: "imp", Weight: m2.EdgeWeight, Confidence: 1.0, LeakProb: 0.001})
+		plans := g.LookaheadVoIWithCosts(m2.ShadowPrice, m2.ProbeCostUSD, m2.VerifyCostUSD)
+		if len(plans) == 0 || plans[0].ShouldProbe != m2.ExpectShouldProbe || len(plans[0].Steps) != m2.ExpectSteps {
+			t.Fatalf("M2 LookaheadVoI mismatch: got %+v", plans)
+		}
+
+		// M5: ApplyAnchoredPrior 1x == 100x bit-identical (zero additive stacking).
+		m5 := mv.M5IdempotentPrior
+		engM5 := bandit.NewEngine(bandit.Config{Mode: bandit.PolicyUCBEV, TotalBudgetUSD: 50.0, Seed: 31, ActiveLayers: []string{m5.Layer}})
+		keyM5 := bandit.ArmKey{Layer: m5.Layer, Method: m5.Method, AssetTier: m5.Tier}
+		findArm := func(e *bandit.Engine) bandit.ArmState {
+			for _, a := range e.ExportSnapshot().Arms {
+				if a.Key == keyM5 {
+					return a
+				}
+			}
+			t.Fatalf("arm %+v not found", keyM5)
+			return bandit.ArmState{}
+		}
+		if !engM5.ApplyAnchoredPrior(keyM5, m5.TargetAlpha, m5.TargetBeta, m5.MaxKL) {
+			t.Fatalf("ApplyAnchoredPrior(1x) returned false")
+		}
+		after1 := findArm(engM5)
+		for range m5.RepeatCount - 1 {
+			engM5.ApplyAnchoredPrior(keyM5, m5.TargetAlpha, m5.TargetBeta, m5.MaxKL)
+		}
+		afterN := findArm(engM5)
+		if math.Abs(after1.Alpha-afterN.Alpha) > 1e-12 || math.Abs(after1.Beta-afterN.Beta) > 1e-12 {
+			t.Fatalf("M5 ApplyAnchoredPrior drifted across %dx calls: 1x=(%.8f,%.8f) %dx=(%.8f,%.8f)",
+				m5.RepeatCount, after1.Alpha, after1.Beta, m5.RepeatCount, afterN.Alpha, afterN.Beta)
+		}
+	})
+
+	// 6. Mesh v2: SanitizeNodeID, CRDT commutativity/idempotence, and 401 MESH_NODE_REVOKED.
+	t.Run("mesh_v2_crdt_revocation_and_sanitize", func(t *testing.T) {
+		mv := suite.MeshV2Vectors
+		for _, tc := range mv.SanitizeNodeIDCases {
+			if got := mesh.SanitizeNodeID(tc.Input); got != tc.Expect {
+				t.Fatalf("SanitizeNodeID(%q)=%q want %q", tc.Input, got, tc.Expect)
+			}
+		}
+
+		stA := mesh.CRDTState{
+			Project: mv.CRDTMerge.Project,
+			Tasks: map[string]mesh.CRDTTask{
+				mv.CRDTMerge.TaskID: {ID: mv.CRDTMerge.TaskID, Status: "in_progress", OwnerAgentID: "w1", FenceEpoch: mv.CRDTMerge.LowEpoch, UpdatedUnixNS: 100, NodeID: "w1"},
+			},
+			Findings: map[string]mesh.CRDTItem{
+				"F-001": {ID: "F-001", Kind: "high", Summary: "idor", HitCount: 1},
+			},
+		}
+		stB := mesh.CRDTState{
+			Project: mv.CRDTMerge.Project,
+			Tasks: map[string]mesh.CRDTTask{
+				mv.CRDTMerge.TaskID: {ID: mv.CRDTMerge.TaskID, Status: "done", OwnerAgentID: "w2", FenceEpoch: mv.CRDTMerge.HighEpoch, UpdatedUnixNS: 200, NodeID: "w2"},
+			},
+			Findings: map[string]mesh.CRDTItem{
+				"F-002": {ID: "F-002", Kind: "critical", Summary: "ssrf", HitCount: 2},
+			},
+		}
+		ab, _ := mesh.MergeCRDT(stA, stB)
+		ba, _ := mesh.MergeCRDT(stB, stA)
+		if !reflect.DeepEqual(ab, ba) {
+			t.Fatalf("MergeCRDT violated commutativity:\nab=%+v\nba=%+v", ab, ba)
+		}
+		if ab.Tasks[mv.CRDTMerge.TaskID].FenceEpoch != mv.CRDTMerge.HighEpoch || len(ab.Findings) != 2 {
+			t.Fatalf("MergeCRDT LWW/union unexpected: %+v", ab)
+		}
+		idem, changed := mesh.MergeCRDT(ab, ab)
+		if changed || !reflect.DeepEqual(idem, ab) {
+			t.Fatalf("MergeCRDT violated idempotence: changed=%v", changed)
+		}
+
+		// Revocation returns HTTP 401 with code MESH_NODE_REVOKED.
+		key := make([]byte, 32)
+		for i := range key {
+			key[i] = byte(i + 7)
+		}
+		auth, err := mesh.NewNodeAuthWithSecret(key, "v3-conformance-secret")
+		if err != nil {
+			t.Fatalf("NewNodeAuthWithSecret: %v", err)
+		}
+		coord := mesh.NewCoordinator(mesh.CoordinatorConfig{
+			Auth:       auth,
+			JoinSecret: "v3-conformance-secret",
+			Broker:     mesh.NewBroker(mesh.BrokerConfig{}),
+		})
+		tok, err := auth.MintToken(mv.Revocation.NodeID, time.Hour)
+		if err != nil {
+			t.Fatalf("MintToken: %v", err)
+		}
+		if _, err := coord.RevokeNode(mv.Revocation.NodeID, mv.Revocation.Reason); err != nil {
+			t.Fatalf("RevokeNode: %v", err)
+		}
+		mux := http.NewServeMux()
+		coord.RegisterRoutes(mux)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/mesh/status", nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != mv.Revocation.ExpectHTTPStatus || !strings.Contains(rec.Body.String(), mv.Revocation.ExpectErrorCode) {
+			t.Fatalf("expected %d %s on revoked node, got %d %s", mv.Revocation.ExpectHTTPStatus, mv.Revocation.ExpectErrorCode, rec.Code, rec.Body.String())
+		}
+	})
 }

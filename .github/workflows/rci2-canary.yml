@@ -1,0 +1,61 @@
+name: rci2-canary
+
+on:
+  workflow_dispatch:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  canary-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version-file: 'go.mod'
+          cache: false
+
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "These files are not gofmt-clean:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@9fae48acfc02a90574d7c304a1758ef9895495fa # v7.0.1
+        with:
+          version: v2.12.2
+
+      - name: deslop-please
+        run: |
+          set -euo pipefail
+          VER="v0.2.0"
+          ART="deslop-please-x86_64-unknown-linux-musl-${VER}.tar.gz"
+          EXPECTED_SHA256="af80470b3d7cccb7218e066f8d505d72492d00fc1736c5843955badbeef2ac0d"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          curl -fsSL -o "${tmp}/${ART}" "https://github.com/deterministic-machines/deslop-please/releases/download/${VER}/${ART}"
+          printf '%s  %s\n' "${EXPECTED_SHA256}" "${tmp}/${ART}" | sha256sum -c -
+          tar -xzf "${tmp}/${ART}" -C "${tmp}"
+          "${tmp}/deslop-please" --lang go
+
+      - name: race-tests
+        run: go test -race -count=1 ./...
+
+      - name: arena-and-verify-bundle-canary
+        run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "${tmp}/copatel" ./cmd/copatel
+          "${tmp}/copatel" doctor --data-dir "${tmp}/data"
+          "${tmp}/copatel" arena --compare --seed 42 --budget 6 --out-proofs "${tmp}/arena_proofs.json" --out-svg "${tmp}/arena.svg"
+          "${tmp}/copatel" verify-bundle --bundle "${tmp}/arena_proofs.json"
+          "${tmp}/copatel" export-report --bundle "${tmp}/arena_proofs.json" --format sarif --out "${tmp}/arena.sarif.json"

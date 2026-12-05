@@ -1,7 +1,7 @@
 {
   "name": "copatel",
-  "version": "3.0.0",
-  "description": "Zero-dependency Go 1.26 swarm orchestrator: Whittle/Thompson Bandit EV-Engine, Bayesian Causal Kill-Chain Hypergraph, cpr1 Merkle Proof Vault, HTTP/2+SSE Mesh, and copatel arena (MCP + Skill).",
+  "version": "4.0.0",
+  "description": "Zero-dependency Go 1.26 swarm orchestrator: Hierarchical Empirical-Bayes Bandit, Smith-Kadane Lookahead VoI Hypergraph, Wire-Attested cpr2 Merkle Proof Vault, Task-Body Resume, Provider $/hr Stop-Cock, CRDT Mesh v2, and copatel arena (16 MCP tools, -49% Schema Diet).",
   "author": {
     "name": "lucipure"
   },

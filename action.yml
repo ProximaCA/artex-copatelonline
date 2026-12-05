@@ -1,0 +1,67 @@
+name: 'Copatel Proof Bundle Verifier'
+description: 'Offline fail-closed cryptographic verification of Copatel cpr1/cpr2 Ed25519 + RFC 6962 Merkle proof bundles (exit 0=valid, 2=tamper, 3=broken-chain, 4=bad-signature).'
+branding:
+  icon: 'shield'
+  color: 'green'
+
+inputs:
+  bundle:
+    description: 'Path to cpr1/cpr2 ProofBundle JSON file'
+    required: true
+  pubkey:
+    description: 'Optional pinned Ed25519 signer public key hex'
+    required: false
+    default: ''
+  require-wire-attested:
+    description: 'Require proxy_wire wire attestation on every receipt in the bundle'
+    required: false
+    default: 'false'
+  min-witnesses:
+    description: 'Minimum number of independent witness co-signatures required'
+    required: false
+    default: '0'
+  trusted-witnesses:
+    description: 'Optional comma-separated Ed25519 hex public keys of trusted witnesses'
+    required: false
+    default: ''
+  go-version:
+    description: 'Go toolchain version used to build pure-stdlib copatel'
+    required: false
+    default: '1.26.x'
+
+runs:
+  using: 'composite'
+  steps:
+    - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+      with:
+        go-version: ${{ inputs.go-version }}
+        cache: false
+
+    - name: Verify cpr1/cpr2 proof bundle
+      shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_BUNDLE: ${{ inputs.bundle }}
+        INPUT_PUBKEY: ${{ inputs.pubkey }}
+        INPUT_REQUIRE_WIRE: ${{ inputs.require-wire-attested }}
+        INPUT_MIN_WITNESSES: ${{ inputs.min-witnesses }}
+        INPUT_TRUSTED_WITNESSES: ${{ inputs.trusted-witnesses }}
+      run: |
+        set -euo pipefail
+        tmp="$(mktemp -d)"
+        trap 'rm -rf "$tmp"' EXIT
+        (cd "$ACTION_PATH" && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "${tmp}/copatel" ./cmd/copatel)
+        args=(verify-bundle --bundle "$INPUT_BUNDLE")
+        if [ -n "$INPUT_PUBKEY" ]; then
+          args+=(--pubkey "$INPUT_PUBKEY")
+        fi
+        if [ "$INPUT_REQUIRE_WIRE" = "true" ]; then
+          args+=(--require-wire-attested)
+        fi
+        if [ -n "$INPUT_MIN_WITNESSES" ] && [ "$INPUT_MIN_WITNESSES" != "0" ]; then
+          args+=(--min-witnesses "$INPUT_MIN_WITNESSES")
+        fi
+        if [ -n "$INPUT_TRUSTED_WITNESSES" ]; then
+          args+=(--trusted-witnesses "$INPUT_TRUSTED_WITNESSES")
+        fi
+        "${tmp}/copatel" "${args[@]}"

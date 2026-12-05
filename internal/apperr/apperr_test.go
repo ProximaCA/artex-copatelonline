@@ -50,6 +50,24 @@ func TestWriteFileAtomicAndSyncDir(t *testing.T) {
 	if err := WriteFileAtomic(linkPath, []byte("overwrite"), 0o600); !errors.Is(err, ErrSymlinkTarget) {
 		t.Fatalf("expected ErrSymlinkTarget, got %v", err)
 	}
+
+	// Allow writing a regular file inside a symlinked parent directory (e.g., macOS /tmp -> private/tmp).
+	realSubDir := filepath.Join(dir, "real_parent")
+	if err := os.MkdirAll(realSubDir, 0o700); err != nil {
+		t.Fatalf("mkdir realSubDir: %v", err)
+	}
+	symSubDir := filepath.Join(dir, "sym_parent")
+	if err := os.Symlink(realSubDir, symSubDir); err != nil {
+		t.Fatalf("symlink parent dir: %v", err)
+	}
+	viaSymDir := filepath.Join(symSubDir, "out.json")
+	if err := WriteFileAtomic(viaSymDir, []byte(`{"ok":true}`), 0o600); err != nil {
+		t.Fatalf("WriteFileAtomic through symlinked parent dir failed: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(realSubDir, "out.json")); err != nil || string(data) != `{"ok":true}` {
+		t.Fatalf("unexpected file written through symlinked parent dir: data=%q err=%v", string(data), err)
+	}
+
 	if err := SyncDir(dir); err != nil {
 		t.Fatalf("SyncDir: %v", err)
 	}

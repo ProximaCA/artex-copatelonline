@@ -396,18 +396,18 @@ func TestCLIMeshJoinSecretFromEnvWithEmptyAdminToken(t *testing.T) {
 
 func TestCLIArenaSwarmCinemaAuthToken(t *testing.T) {
 	t.Setenv("COPATEL_ADMIN_TOKEN", "")
-	eng, _, srv, addr, token, err := startArenaSwarmCinema("v3.0.0")
+	cinema, err := startArenaSwarmCinema("v4.0.0")
 	if err != nil {
 		t.Fatalf("startArenaSwarmCinema: %v", err)
 	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(ctx)
-		eng.Close()
-	})
+	t.Cleanup(cinema.Close)
+	token := cinema.Token()
+	addr := cinema.Addr()
 	if len(token) != 32 {
 		t.Fatalf("expected 32-char hex ephemeral admin token, got len=%d", len(token))
+	}
+	if !strings.HasSuffix(cinema.SwarmURL(), "/swarm#key="+token) {
+		t.Fatalf("expected clickable /swarm#key=<token> URL, got %q", cinema.SwarmURL())
 	}
 
 	overviewURL := "http://" + addr + "/api/v1/swarm/overview"
@@ -435,19 +435,14 @@ func TestCLIArenaSwarmCinemaAuthToken(t *testing.T) {
 	}
 
 	// Verify explicit COPATEL_ADMIN_TOKEN override is honored.
-	t.Setenv("COPATEL_ADMIN_TOKEN", "explicit-arena-token-v3")
-	eng2, _, srv2, _, token2, err := startArenaSwarmCinema("v3.0.0")
+	t.Setenv("COPATEL_ADMIN_TOKEN", "explicit-arena-token-v4")
+	cinema2, err := startArenaSwarmCinema("v4.0.0")
 	if err != nil {
 		t.Fatalf("startArenaSwarmCinema with env token: %v", err)
 	}
-	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = srv2.Shutdown(ctx)
-		eng2.Close()
-	})
-	if token2 != "explicit-arena-token-v3" {
-		t.Fatalf("expected explicit env admin token, got %q", token2)
+	t.Cleanup(cinema2.Close)
+	if cinema2.Token() != "explicit-arena-token-v4" {
+		t.Fatalf("expected explicit env admin token, got %q", cinema2.Token())
 	}
 }
 

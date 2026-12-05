@@ -1,0 +1,110 @@
+{
+  "spec_version": "copatel-protocol/3.0",
+  "release_version": "v4.0.0",
+  "plugin_version": "4.0.0",
+  "mcp_schema_diet": {
+    "expect_tool_count": 16,
+    "max_tools_list_bytes": 15500,
+    "forbid_substring": "Alias for",
+    "required_aliases": [
+      {"alias": "copatel_brainstorm", "canonical": "copatel_hive_brainstorm"},
+      {"alias": "kanban", "canonical": "copatel_swarm_board"},
+      {"alias": "resume_session", "canonical": "copatel_session_restore"}
+    ]
+  },
+  "proof_v2_vectors": {
+    "project_slug": "acme-v4-wire",
+    "exploration_id": "exp-acme-v4-wire",
+    "expect_receipt_version": "cpr1",
+    "expect_sarif_version": "2.1.0",
+    "finding_proof_seq": 1,
+    "wire_witness": {
+      "capture_source": "proxy_wire",
+      "capture_id": "cap-0123456789abcdef",
+      "baseline_capture_id": "cap-fedcba9876543210",
+      "tls_sni": "bank.example.com",
+      "tls_peer_cert_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "peer_ip": "127.0.0.1",
+      "wire_req_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "wire_resp_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    },
+    "expect_exit_codes": {
+      "valid": 0,
+      "tamper": 2,
+      "broken_chain": 3,
+      "bad_signature": 4
+    }
+  },
+  "task_resume_and_runtime_config": {
+    "project_slug": "v4-resume-ctrl",
+    "task_title": "Verify tenant isolation on /api/v2/invoices",
+    "resume_body": {
+      "facts": ["JWT kid accepts relative path"],
+      "leads": ["/api/v2/invoices/export"],
+      "dead_ends": [{"endpoint": "/healthz", "method": "GET", "reason": "public_ok", "status_code": 200}],
+      "scratchpad": ["baseline 403 recorded; replay cross-tenant"],
+      "last_step": "baseline_403_verified",
+      "last_endpoint": "/api/v2/invoices/1002"
+    },
+    "role_models": {
+      "scout": "gemini-2.5-flash",
+      "alchemist": "claude-opus-4"
+    },
+    "provider_hourly_caps": {
+      "anthropic": 2.0,
+      "global": 5.0
+    },
+    "initial_spend_usd": 1.5,
+    "breach_probe_usd": 1.0,
+    "expect_exceeded_code": "PROVIDER_HOURLY_BUDGET_EXCEEDED",
+    "expect_emergency_code": "EMERGENCY_STOP_ACTIVE"
+  },
+  "math_v4_vectors": {
+    "m1_hierarchical_pooling": {
+      "hot_layer": "L2_BACKEND",
+      "cold_layer": "L1_WEB",
+      "hits": 20,
+      "min_posterior_ratio": 1.5
+    },
+    "m2_lookahead_voi": {
+      "prob_p1": 0.25,
+      "prob_p2": 0.25,
+      "impact_usd": 15000.0,
+      "edge_weight": 0.90,
+      "probe_cost_usd": 0.18,
+      "verify_cost_usd": 0.55,
+      "shadow_price": 1500.0,
+      "expect_should_probe": true,
+      "expect_steps": 2
+    },
+    "m5_idempotent_prior": {
+      "layer": "L2_BACKEND",
+      "method": "M3_LOGIC_CHAIN",
+      "tier": "A3_CRITICAL",
+      "target_alpha": 25.0,
+      "target_beta": 1.0,
+      "max_kl": 0.50,
+      "repeat_count": 100
+    }
+  },
+  "mesh_v2_vectors": {
+    "sanitize_node_id_cases": [
+      {"input": "MacBook-Pro.local", "expect": "macbook-pro-local"},
+      {"input": "ip-10-0-1-5.ec2.internal", "expect": "ip-10-0-1-5-ec2-internal"},
+      {"input": "worker_01.prod.svc", "expect": "worker_01-prod-svc"},
+      {"input": "...---...", "expect": ""}
+    ],
+    "revocation": {
+      "node_id": "worker-revoked-1",
+      "reason": "compromised_key",
+      "expect_http_status": 401,
+      "expect_error_code": "MESH_NODE_REVOKED"
+    },
+    "crdt_merge": {
+      "project": "crdt-v3-proj",
+      "task_id": "TASK-001",
+      "low_epoch": 2,
+      "high_epoch": 5
+    }
+  }
+}

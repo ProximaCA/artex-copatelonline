@@ -87,6 +87,14 @@ func dispatchCLI(args []string, version string, stdin io.Reader, stdout, stderr 
 		return runRestore(args[1:], stdout, stderr)
 	case "verify-bundle":
 		return runVerifyBundle(args[1:], stdin, stdout, stderr)
+	case "export-report":
+		return runExportReport(args[1:], stdin, stdout, stderr)
+	case "proxy":
+		return runProxy(args[1:], stdout, stderr)
+	case "init":
+		return runInit(args[1:], stdout, stderr)
+	case "doctor":
+		return runDoctor(args[1:], version, stdout, stderr)
 	case "arena":
 		return runArena(args[1:], version, stdout, stderr)
 	case "mesh":
@@ -100,12 +108,12 @@ func dispatchCLI(args []string, version string, stdin io.Reader, stdout, stderr 
 		printUsage(stdout, version)
 		return nil
 	default:
-		return fmt.Errorf("unknown subcommand %q (expected serve, mcp, plan, validate, verify-bundle, arena, mesh, healthcheck, hive, rci, lessons, board, profile, restore, skill, stats, version, or help)", args[0])
+		return fmt.Errorf("unknown subcommand %q (expected serve, mcp, proxy, plan, validate, verify-bundle, export-report, arena, mesh, init, doctor, healthcheck, hive, rci, lessons, board, profile, restore, skill, stats, version, or help)", args[0])
 	}
 }
 
 func printUsage(w io.Writer, version string) {
-	_, _ = fmt.Fprintf(w, "copatel %s — adaptive 3D-matrix swarm orchestrator & MCP server\n\nUsage:\n  copatel [serve|mcp|plan|validate|verify-bundle|arena|mesh|healthcheck|hive|rci|lessons|board|profile|restore|skill|stats|version|help] [flags]\n", version)
+	_, _ = fmt.Fprintf(w, "copatel %s — adaptive 3D-matrix swarm orchestrator & MCP server\n\nUsage:\n  copatel [serve|mcp|proxy|plan|validate|verify-bundle|export-report|arena|mesh|init|doctor|healthcheck|hive|rci|lessons|board|profile|restore|skill|stats|version|help] [flags]\n", version)
 }
 
 func runServe(args []string, version string, stdout, stderr io.Writer) error {
@@ -122,6 +130,8 @@ func runServe(args []string, version string, stdout, stderr io.Writer) error {
 	meshEnabled := fs.Bool("mesh", strings.EqualFold(strings.TrimSpace(os.Getenv("COPATEL_MESH")), "true"), "enable fail-closed distributed Mesh Coordinator routes (/api/v1/mesh/*)")
 	meshKeyFile := fs.String("mesh-key-file", envOrDefault("COPATEL_MESH_KEY_FILE", "data/mesh.key"), "path to 0600 32-byte CSPRNG mesh HMAC key when --mesh is enabled ('' uses ephemeral key)")
 	allowH2C := fs.Bool("allow-h2c", false, "enable unencrypted HTTP/2 (h2c) for loopback or reverse-proxied mesh deployments")
+	providerHourlyCaps := fs.String("provider-hourly-caps", os.Getenv("COPATEL_PROVIDER_HOURLY_CAPS"), "optional comma-separated provider $/hour stop-cock caps (e.g. anthropic=15,openai=20,global=40)")
+	pricingFile := fs.String("pricing-file", os.Getenv("COPATEL_PRICING_FILE"), "optional JSON pricing overrides file loaded via bridge.LoadPricingOverrides")
 	showVersion := fs.Bool("version", false, "print version and exit")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -141,6 +151,13 @@ func runServe(args []string, version string, stdout, stderr io.Writer) error {
 	hv, err := hive.NewStore(*projectsDir)
 	if err != nil {
 		return fmt.Errorf("init project memory store: %w", err)
+	}
+	if err := applyServeProviderHourlyCaps(hv, *providerHourlyCaps); err != nil {
+		return err
+	}
+	_, pricingOverrideCount, err := loadServePricingCatalog(*pricingFile)
+	if err != nil {
+		return err
 	}
 
 	addr := net.JoinHostPort(*host, strconv.Itoa(*port))
@@ -185,7 +202,8 @@ func runServe(args []string, version string, stdout, stderr io.Writer) error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		_, _ = fmt.Fprintf(stdout, "copatel %s listening on http://%s (MCP: http://%s/mcp · Stats: http://%s/stats)\n", version, addr, addr, addr)
+		_, _ = fmt.Fprintf(stdout, "copatel %s listening on http://%s (/swarm: http://%s/swarm · MCP: http://%s/mcp · Stats: http://%s/stats · Health: http://%s/healthz · pricing_overrides=%d)\n",
+			version, addr, addr, addr, addr, addr, pricingOverrideCount)
 		if serveErr := httpSrv.ListenAndServe(); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			errCh <- serveErr
 			return
@@ -524,9 +542,15 @@ func runRCI(args []string, stdout, stderr io.Writer) error {
 	action := fs.String("action", "cycle", "RCI operation: cycle | diagnose | status | reset")
 	autoBrainstorm := fs.Bool("auto-brainstorm", false, "post synthesized RCI hypothesis to colony brainstorm board")
 	exportRCI2 := fs.Bool("export-rci2", false, "attach anonymized RCI² upstream bundle preview")
+	propose := fs.Bool("propose", false, "export an RCI² proposal backed by offline-verified before/after cpr1 proof bundles")
+	beforeBundle := fs.String("before-bundle", "", "path to baseline cpr1 proof bundle JSON (used with --propose)")
+	afterBundle := fs.String("after-bundle", "", "path to post-change cpr1 proof bundle JSON (used with --propose)")
 	asJSON := fs.Bool("json", false, "output RCI report or state as JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
+	}
+	if *propose && strings.TrimSpace(*target) == "" && strings.TrimSpace(*project) == "" {
+		return runRCIPropose(*beforeBundle, *afterBundle, nil, *asJSON, stdout)
 	}
 	if strings.TrimSpace(*target) == "" && strings.TrimSpace(*project) == "" {
 		return errors.New("rci requires --target or --project")
@@ -590,6 +614,9 @@ func runRCI(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 
+	if *propose {
+		return runRCIPropose(*beforeBundle, *afterBundle, &pm, *asJSON, stdout)
+	}
 	eng := rci.NewEngine(resolvedDir)
 	act := strings.ToLower(strings.TrimSpace(*action))
 	if act == "" {

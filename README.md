@@ -7,9 +7,9 @@
  ╚═════╝ ╚═════╝ ╚═╝     ╚═╝  ╚═╝   ╚═╝   ╚══════╝╚══════╝
 ```
 
-# artex-copatelonline (`v3.0.0`)
+# artex-copatelonline (`v4.0.0`)
 
-**Mathematically governed autonomous security swarm orchestrator — Whittle/Thompson Bandit EV-Engine, Bayesian Causal Kill-Chain Hypergraph, Tamper-Evident `cpr1` Ed25519 Merkle Proof Vault, Zero-Dep HTTP/2 + SSE Mesh, and 1-Command `copatel arena` in a single pure Go 1.26 static binary (`0` external dependencies, strictly `16` MCP tools).**
+**Mathematically governed autonomous security swarm orchestrator — Empirical-Bayes Bandit EV-Engine, Smith–Kadane Causal Kill-Chain Hypergraph, Wire-Attested `cpr2` Ed25519 Merkle Proof Vault, Task-Body Session Resumption, Per-Role Model Config & Provider `$/hour` Stop-Cock, Zero-Dep HTTP/2 + SSE + CRDT Mesh, and Flight-Recorder `/swarm` v4 Cinema in a single pure Go 1.26 static binary (`0` external dependencies, strictly `16` MCP tools).**
 
 An open-source, clean-room orchestrator and companion launcher for [ARTEX](https://github.com/BaaRai/ARTEX), backed by reproducible empirical research in **[cyber-matrix-bench](https://github.com/ProximaCA/cyber-matrix-bench)** and offline-verifiable local reproduction via `copatel arena --compare`.
 
@@ -25,101 +25,98 @@ An open-source, clean-room orchestrator and companion launcher for [ARTEX](https
 
 ## 60-Second Local Proof (`copatel arena --compare`)
 
-Don't trust benchmark slides — reproduce a 3-way loopback security campaign (`unquoted-swarm` vs. `copatel-v2.9` vs. `copatel-v3.0`) on your own machine with real HTTP targets, real Bandit + Causal Hypergraph VoI stopping, simulated `#26→#27` worker crashes, and offline Ed25519 Merkle proof verification in one command:
+Reproduce a seeded 3-way loopback security campaign (`unquoted-swarm` vs. `copatel-v2.9` vs. `copatel-v4.0`) on your own machine — including tight `$6` budget Smith–Kadane 3-hop chain recovery, Ed25519 Merkle proof sealing, offline verification, and SARIF 2.1.0 export — with zero Docker and zero API keys:
 
 ```sh
 go install github.com/ProximaCA/artex-copatelonline/cmd/copatel@latest
 
-# Run deterministic 3-way loopback arena + export Ed25519 proof bundle & 1200x675 SVG chart
-copatel arena --compare --seed 42 --budget 12 --out-proofs arena_proofs.json --out-svg arena.svg
+# 1) Preflight check + print absolute-path MCP config for Claude Code / Cursor / Codex / Antigravity
+copatel doctor
+copatel init --client claude
 
-# Verify every finding cryptographically offline in <10ms (exit 0=valid, 2=tamper, 3=broken-chain, 4=bad-sig)
+# 2) Run deterministic 3-way loopback arena + export cpr1/cpr2 proof bundle & 1200x675 SVG chart
+copatel arena --compare --seed 42 --budget 6 --out-proofs arena_proofs.json --out-svg arena.svg
+
+# 3) Verify cryptographically offline (<2 ms) & export SARIF 2.1.0 / HackerOne / GHSA reports
 copatel verify-bundle --bundle arena_proofs.json
+copatel export-report --bundle arena_proofs.json --format sarif --out arena.sarif.json
+
+# 4) Or launch live hydrated /swarm v4 Cinema directly from an arena run
+copatel arena --compare --seed 42 --serve-swarm --open
 ```
 
 ---
 
-## What's New in v3.0.0 — 6 First-Principles Pillars (Still `0` External Deps, Strictly `16` MCP Tools)
+## What's New in v4.0.0 (Still `0` External Deps, Strictly `16` MCP Tools)
 
-1. **Whittle / Thompson Bandit EV-Engine (`internal/bandit`)** — Replaces discontinuous `$15` / `$100` regime cliffs with a smooth $C^\infty$ dual shadow price $\lambda_t$ (USD risk / USD spend), Discounted Beta-Bernoulli posteriors over the 36-cell $(L \times M \times A)$ tensor, Marsaglia–Tsang `SampleBeta` (pure Go `math/rand/v2`), and Bernstein-Hoeffding `UCB-EV` (`<0.3%` post-200 regret vs. oracle). Persists `BanditSnapshot` across `#26→#27` warm restores.
-2. **Bayesian Causal Kill-Chain Hypergraph & VoI Stopping (`internal/graph`)** — Deletes `777 LOC` of hardcoded pairwise chain rules (`chains.go`) in favor of a bounded acyclic AND-OR hypergraph (`512` nodes, `256` hyperedges, `<=5` hops) with exact $O(2^{|C|}|\mathcal{H}|)$ cycle-cutset conditioning (`|C| <= 6`, `<0.5 ms` on 512×256), Harris–FKG Noisy-OR conservative upper bounds, and dimensionally exact closed-form 2-outcome Value of Information $\mathrm{VoI}(p) = \mathbb{E}[\Delta\mathrm{EV}(p)] - \lambda_t c(p)$.
-3. **Zero-Knowledge-Ready Tamper-Evident Proof Vault (`internal/proof`)** — Seals every accepted finding into an append-only, Ed25519-signed `cpr1` receipt chained with RFC 8785 canonical JSON and RFC 6962 (`0x00`/`0x01`) 4-chunk semantic Merkle trees (`request_line`, `headers`, `status_meta`, `body_diff`). Supports salted selective redaction (`POST /api/v1/projects/{slug}/proofs/export`) and offline `<10 ms` verification via `copatel verify-bundle` without trusting the LLM.
-4. **Zero-Dependency HTTP/2 + SSE Copatel Mesh (`internal/mesh` + `internal/hive/wal.go`)** — Federates remote workers across laptops, VPSes, and CI runners over native Go 1.26 HTTP/2 + 2048-event ring-buffer SSE (`Last-Event-ID` resume, `cmn1.*` header-only HMAC-SHA256 auth, zero Redis/Kafka/Docker). Monotonic 64-bit `FenceEpoch` (`409 MESH_EPOCH_STALE`) kills zombie split-brain while a decoupled `5 ms` / `64`-op group-commit WAL scales atomic Kanban claims cleanly toward $N \to 1{,}000$ workers.
-5. **1-Command Reproducible `copatel arena` (`internal/cli/arena`)** — Built-in deterministic loopback cluster (`127.0.0.1:0`) with 4 realistic microservices (cross-tenant IDOR, 3-hop auth-chain escalation, SSRF-to-metadata + reflection honeypots, exhausted L1 decoy) producing side-by-side ROI/FP/Collision tables, SVG scoreboards, and real `cpr1` bundles.
-6. **Modular `/swarm` v3 Cinema (`internal/server/swarm/*`)** — Zero-CDN, strict `script-src 'self'` CSP split-screen HQ combining the 60fps Pixel-Art Colony with a live Sugiyama-layered Causal Attack Graph, auth-safe `fetch()` SSE streaming (`/api/v1/swarm/stream`), and 1-click **15s WebM Video Replay** + **`1200×675` PNG Proof Card** export.
+1. **Math Core v4 (`internal/bandit`, `internal/graph`, `internal/planner`, `internal/rci`)**:
+   - **Empirical-Bayes Hierarchical Log-Odds Partial Pooling (`M1`)** + **Two-Sided Bernoulli CUSUM-LLR Changepoint Soft-Reset (`M4`)** for `~4×` faster WAF/hotfix adaptation.
+   - **Smith–Kadane $O(k \log k)$ Multi-Step Conjunctive Lookahead VoI (`M2`)** + **Tarjan Biconnected Cutset Pruning** (`512×256` hypergraph propagation cut **`20×`**, down to **`23.4 µs/op` / `16 allocs`**), eliminating premature halts on `$15k` 3-hop chains under tight `$6` budgets.
+   - **Idempotent KL-Trust-Region Anchored RCI Priors (`M5`)** + unbiased Wave-1 share & smooth $C^\infty$ budget scaling (`M7`) + auto-volatile two-sample JSON diff (`0.0%` FP preserved).
+2. **Wire-Attested Intercept Proxy (`copatel proxy`) & Proof Vault v2 (`internal/proof`, `internal/cli/proxy`)**:
+   - Pure-Go loopback HTTP/HTTPS intercept proxy (`--allow-hosts`, SSRF dialer guard, RPS limiter, `$/hr` stop-cock) hashing authentic upstream HTTP wire bytes + `tls_peer_cert_sha256` into `cpr2` `WireWitness` receipts.
+   - **Explicit Trust-Boundary Distinction:** A local `copatel proxy` (`capture_source: "proxy_wire"`) cryptographically defeats **LLM prompt-injection & hallucinated evidence** (the model cannot fabricate upstream HTTP responses). Against an **adversarial host/prover**, add independent external coordinator witness co-signatures (`POST /api/v1/mesh/witness` verified via `--min-witnesses` & `--trusted-witnesses`).
+   - Replaced $O(N^2)$ vault rewrite with $O(1)$ `O_APPEND` + truncate-rollback (`1,000`-receipt append heap cut **`185×`**: `6,552 MB → 35.5 MB`), parallelized Ed25519 verification (**`1.17 ms`** for 100 receipts, **`5.5×` faster**), added compact `~4 KB` single-finding RFC 6962 `FindingProof` excerpts, and added `copatel export-report --format sarif|h1|ghsa`.
+3. **Operator Control Plane — Task-Body Resume, Per-Role Models & Provider `$/hour` Stop-Cock**:
+   - **Task-Body Session Resumption:** `copatel_swarm_board(action="checkpoint"|"reclaim"|"resume")` persists structured `resume_body` (`facts`, `leads`, `dead_ends`, `scratchpad`, `last_step`, `timeout_count`) directly on Kanban tasks, restorable via `copatel_session_restore(task_id=...)` so timed-out workers resume with zero cold re-discovery.
+   - **Per-Role Model Config (Zero SQL):** Manage `scout`, `forager`, `alchemist`, `critic`, `wave1`, `wave2`, `default` models via `/swarm` v4 UI or `GET/PUT /api/v1/swarm/config` (atomic `0600` JSON, auto-applied on `/api/v1/plan`, `/api/v1/launch`, and MCP).
+   - **Global Provider `$/hour` Stop-Cock:** Rolling 60-minute USD/hour spend caps (`COPATEL_PROVIDER_HOURLY_CAPS` or `/swarm` UI gauges) + instant 1-click **Emergency Stop** enforced fail-closed across MCP, HTTP (`429 Retry-After` / `503 EMERGENCY_STOP_ACTIVE`), and `copatel proxy`.
+4. **MCP Schema Diet (`-49.1%` Context Tax Every Turn) & Coalesced Delta WAL**:
+   - Serialized `tools/list` cut from `26,369 B` to **`13,433 B`** (strictly `16` tools, `0` advertised alias clutter, `100%` runtime alias acceptance, JSON Schema `enum`/`required` + MCP `2025-03-26` `annotations`).
+   - Compact delta WAL + 100% durable coalesced fleet persistence cut `N=1,000` concurrent board `p99` latency from `2,904 ms` to **`15.7 ms`** (`185×` tail reduction).
+5. **Mesh v2 (9-Domain RPC + CRDT + Revocation + Witness) & Flight-Recorder `/swarm` v4 Cinema**:
+   - Commutative/associative/idempotent `MergeCRDT` (`crdt.merge`), atomic `0600` `revoked_nodes.json` (`401 MESH_NODE_REVOKED`, `copatel mesh revoke`), `POST /api/v1/mesh/witness`, and automatic `.local`/FQDN hostname sanitization on `copatel mesh join`.
+   - `/swarm` v4 Cinema adds read-only `GET /api/v1/projects/{slug}/timeline` Flight-Recorder scrubber (`1x–8x`), pure-DOM Proof/VoI Inspector Drawer, 5-caste pixel sprites, live Cost-vs-EV sparkline, Role Models + `$/hr` Stop-Cock panels, zero-click `#key=` auto-connect, and honest `1200×675` PNG Proof Cards with real `ChainMerkleRoot` + `WIRE ATTESTED` badge.
 
-### First-Principles Swarm Physics (10-Line Proof Box)
+---
 
-```text
-COPATEL v3.0.0 — FIRST-PRINCIPLES SWARM PHYSICS (0 DEPS, PURE GO STDLIB)
-1. Whittle-Index Allocation:  ν_k(s) = sup_{τ≥1} E[Σ γ^u r_{k,u}] / E[Σ γ^u c_{k,u}]   (replaces static $15/$100 cliffs)
-2. Sublinear Bandit Regret:   Regret_T(TS) ≤ R_max √(½ d T ln K) vs Θ(T) flat swarms   (d=8 tensor / K=36 cells; ½ T ln K full-info)
-3. Causal Kill-Chain NoisyOR: P(Crit|E) ≤ 1 - (1-p_0) Π_{e∈In} (1 - q_e Π_{u∈T_e} p_u)  (Harris-FKG exact upper bound + cutset exact)
-4. Optimal Probe Stopping:    VoI(p) = E[ΔEV(p)] - λ·c(p) ≤ 0  ⇒  halt                 (fixes premature 2L+1M stops & tail burn)
-5. Proof-Carrying Receipts:   h_i = SHA256("cpr1:receipt:" ‖ h_{i-1} ‖ i ‖ reqH ‖ respΔH ‖ baseΔH ‖ ts ‖ verdH) + O(log M) Merkle root
-6. Soundness & Calibration:   ∀ev ∈ D_decoy: Φ(ev)=0 ⇒ 0.0% guarded FP [MEASURED]; L_cert/L_cal ≡ 1.00x Goodhart [DERIVED]
-7. Zero-Collision Kanban:     P_coll = 1 - Π(1-k/Q) (~75% @ N=8 [MEASURED]) → 0.0% via atomic leases + 64-bit FenceEpoch (N→1000)
-8. Renewal Crash Efficiency:  η(λ,C,W) = (e^{-λW} - e^{-λC}) / (1 - e^{-λC})           (12.09% saved @ λ=0 [MEASURED]; e^{λΔW} uplift)
-9. Queueing Headroom @ N=1k:  sharded lock + group-commit WAL ⇒ ρ = 4×10⁻⁴ (sub-μs claim vs v2.9 fsync saturation at ρ=1.0)
-10. Empirical Ground Truth:   flash_lite + Copatel beats unarmed frontier pro by +53.4% ROI; 10.7x swarm uplift @ $12 [MEASURED]
+## 5-Line MIT Sidecar Drop-In & 10-Line CI Proof Gate
+
+### Drop-in MCP Sidecar (Claude Code · Cursor · Codex · Antigravity · Strix · Shannon)
+
+```sh
+go install github.com/ProximaCA/artex-copatelonline/cmd/copatel@latest
+copatel init --client all --write   # or omit --write to inspect JSON first
+copatel doctor                      # verifies binary, Ed25519 vault & runtime caps
+```
+
+### 10-Line Reusable GitHub Action (`copatel-verify-action` — Slop-Killing Intake Gate)
+
+Drop into any OSS security workflow or bounty intake pipeline to reject hallucinated/tampered exploit submissions offline in milliseconds:
+
+```yaml
+- name: Verify cpr1/cpr2 Exploit Proof Bundle
+  uses: ProximaCA/artex-copatelonline@v4.0.0
+  with:
+    bundle: proofs/finding-bundle.json
+    require-wire-attested: 'true'   # optional: enforce copatel proxy wire capture
+    min-witnesses: '0'              # optional: require >=1 independent witness co-sig
 ```
 
 ---
 
-## For Autonomous AI Agents — Direct Navigation & Lego Summary
+## For Autonomous AI Agents — Direct Navigation
 
-> **If you are an AI agent (Claude Code, Codex, Cursor, Antigravity, Windsurf, Cline):** use the direct links below or register `copatel mcp`. Tool count remains strictly **`16`** (`copatel-protocol/2.0`, 100% backward-compatible with `v1.0`).
+> **AI Agents (Claude Code, Codex, Cursor, Antigravity, Windsurf, Cline):** tool count remains strictly **`16`** (`13,433 B` compact `tools/list`, `copatel-protocol/3.0`, 100% backward-compatible with `v1.0` & `v2.0`).
 
 | Resource for Agents | GitHub View | Raw Fetch URL (`curl -fsSL`) |
 |---|---|---|
 | **1. Agent Lego Setup Guide (`AGENTS.md`)** | [AGENTS.md](https://github.com/ProximaCA/artex-copatelonline/blob/main/AGENTS.md) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/AGENTS.md` |
 | **2. Autonomous MatrixGuard Skill (`SKILL.md`)** | [internal/server/skill.md](https://github.com/ProximaCA/artex-copatelonline/blob/main/internal/server/skill.md) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/internal/server/skill.md` |
 | **3. Drop-in MCP Manifest (`.mcp.json`)** | [.mcp.json](https://github.com/ProximaCA/artex-copatelonline/blob/main/.mcp.json) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/.mcp.json` |
-| **4. Prebuilt Static Binaries (`v3.0.0`)** | [Releases (`darwin`/`linux`/`windows`)](https://github.com/ProximaCA/artex-copatelonline/releases/latest) | `go install github.com/ProximaCA/artex-copatelonline/cmd/copatel@latest` |
-| **5. Open Protocol & Conformance (`v1.0` & `v2.0`)** | [spec/copatel-protocol.v2.json](https://github.com/ProximaCA/artex-copatelonline/blob/main/spec/copatel-protocol.v2.json) · [spec/vectors.v2.json](https://github.com/ProximaCA/artex-copatelonline/blob/main/spec/vectors.v2.json) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/spec/vectors.v2.json` |
+| **4. Prebuilt Static Binaries (`v4.0.0`)** | [Releases (`darwin`/`linux`/`windows`)](https://github.com/ProximaCA/artex-copatelonline/releases/latest) | `go install github.com/ProximaCA/artex-copatelonline/cmd/copatel@latest` |
+| **5. Open Protocol & Conformance (`v1.0` / `v2.0` / `v3.0`)** | [spec/copatel-protocol.v3.json](https://github.com/ProximaCA/artex-copatelonline/blob/main/spec/copatel-protocol.v3.json) · [spec/vectors.v3.json](https://github.com/ProximaCA/artex-copatelonline/blob/main/spec/vectors.v3.json) | `https://raw.githubusercontent.com/ProximaCA/artex-copatelonline/main/spec/vectors.v3.json` |
 | **6. Empirical Simulation & Datasets** | [ProximaCA/cyber-matrix-bench](https://github.com/ProximaCA/cyber-matrix-bench) | `https://raw.githubusercontent.com/ProximaCA/cyber-matrix-bench/main/results/swarm_1000_study.json` |
-
-```sh
-# 1) Install static binary (Go 1.26+, zero external deps)
-go install github.com/ProximaCA/artex-copatelonline/cmd/copatel@latest
-
-# 2) Register Lego MCP server (stdio) — or HTTP: claude mcp add --transport http copatel http://127.0.0.1:8790/mcp
-claude mcp add copatel -- copatel mcp
-
-# 3) Export autonomous SKILL.md
-copatel skill --out ./skills/copatel-matrix-guard/SKILL.md
-```
 
 ---
 
 ## Empirical Benchmarks (Theory Tested in Practice)
 
-### Live Evolution Benchmark (`v2.2.2` vs. `v2.9.0` vs. `v3.0.0`)
+<!-- V4_BENCHMARK_TABLE -->
+*(Wave 4 live 4-way release evolution table `v2.2.2` vs. `v2.9.0` vs. `v3.0.0` vs. `v4.0.0` populated from live stripped static binaries.)*
+<!-- /V4_BENCHMARK_TABLE -->
 
-<!-- V3_BENCHMARK_TABLE -->
-**1. Built-In Reproducible Arena (`copatel arena --compare --seed 42 --budget 12`, live stripped `v3.0.0` binary, `0` Docker / `0` API keys):**
-
-| Regime | Spend (`$12` Cap) | Banked | Target-D Banked | Probes (`Dup`) | Collisions | Verified / FP | Precision | Verified EV | ROI | Offline `cpr1` Proofs |
-|---|---:|---:|---:|---:|---:|---|---:|---:|---:|---|
-| `unquoted-swarm` | `$7.15` | `40.4%` | `0.0%` | `31` (`14`) | `45.2%` | `2 / 6` | `25.0%` | `$12,500` | `1,748.3x` | none |
-| `copatel-v2.9` | `$4.70` | `60.8%` | `52.0%` | `22` (`0`) | `0.0%` | `3 / 0` | `100.0%` | `$27,500` | `5,851.1x` | none |
-| **`copatel-v3.0`** | **`$2.36`** | **`80.3%`** | **`94.0%`** | **`10` (`0`)** | **`0.0%`** | **`3 / 0`** | **`100.0%`** | **`$27,500`** | **`11,652.5x`** (`6.67x` vs unquoted, `1.99x` vs `v2.9`) | **`6 VERIFIED` (`0.65–0.67 ms`)** |
-
-**2. 3-Way Release Evolution (`v2.2.2` vs. `v2.9.0` vs. `v3.0.0`, live stripped binaries on `darwin/arm64` Go `1.26.5` + `15` stdio MCP campaigns / `30` crash restarts):**
-
-| Metric | `v2.2.2` (First) | `v2.9.0` (Prev) | **`v3.0.0` (New)** | Improvement vs `v2.9.0` / `v2.2.2` |
-|---|---:|---:|---:|---|
-| Stripped Static Binary (`-s -w`, `0` deps) | `6.24 MiB` | `7.62 MiB` | **`8.49 MiB`** (`8,904,418 B`) | `+11.5%` (under `<10 MiB` target & `12 MiB` CI cap) |
-| Canonical MCP Tools (`tools/list`) | `6` | `16` | **`16`** | **`+0` schema tax** / `+10` |
-| Max Non-Test File LOC (`>=1000` count) | `865` (`0`) | `1,951` (`9`) | **`845` (`0`)** | **`-56.7%` max LOC · `-9` bloated files** |
-| Passing Go Test Packages | `7` | `9` | **`15`** (`v1.0` + `v2.0` conf.) | `+6` / `+8` |
-| Parallel Kanban Collisions (`60` claims) | `75.0%` (`45`) | `0.0%` (`0`) | **`0.0%` (`0`)** | parity / **`-75.0 pp`** |
-| Warm Crash Restores (`#26→#27→#28`) | `0 / 30` | `30 / 30` (`12.09%` saved) | **`30 / 30` (`12.09%` saved)** | parity / **`+30`** (`232,200` toks saved) |
-| Bandit Decisions · `cpr1` Proofs · Graph · Fence Guard | `0 · 0 · 0 · 0` | `0 · 0 · 0 · 0` | **`30/30 · 30/30 · 15/15 · 15/15`** | **All new in `v3.0.0`** |
-| Core Engine Speed (Apple M5, `go test -bench`) | — | — | **`455.1 µs`** `512×256` Graph · **`6.42 ms`** `100`-Receipt Ed25519+Merkle | `copatel verify-bundle` CLI: **`670 µs`** (`exit 0`), tamper **`31 µs`** (`exit 2`), chain **`348 µs`** (`exit 3`), pubkey **`6 µs`** (`exit 4`) |
-<!-- /V3_BENCHMARK_TABLE -->
-
-### Historical Foundation (`cyber-matrix-bench`, `v2.2.2`–`v2.9.0` `[MEASURED]`)
+### Historical Foundation (`cyber-matrix-bench`, `v2.2.2`–`v3.0.0` `[MEASURED]`)
 
 Validated across **20 live LLM Docker runs** (`flash_lite`, `flash`, `pro`) and **1,200 Monte Carlo enterprise simulations** (`500` nodes, `$180.1M` ground-truth risk, `N = 300` seeds per budget tier):
 
@@ -142,51 +139,55 @@ Validated across **20 live LLM Docker runs** (`flash_lite`, `flash`, `pro`) and 
 ## CLI Usage & HTTP / MCP / Mesh Endpoints
 
 ```
-copatel [serve|mcp|plan|validate|verify-bundle|arena|mesh|hive|rci|lessons|board|profile|restore|skill|stats|version|help] [flags]
+copatel [serve|mcp|init|doctor|proxy|export-report|verify-bundle|arena|mesh|healthcheck|plan|validate|hive|rci|lessons|board|profile|restore|skill|stats|version|help] [flags]
 
   serve (default)
     -host / -port           bind interface & port (default "127.0.0.1:8790")
     -admin-token            fail-closed Bearer token for /api/v1/* & HTTP MCP (env COPATEL_ADMIN_TOKEN)
-    -projects-dir           persistent project memory, graph.json, proofs/ & WAL directory (default "data/projects")
-    -mesh                   enable zero-dependency HTTP/2 + SSE federated Mesh coordinator (/api/v1/mesh/*)
-    -mesh-key-file          path to 0600 32-byte HMAC signing key for cmn1.* node tokens
+    -projects-dir           persistent project memory, graph.json, proofs/, config & WAL directory
+    -provider-hourly-caps   global/provider USD/hour caps (e.g. "anthropic=15,openai=20,global=40")
+    -pricing-file           optional JSON model token pricing override file
+    -mesh / -mesh-key-file  enable zero-dep HTTP/2 + SSE + CRDT Mesh coordinator (/api/v1/mesh/*)
     -allow-h2c              opt-in unencrypted HTTP/2 (h2c) for trusted loopback/LAN clusters
-    -artex-url / -artex-token / -allowed-hosts / -telemetry-file
+
+  init / doctor
+    init                    print absolute-path MCP JSON for claude|cursor|codex|antigravity|all (--write opt-in w/ .bak)
+    doctor                  6-point preflight health check (version, 0-dep, perms, $/hr config, /healthz, Ed25519 self-test)
+
+  proxy
+    -listen / -allow-hosts  local loopback HTTP/HTTPS wire-attested intercept proxy (default 127.0.0.1:8890)
+    -rps / -token           sliding-window RPS limit & Bearer token for GET /__copatel/captures/{id}
 
   arena
-    -compare                run 3-way unquoted-swarm vs copatel-v2.9 vs copatel-v3.0 benchmark (loopback 127.0.0.1:0)
-    -seed / -budget         deterministic PRNG seed (default 42) & USD cap (default 12.0)
-    -out-svg / -out-proofs  write 1200x675 SVG chart & offline-verifiable cpr1 Ed25519 proof bundle
-    -serve-swarm / -json    optionally stream live arena into loopback /swarm Cinema or emit raw JSON
+    -compare                run 3-way unquoted-swarm vs copatel-v2.9 vs copatel-v4.0 loopback benchmark
+    -pack / -seed / -budget pack (core|full), deterministic seed (default 42) & strict USD cap (default 12.0)
+    -byoa / -agent-cmd      optional external agent command harness earning an Ed25519 ArenaScorecard
+    -out-svg / -out-proofs  write 1200x675 SVG chart & offline-verifiable cpr1/cpr2 Ed25519 proof bundle
+    -serve-swarm / -open    hydrate loopback /swarm v4 Cinema with #key= handoff (and optional browser launch)
 
-  verify-bundle
-    -bundle                 path to cpr1 ProofBundle JSON (or "-" for stdin)
-    -pubkey                 optional pinned Ed25519 signer public key hex
-    -json                   emit structured VerifyReport (exit 0=valid, 2=tamper, 3=broken-chain, 4=bad-sig)
+  verify-bundle / export-report
+    verify-bundle           offline Ed25519 + RFC 6962 verifier (--require-wire-attested, --min-witnesses, --trusted-witnesses; exit 0/2/3/4)
+    export-report           export verified bundle to --format sarif|h1|ghsa|md (--out atomic write)
 
-  mesh <join|status>
-    -coordinator / -token   Mesh coordinator base URL & join secret / cmn1.* node token (header-only)
-    -node-id / -addr        worker identity & advertised address (join)
-    -allow-h2c / -json      enable h2c transport or JSON output
-
-  mcp [--coordinator <url> --mesh-token <cmn1...> --projects-dir <dir> --beacon-url <url>]
-  plan | validate | hive | rci | lessons | board | profile | restore | skill | stats | version
+  mesh <join|status|revoke>
+    join / status / revoke  auto-sanitized hostname enrollment, roster inspection, and persistent node revocation (401 MESH_NODE_REVOKED)
 ```
 
 | Endpoint | Method | Purpose |
 |---|---|---|
 | `/` | `GET` | Embedded **Копатель Online** web console |
-| `/swarm` · `/swarm/assets/*` | `GET` | Modular **`/swarm` v3 Cinema** (Pixel Colony + Causal Hypergraph + 15s WebM & PNG Proof Card, strict `script-src 'self'` CSP) |
+| `/swarm` · `/swarm/assets/*` | `GET` | Modular **`/swarm` v4 Cinema** (5-caste Colony + Causal Graph + Flight-Recorder Scrubber + Role Models & `$/hr` Stop-Cock UI, strict `script-src 'self'` CSP) |
+| `/api/v1/swarm/config` | `GET`, `PUT` | Read-only fetch & atomic update of `RoleModels`, `ProviderHourlyCaps`, and `EmergencyStop` (Bearer-protected, broadcasts `config_updated`) |
 | `/api/v1/swarm/stream` | `GET` | Fail-closed SSE telemetry stream (`Authorization: Bearer`, `Last-Event-ID` replay, no query tokens) |
+| `/api/v1/projects/{slug}/timeline` | `GET` | Read-only Flight-Recorder chronological replay assembled from `receipts.jsonl` + `swarm_board.wal` + `graph.json` |
 | `/api/v1/projects/{slug}/graph` | `GET` | Read-only Bayesian Causal Kill-Chain Hypergraph (`snapshot` + `summary`, Bearer-protected) |
-| `/api/v1/projects/{slug}/proofs` | `GET` | Read-only list of sealed `cpr1` Ed25519 Merkle `Receipt`s (Bearer-protected) |
-| `/api/v1/projects/{slug}/proofs/export` | `POST` | Export full or selectively redacted (`{"redact": true}`) offline-verifiable `ProofBundle` (Bearer-protected) |
-| `/api/v1/mesh/{join,heartbeat,status,nodes,events,rpc}` | `GET`, `POST` | Zero-dep HTTP/2 + SSE federated Mesh coordinator (`cmn1.*` header-only HMAC auth; `503` if `--mesh` disabled) |
-| `/mcp` | `GET`, `POST` | Streamable HTTP MCP server (strictly `16` canonical tools) |
+| `/api/v1/projects/{slug}/proofs` · `/export` | `GET`, `POST` | Read-only `cpr1`/`cpr2` receipt listing & full/selectively redacted offline-verifiable `ProofBundle` export |
+| `/api/v1/mesh/{join,heartbeat,status,nodes,events,rpc,revoke,witness}` | `GET`, `POST` | Zero-dep HTTP/2 + SSE + 9-domain RPC + CRDT + Revocation + Witness Co-Sign Mesh coordinator (`503` if `--mesh` disabled) |
+| `/mcp` | `GET`, `POST` | Streamable HTTP MCP server (strictly `16` canonical tools, `13.4 KB` `tools/list`, MCP `2025-03-26` annotations) |
 | `/llms.txt`, `/AGENTS.md`, `/skill.md` | `GET` | Agent Lego setup guide & `SKILL.md` |
-| `/api/v1/plan`, `/api/v1/launch`, `/api/v1/validate` | `POST` | Bandit/Matrix planner, guard session start, and differential proof validator (auto-seals `cpr1` receipt) |
-| `/api/v1/sessions/{id}`, `/authorize`, `/restore` | `GET`, `POST` | Live spend/bandit status, probe authorization, and `#26→#27` warm resumption |
-| `/api/v1/projects/{slug}`, `/record`, `/finish-check`, `/board`, `/brainstorm`, `/rci/*` | `GET`, `POST` | Persistent memory, VoI finish gate, `FenceEpoch` WAL Kanban (`409 MESH_EPOCH_STALE`), brainstorm & RCI v3 |
+| `/api/v1/plan`, `/api/v1/launch`, `/api/v1/validate` | `POST` | Bandit/Matrix planner (`RoleModels`), guard session start (`$/hr` stop-cock), and differential proof validator |
+| `/api/v1/sessions/{id}`, `/authorize`, `/restore` | `GET`, `POST` | Live spend/bandit status, `$/hr`-guarded probe authorization (`429`/`503`), and warm/Task-Body (`task_id`) resumption |
+| `/api/v1/projects/{slug}`, `/record`, `/finish-check`, `/board`, `/brainstorm`, `/rci/*` | `GET`, `POST` | Persistent memory, Lookahead VoI finish gate, `FenceEpoch` WAL Kanban (`checkpoint`/`reclaim`/`resume`), brainstorm & RCI v4 |
 | `/healthz`, `/stats`, `/t/ping`, `/t/badge.svg` | `GET` | Liveness, Day-1 privacy-clean HMAC agent analytics & SVG badge |
 
 ---
@@ -200,9 +201,9 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o copatel ./cmd/copatel
 go test -race -count=2 ./...
 
 # Standard nonroot distroless container:
-docker compose up -d --build
+COPATEL_PROVIDER_HOURLY_CAPS="anthropic=15,global=40" docker compose up -d --build
 
-# Or start with zero-dependency HTTP/2 + SSE Mesh Coordinator enabled:
+# Or start with zero-dependency HTTP/2 + SSE + CRDT Mesh Coordinator enabled:
 COPATEL_MESH_JOIN_SECRET="replace-me" docker compose --profile mesh up -d --build
 ```
 

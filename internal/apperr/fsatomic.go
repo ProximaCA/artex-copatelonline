@@ -35,9 +35,9 @@ func WriteFileAtomic(path string, data []byte, perm os.FileMode) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	if di, err := os.Lstat(dir); err != nil {
+	if di, err := os.Stat(dir); err != nil {
 		return err
-	} else if di.Mode()&os.ModeSymlink != 0 || !di.IsDir() {
+	} else if !di.IsDir() {
 		return ErrSymlinkTarget
 	}
 

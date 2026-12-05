@@ -95,8 +95,12 @@ jobs:
       - name: test
         run: go test -race -count=2 ./...
 
+      - name: mcp-schema-diet-gate
+        run: go test -race -count=1 -v -run TestV4SchemaDietBudgetAndAnnotations ./internal/mcp
+
       - name: benchmark-smoke
         run: |
           go test -run=^$ -bench=BenchmarkConcurrentColony -benchmem -benchtime=200ms ./internal/hive
           go test -run=^$ -bench=BenchmarkRCICycleParallel -benchmem -benchtime=200ms ./internal/rci
           go test -run=^$ -bench=BenchmarkPropagate512x256 -benchmem -benchtime=200ms ./internal/graph
+          go test -run=^$ -bench=BenchmarkVerifyBundle100Receipts -benchmem -benchtime=200ms ./internal/proof

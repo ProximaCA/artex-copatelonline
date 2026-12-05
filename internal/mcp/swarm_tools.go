@@ -94,8 +94,8 @@ func (s *Server) executeAgentProfileTool(rawArgs json.RawMessage, httpReq *http.
 	case "overview":
 		ov, err := s.cfg.Hive.SwarmOverview(project)
 		if err != nil {
-			if errors.Is(err, hive.ErrProfileStorage) {
-				return errToolDetail(apperr.New(apperr.CodeInternalError, err.Error(), "Check _global/agents.json storage permissions.", false))
+			if errors.Is(err, hive.ErrProfileStorage) || errors.Is(err, hive.ErrBoardStorage) {
+				return errToolDetail(apperr.New(apperr.CodeInternalError, err.Error(), "Check project storage permissions.", false))
 			}
 			return errToolDetail(apperr.New(apperr.CodeInvalidArgument, err.Error(), "", false))
 		}
@@ -151,14 +151,14 @@ func (s *Server) recordMCPAgentActivity(httpReq *http.Request, in hive.AgentActi
 	if s == nil || s.cfg.Hive == nil || !s.canAccessProject(httpReq) {
 		return
 	}
-	if strings.TrimSpace(in.AgentID) == "" {
+	if hive.SanitizeAgentID(in.AgentID) == "" {
 		in.AgentID = s.defaultAgentActor(httpReq)
 	}
 	_ = s.cfg.Hive.RecordAgentActivity(in)
 }
 
 func (s *Server) defaultAgentActor(httpReq *http.Request) string {
-	if c := strings.TrimSpace(s.clientFor(httpReq)); c != "" {
+	if c := hive.SanitizeAgentID(s.clientFor(httpReq)); c != "" {
 		return c
 	}
 	return "mcp-operator"
@@ -186,6 +186,8 @@ func swarmToolDefinitions() []map[string]any {
 					"linked_item_id": map[string]any{"type": "string", "description": "Optional CHAIN-xxx or LEAD-xxx link (alias: source_id)"},
 					"message":        map[string]any{"type": "string", "description": "Relay message or completion/blocker note (aliases: body, note)"},
 					"kind":           map[string]any{"type": "string", "enum": []string{"note", "handoff", "blocker", "alert", "celebrate"}, "description": "Relay message kind"},
+					"blocked_reason": map[string]any{"type": "string", "description": "Reason why the task is blocked (alias: reason)"},
+					"lease_minutes":  map[string]any{"type": "integer", "description": "Optional task lease duration in minutes (1-180, default: 15)"},
 					"resolution":     map[string]any{"type": "string", "enum": []string{"verified", "ruled_out", "completed"}, "description": "Resolution when completing a task"},
 					"tokens_used":    map[string]any{"type": "integer", "description": "Tokens spent on this task (alias: tokens)"},
 					"cost_usd":       map[string]any{"type": "number", "description": "USD cost spent on this task (alias: cost)"},

@@ -974,7 +974,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 				res.ProjectBrief = brief
 				s.recordMCPAgentActivity(httpReq, hive.AgentActivityInput{
 					Role:             hive.RoleScout,
-					ProjectSlug:      hive.SlugifyTarget(req.TargetURL, req.Name),
+					ProjectSlug:      hive.SlugifyTarget(req.TargetURL, req.Project),
 					Status:           "working",
 					SessionsLaunched: 1,
 				})
@@ -996,7 +996,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 				res.ProjectBrief = brief
 				s.recordMCPAgentActivity(httpReq, hive.AgentActivityInput{
 					Role:             hive.RoleScout,
-					ProjectSlug:      hive.SlugifyTarget(req.TargetURL, req.Name),
+					ProjectSlug:      hive.SlugifyTarget(req.TargetURL, req.Project),
 					Status:           "working",
 					SessionsLaunched: 1,
 				})
@@ -1022,7 +1022,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			}
 			s.recordMCPAgentActivity(httpReq, hive.AgentActivityInput{
 				Role:             hive.RoleScout,
-				ProjectSlug:      hive.SlugifyTarget(req.TargetURL, req.Name),
+				ProjectSlug:      hive.SlugifyTarget(req.TargetURL, req.Project),
 				Status:           "working",
 				SessionsLaunched: 1,
 			})
@@ -1035,7 +1035,7 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		res.ProjectBrief = s.attachProjectBrief(sess, req, plan, httpReq)
 		s.recordMCPAgentActivity(httpReq, hive.AgentActivityInput{
 			Role:             hive.RoleScout,
-			ProjectSlug:      hive.SlugifyTarget(req.TargetURL, req.Name),
+			ProjectSlug:      hive.SlugifyTarget(req.TargetURL, req.Project),
 			Status:           "working",
 			SessionsLaunched: 1,
 		})
@@ -1212,11 +1212,14 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 		}
 		xpDelta := 0
 		chainsVerified := 0
-		if recRes.RecordedFinding != nil {
+		if recRes.RecordedFinding != nil && (recRes.FindingCreated || recRes.FindingUpgraded) {
 			xpDelta += hive.FindingXP(recRes.RecordedFinding.Severity)
 		}
-		if strings.HasPrefix(strings.ToUpper(recRes.ResolvedItemID), "CHAIN-") && strings.EqualFold(strings.TrimSpace(in.Resolution), "verified") {
+		normRes := strings.ToLower(strings.TrimSpace(in.Resolution))
+		if strings.HasPrefix(strings.ToUpper(recRes.ResolvedItemID), "CHAIN-") &&
+			(normRes == "verified" || normRes == "confirmed" || normRes == "accepted") {
 			chainsVerified = 1
+			xpDelta += hive.ChainVerifiedXP
 		}
 		if xpDelta > 0 || chainsVerified > 0 {
 			s.recordMCPAgentActivity(httpReq, hive.AgentActivityInput{

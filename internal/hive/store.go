@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -18,6 +17,8 @@ import (
 	"time"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/graph"
+	"github.com/ProximaCA/artex-copatelonline/internal/hive/lessons"
+	"github.com/ProximaCA/artex-copatelonline/internal/hive/rpg"
 	"github.com/ProximaCA/artex-copatelonline/internal/proof"
 )
 
@@ -70,28 +71,34 @@ var ErrInvalidProjectSlug = errors.New("invalid project slug")
 
 // Store manages thread-safe in-memory and optional on-disk (<baseDir>/<project_slug>/) project memories.
 type Store struct {
-	mu              sync.Mutex
-	boardMu         sync.Mutex
-	baseDir         string
-	projects        map[string]*ProjectMemory
-	order           []string
-	boards          map[string]*SwarmBoard
-	boardOrder      []string
-	boardSeqs       map[string]uint64
-	boardWAL        *boardWAL
-	checkpoints     map[string]*ExplorationCheckpoint
-	checkpointOrder []string
-	restoreKeys     map[string][]byte
-	restoreKeyOrder []string
-	proofVaults     map[string]*proof.Vault
-	proofVaultOrder []string
-	graphs          map[string]*graph.Hypergraph
-	graphOrder      []string
-	lessons         []AgentLesson
-	lessonsLoaded   bool
-	fleet           *fleetRecord
-	fleetLoaded     bool
-	lastPersistErr  error
+	mu                sync.Mutex
+	boardMu           sync.Mutex
+	runtimeMu         sync.Mutex
+	baseDir           string
+	projects          map[string]*ProjectMemory
+	order             []string
+	diskPersisted     map[string]bool
+	diskHasCtx        map[string]bool
+	lastGraphJSON     map[string][]byte
+	boards            map[string]*SwarmBoard
+	boardOrder        []string
+	boardSeqs         map[string]uint64
+	boardWAL          *boardWAL
+	checkpoints       map[string]*ExplorationCheckpoint
+	checkpointOrder   []string
+	restoreKeys       map[string][]byte
+	restoreKeyOrder   []string
+	proofVaults       map[string]*proof.Vault
+	proofVaultOrder   []string
+	graphs            map[string]*graph.Hypergraph
+	graphOrder        []string
+	lessonsMgr        *lessons.Manager
+	fleetMgr          *rpg.FleetManager
+	runtimeCfg        *RuntimeConfig
+	runtimeCfgLoaded  bool
+	spendLedger       *ProviderSpendLedger
+	spendLedgerLoaded bool
+	lastPersistErr    error
 }
 
 // LastPersistError returns the most recent disk persistence error encountered by Store, if any.
@@ -114,14 +121,19 @@ func NewStore(baseDir string) (*Store, error) {
 		}
 	}
 	st := &Store{
-		baseDir:     cleanBase,
-		projects:    make(map[string]*ProjectMemory),
-		boards:      make(map[string]*SwarmBoard),
-		boardSeqs:   make(map[string]uint64),
-		checkpoints: make(map[string]*ExplorationCheckpoint),
-		restoreKeys: make(map[string][]byte),
-		proofVaults: make(map[string]*proof.Vault),
-		graphs:      make(map[string]*graph.Hypergraph),
+		baseDir:       cleanBase,
+		projects:      make(map[string]*ProjectMemory),
+		diskPersisted: make(map[string]bool),
+		diskHasCtx:    make(map[string]bool),
+		lastGraphJSON: make(map[string][]byte),
+		boards:        make(map[string]*SwarmBoard),
+		boardSeqs:     make(map[string]uint64),
+		checkpoints:   make(map[string]*ExplorationCheckpoint),
+		restoreKeys:   make(map[string][]byte),
+		proofVaults:   make(map[string]*proof.Vault),
+		graphs:        make(map[string]*graph.Hypergraph),
+		lessonsMgr:    lessons.NewManager(cleanBase),
+		fleetMgr:      rpg.NewFleetManager(cleanBase),
 	}
 	st.initBoardWAL()
 	return st, nil
@@ -133,6 +145,18 @@ func (s *Store) BaseDir() string {
 		return ""
 	}
 	return s.baseDir
+}
+
+// Close flushes pending coalesced WAL and fleet profile writes cleanly before shutdown.
+func (s *Store) Close() error {
+	if s == nil {
+		return nil
+	}
+	if s.boardWAL != nil {
+		s.boardWAL.drainPending()
+	}
+	s.FlushFleet()
+	return nil
 }
 
 // SlugifyTarget derives a path-safe, idempotent, deterministic folder slug for a target URL or explicit project name.
@@ -406,6 +430,9 @@ func (s *Store) cacheProjectLocked(slug string, pm *ProjectMemory) {
 			oldest := s.order[0]
 			s.order = s.order[1:]
 			delete(s.projects, oldest)
+			delete(s.diskPersisted, oldest)
+			delete(s.diskHasCtx, oldest)
+			delete(s.lastGraphJSON, oldest)
 		}
 		s.order = append(s.order, slug)
 	}
@@ -515,26 +542,50 @@ func (s *Store) getOrLoadLocked(targetURL, explicitProject string) (*ProjectMemo
 	return created, nil
 }
 
+type persistMask uint8
+
+const (
+	persistMem persistMask = 1 << iota
+	persistContextMD
+	persistGraph
+	persistAll = persistMem | persistContextMD | persistGraph
+)
+
+func restoreOrRemoveFile(path string, prev []byte, prevErr error) {
+	if prevErr == nil {
+		_ = writeFileAtomic(path, prev)
+	} else if errors.Is(prevErr, os.ErrNotExist) {
+		_ = os.Remove(path)
+	}
+}
+
+func isRegularFile(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
+func isExistingDir(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
+}
+
 func (s *Store) snapshotRollbackLocked(pm *ProjectMemory) func() {
-	hadDiskDir := false
-	hadDiskMem := false
-	hadDiskCtx := false
-	hadDiskGraph := false
+	var hadDiskDir, hadDiskMem, hadDiskCtx, hadDiskGraph bool
 	var prevGraphBytes []byte
 	prevGraph := s.graphs[pm.ProjectSlug]
 	if s.baseDir != "" && pm.ProjectDir != "" {
-		if info, statErr := os.Stat(pm.ProjectDir); statErr == nil && info.IsDir() {
-			hadDiskDir = true
-		}
-		if info, statErr := os.Stat(filepath.Join(pm.ProjectDir, "memory.json")); statErr == nil && !info.IsDir() {
-			hadDiskMem = true
-		}
-		if info, statErr := os.Stat(filepath.Join(pm.ProjectDir, "CONTEXT.md")); statErr == nil && !info.IsDir() {
-			hadDiskCtx = true
-		}
-		if rawG, rErr := os.ReadFile(filepath.Join(pm.ProjectDir, "graph.json")); rErr == nil {
-			hadDiskGraph = true
-			prevGraphBytes = rawG
+		if s.diskPersisted[pm.ProjectSlug] {
+			hadDiskDir, hadDiskMem, hadDiskCtx = true, true, s.diskHasCtx[pm.ProjectSlug]
+			if cached := s.lastGraphJSON[pm.ProjectSlug]; len(cached) > 0 {
+				hadDiskGraph, prevGraphBytes = true, cached
+			}
+		} else {
+			hadDiskDir = isExistingDir(pm.ProjectDir)
+			hadDiskMem = isRegularFile(filepath.Join(pm.ProjectDir, "memory.json"))
+			hadDiskCtx = isRegularFile(filepath.Join(pm.ProjectDir, "CONTEXT.md"))
+			if rawG, rErr := os.ReadFile(filepath.Join(pm.ProjectDir, "graph.json")); rErr == nil {
+				hadDiskGraph, prevGraphBytes = true, rawG
+			}
 		}
 	}
 	backup := cloneProjectMemory(pm)
@@ -545,30 +596,38 @@ func (s *Store) snapshotRollbackLocked(pm *ProjectMemory) func() {
 		} else {
 			delete(s.graphs, backup.ProjectSlug)
 		}
-		if s.baseDir != "" && backup.ProjectDir != "" {
-			memPath := filepath.Join(backup.ProjectDir, "memory.json")
-			ctxPath := filepath.Join(backup.ProjectDir, "CONTEXT.md")
-			graphPath := filepath.Join(backup.ProjectDir, "graph.json")
-			if hadDiskMem {
-				if memBytes, mErr := json.MarshalIndent(&backup, "", "  "); mErr == nil {
-					_ = writeFileAtomic(memPath, append(memBytes, '\n'))
-				}
-			} else if info, statErr := os.Stat(memPath); statErr == nil && !info.IsDir() {
-				_ = os.Remove(memPath)
+		delete(s.diskPersisted, backup.ProjectSlug)
+		delete(s.diskHasCtx, backup.ProjectSlug)
+		if hadDiskGraph {
+			s.lastGraphJSON[backup.ProjectSlug] = prevGraphBytes
+		} else {
+			delete(s.lastGraphJSON, backup.ProjectSlug)
+		}
+		if s.baseDir == "" || backup.ProjectDir == "" {
+			return
+		}
+		memPath := filepath.Join(backup.ProjectDir, "memory.json")
+		ctxPath := filepath.Join(backup.ProjectDir, "CONTEXT.md")
+		graphPath := filepath.Join(backup.ProjectDir, "graph.json")
+		if hadDiskMem {
+			if memBytes, mErr := json.MarshalIndent(&backup, "", "  "); mErr == nil {
+				_ = writeFileAtomic(memPath, append(memBytes, '\n'))
 			}
-			if hadDiskCtx {
-				_ = writeFileAtomic(ctxPath, []byte(renderContextMarkdown(&backup)))
-			} else if info, statErr := os.Stat(ctxPath); statErr == nil && !info.IsDir() {
-				_ = os.Remove(ctxPath)
-			}
-			if hadDiskGraph {
-				_ = writeFileAtomic(graphPath, prevGraphBytes)
-			} else if info, statErr := os.Stat(graphPath); statErr == nil && !info.IsDir() {
-				_ = os.Remove(graphPath)
-			}
-			if !hadDiskDir {
-				_ = os.Remove(backup.ProjectDir)
-			}
+		} else if isRegularFile(memPath) {
+			_ = os.Remove(memPath)
+		}
+		if hadDiskCtx {
+			_ = writeFileAtomic(ctxPath, []byte(renderContextMarkdown(&backup)))
+		} else if isRegularFile(ctxPath) {
+			_ = os.Remove(ctxPath)
+		}
+		if hadDiskGraph {
+			_ = writeFileAtomic(graphPath, prevGraphBytes)
+		} else if isRegularFile(graphPath) {
+			_ = os.Remove(graphPath)
+		}
+		if !hadDiskDir {
+			_ = os.Remove(backup.ProjectDir)
 		}
 	}
 }
@@ -577,23 +636,17 @@ func (s *Store) beginTxLocked(targetURL, explicitProject string) (*ProjectMemory
 	cleanTarget := sanitizeSingleLine(targetURL, 512)
 	slug := SlugifyTarget(cleanTarget, explicitProject)
 	_, hadInCache := s.projects[slug]
-	hadDiskDir := false
-	hadDiskMem := false
+	var hadDiskDir, hadDiskMem bool
 	if s.baseDir != "" {
 		projDir := filepath.Join(s.baseDir, slug)
-		if info, statErr := os.Stat(projDir); statErr == nil && info.IsDir() {
-			hadDiskDir = true
-		}
-		if info, statErr := os.Stat(filepath.Join(projDir, "memory.json")); statErr == nil && !info.IsDir() {
-			hadDiskMem = true
-		}
+		hadDiskDir = isExistingDir(projDir)
+		hadDiskMem = isRegularFile(filepath.Join(projDir, "memory.json"))
 	}
 	pm, err := s.getOrLoadLocked(cleanTarget, explicitProject)
 	if err != nil {
 		return nil, false, nil, err
 	}
-	existedBefore := hadInCache || hadDiskMem
-	if existedBefore {
+	if hadInCache || hadDiskMem {
 		return pm, true, s.snapshotRollbackLocked(pm), nil
 	}
 	rollback := func() {
@@ -601,77 +654,90 @@ func (s *Store) beginTxLocked(targetURL, explicitProject string) (*ProjectMemory
 		s.order = slices.DeleteFunc(s.order, func(item string) bool { return item == slug })
 		delete(s.graphs, slug)
 		s.graphOrder = slices.DeleteFunc(s.graphOrder, func(item string) bool { return item == slug })
-		if pm.ProjectDir != "" {
-			memPath := filepath.Join(pm.ProjectDir, "memory.json")
-			ctxPath := filepath.Join(pm.ProjectDir, "CONTEXT.md")
-			graphPath := filepath.Join(pm.ProjectDir, "graph.json")
-			if info, statErr := os.Stat(memPath); statErr == nil && !info.IsDir() {
-				_ = os.Remove(memPath)
+		delete(s.diskPersisted, slug)
+		delete(s.diskHasCtx, slug)
+		delete(s.lastGraphJSON, slug)
+		if pm.ProjectDir == "" {
+			return
+		}
+		for _, name := range []string{"memory.json", "CONTEXT.md", "graph.json"} {
+			if p := filepath.Join(pm.ProjectDir, name); isRegularFile(p) {
+				_ = os.Remove(p)
 			}
-			if info, statErr := os.Stat(ctxPath); statErr == nil && !info.IsDir() {
-				_ = os.Remove(ctxPath)
-			}
-			if info, statErr := os.Stat(graphPath); statErr == nil && !info.IsDir() {
-				_ = os.Remove(graphPath)
-			}
-			if !hadDiskDir {
-				_ = os.Remove(pm.ProjectDir)
-			}
+		}
+		if !hadDiskDir {
+			_ = os.Remove(pm.ProjectDir)
 		}
 	}
 	return pm, false, rollback, nil
 }
 
 func (s *Store) persistLocked(pm *ProjectMemory) error {
-	if s.baseDir == "" || pm.ProjectDir == "" {
+	return s.persistWithMaskLocked(pm, persistAll)
+}
+
+func (s *Store) persistWithMaskLocked(pm *ProjectMemory, mask persistMask) error {
+	if s.baseDir == "" || pm.ProjectDir == "" || mask == 0 {
 		return nil
 	}
-	if err := s.ensureProjectDirLocked(pm.ProjectDir); err != nil {
-		s.lastPersistErr = err
-		return err
-	}
-	memBytes, err := json.MarshalIndent(pm, "", "  ")
-	if err != nil {
-		s.lastPersistErr = err
-		return err
+	if !s.diskPersisted[pm.ProjectSlug] {
+		if err := s.ensureProjectDirLocked(pm.ProjectDir); err != nil {
+			s.lastPersistErr = err
+			return err
+		}
 	}
 	memPath := filepath.Join(pm.ProjectDir, "memory.json")
-	prevMem, prevMemErr := os.ReadFile(memPath)
-	if err := writeFileAtomic(memPath, append(memBytes, '\n')); err != nil {
-		s.lastPersistErr = err
-		return err
-	}
 	ctxPath := filepath.Join(pm.ProjectDir, "CONTEXT.md")
-	prevCtx, prevCtxErr := os.ReadFile(ctxPath)
-	if err := writeFileAtomic(ctxPath, []byte(renderContextMarkdown(pm))); err != nil {
-		if prevMemErr == nil {
-			_ = writeFileAtomic(memPath, prevMem)
-		} else if errors.Is(prevMemErr, os.ErrNotExist) {
-			_ = os.Remove(memPath)
+	writeCtx := mask&persistContextMD != 0
+	writeGraph := mask&persistGraph != 0 && s.graphs[pm.ProjectSlug] != nil
+	var prevMem, prevCtx []byte
+	var prevMemErr, prevCtxErr error
+	if mask&persistMem != 0 {
+		memBytes, err := json.MarshalIndent(pm, "", "  ")
+		if err != nil {
+			s.lastPersistErr = err
+			return err
 		}
-		s.lastPersistErr = err
-		return err
+		if writeCtx || writeGraph {
+			prevMem, prevMemErr = os.ReadFile(memPath)
+		}
+		if err := writeFileAtomic(memPath, append(memBytes, '\n')); err != nil {
+			s.lastPersistErr = err
+			return err
+		}
+		s.diskPersisted[pm.ProjectSlug] = true
 	}
-	if g := s.graphs[pm.ProjectSlug]; g != nil {
-		snap := g.ExportSnapshot()
+	if writeCtx {
+		if writeGraph {
+			prevCtx, prevCtxErr = os.ReadFile(ctxPath)
+		}
+		if err := writeFileAtomic(ctxPath, []byte(renderContextMarkdown(pm))); err != nil {
+			if mask&persistMem != 0 {
+				restoreOrRemoveFile(memPath, prevMem, prevMemErr)
+			}
+			s.lastPersistErr = err
+			return err
+		}
+		s.diskHasCtx[pm.ProjectSlug] = true
+	}
+	if writeGraph {
+		snap := s.graphs[pm.ProjectSlug].ExportSnapshot()
 		graphBytes, gErr := json.MarshalIndent(snap, "", "  ")
 		if gErr == nil {
-			gErr = writeFileAtomic(filepath.Join(pm.ProjectDir, "graph.json"), append(graphBytes, '\n'))
+			graphBytes = append(graphBytes, '\n')
+			gErr = writeFileAtomic(filepath.Join(pm.ProjectDir, "graph.json"), graphBytes)
 		}
 		if gErr != nil {
-			if prevMemErr == nil {
-				_ = writeFileAtomic(memPath, prevMem)
-			} else if errors.Is(prevMemErr, os.ErrNotExist) {
-				_ = os.Remove(memPath)
+			if mask&persistMem != 0 {
+				restoreOrRemoveFile(memPath, prevMem, prevMemErr)
 			}
-			if prevCtxErr == nil {
-				_ = writeFileAtomic(ctxPath, prevCtx)
-			} else if errors.Is(prevCtxErr, os.ErrNotExist) {
-				_ = os.Remove(ctxPath)
+			if writeCtx {
+				restoreOrRemoveFile(ctxPath, prevCtx, prevCtxErr)
 			}
 			s.lastPersistErr = gErr
 			return gErr
 		}
+		s.lastGraphJSON[pm.ProjectSlug] = graphBytes
 	}
 	return nil
 }
@@ -716,49 +782,11 @@ func (s *Store) appendBrainstormEventLocked(pm *ProjectMemory, action string, ba
 }
 
 func writeFileAtomic(targetPath string, content []byte) error {
-	dir := filepath.Dir(targetPath)
-	tmp, err := os.CreateTemp(dir, ".copatel-tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	if _, err := tmp.Write(content); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := os.Rename(tmpName, targetPath); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	return nil
+	return lessons.WriteFileAtomic(targetPath, content)
 }
 
 func syncDir(dir string) error {
-	d, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	syncErr := d.Sync()
-	closeErr := d.Close()
-	if syncErr != nil {
-		return syncErr
-	}
-	return closeErr
+	return lessons.SyncDir(dir)
 }
 
 func (s *Store) cacheGraphLocked(slug string, g *graph.Hypergraph) {
@@ -809,37 +837,4 @@ func loadGraphFileReadOnly(graphPath, slug string) (*graph.Hypergraph, bool, err
 		return nil, false, safeStorageErr(errors.New("graph storage error"), "restore", slug+"/graph.json", err)
 	}
 	return g, true, nil
-}
-
-func extractEdgeWeightDeltas(prevSnap, nextSnap graph.Snapshot) map[string]float64 {
-	prevByID := make(map[string]float64, len(prevSnap.Edges))
-	for _, e := range prevSnap.Edges {
-		prevByID[e.ID] = e.Weight
-	}
-	deltas := make(map[string]float64)
-	changedTypes := make(map[string]float64)
-	for _, e := range nextSnap.Edges {
-		if math.IsNaN(e.Weight) || math.IsInf(e.Weight, 0) || e.Weight <= 0 {
-			continue
-		}
-		if prevW, ok := prevByID[e.ID]; !ok || math.Abs(e.Weight-prevW) > 1e-9 {
-			deltas[e.ID] = e.Weight
-			if e.EdgeType != "" {
-				changedTypes[e.EdgeType] = e.Weight
-			}
-		}
-	}
-	for et, w := range changedTypes {
-		uniform := true
-		for _, e := range nextSnap.Edges {
-			if e.EdgeType == et && math.Abs(e.Weight-w) > 1e-9 {
-				uniform = false
-				break
-			}
-		}
-		if uniform {
-			deltas[et] = w
-		}
-	}
-	return deltas
 }

@@ -3,6 +3,7 @@ package planner
 
 import (
 	"encoding/json"
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -69,6 +70,7 @@ type PlanRequest struct {
 	MaxWorkers        int               `json:"max_workers"`
 	RoutineProfileID  string            `json:"routine_profile_id,omitempty"`
 	FlagshipProfileID string            `json:"flagship_profile_id,omitempty"`
+	RoleModels        map[string]string `json:"role_models,omitempty"`
 	PolicyMode        bandit.PolicyMode `json:"policy_mode,omitempty"`
 	BanditSnapshot    *bandit.Snapshot  `json:"bandit_snapshot,omitempty"`
 }
@@ -163,6 +165,7 @@ type SwarmPlan struct {
 	EarlyStopEV          bool              `json:"early_stop_ev"`
 	RoutineModel         string            `json:"routine_model"`
 	FlagshipModel        string            `json:"flagship_model"`
+	RoleModels           map[string]string `json:"role_models,omitempty"`
 	RoutineBlendedPerM   float64           `json:"routine_blended_per_m"`
 	FlagshipBlendedPerM  float64           `json:"flagship_blended_per_m"`
 	BlendedSwarmPerM     float64           `json:"blended_swarm_per_m"`
@@ -273,6 +276,7 @@ func Compute(req PlanRequest, pool []ModelProfile) SwarmPlan {
 	autoR, autoF := AutoPickProfiles(pool)
 	rProf := findProfile(pool, req.RoutineProfileID, autoR)
 	fProf := findProfile(pool, req.FlagshipProfileID, autoF)
+	roleModels := applyRoleModels(req.RoleModels, pool, &rProf, &fProf)
 
 	rBlend := BlendedRatePerMillion(rProf)
 	fBlend := BlendedRatePerMillion(fProf)
@@ -392,6 +396,7 @@ func Compute(req PlanRequest, pool []ModelProfile) SwarmPlan {
 		EarlyStopEV:          req.EarlyStopEV,
 		RoutineModel:         rProf.Model,
 		FlagshipModel:        fProf.Model,
+		RoleModels:           roleModels,
 		RoutineBlendedPerM:   rBlend,
 		FlagshipBlendedPerM:  fBlend,
 		BlendedSwarmPerM:     swarmPerM,
@@ -443,15 +448,9 @@ func applyBanditAdaptation(plan *SwarmPlan, req PlanRequest, roundFn func(float6
 
 	// Reorder ActiveLayers by descending best per-layer UCB-EV score (stable on original order).
 	bestByLayer := make(map[string]float64, len(plan.ActiveLayers))
-	var w1Weight, w2Weight float64
 	for _, d := range allRanked {
 		if cur, ok := bestByLayer[d.Arm.Layer]; !ok || d.UCBIndex > cur {
 			bestByLayer[d.Arm.Layer] = d.UCBIndex
-		}
-		if d.Arm.Method == bandit.MethodLogicChain {
-			w2Weight += math.Max(0, d.UCBIndex)
-		} else {
-			w1Weight += math.Max(0, d.UCBIndex)
 		}
 	}
 	origOrder := make(map[string]int, len(plan.ActiveLayers))
@@ -469,10 +468,22 @@ func applyBanditAdaptation(plan *SwarmPlan, req PlanRequest, roundFn func(float6
 	})
 	plan.ActiveLayers = reordered
 
-	// When empirical bandit pulls exist, smoothly blend Wave-1/Wave-2 split toward observed arm yield.
-	if hasHistory && plan.EnableChains && (w1Weight+w2Weight) > 0 {
-		empiricalW1 := w1Weight / (w1Weight + w2Weight)
-		blended := 0.5*plan.Wave1Share + 0.5*empiricalW1
+	// M7: continuous C-infinity budget laws derived from shadow price (eliminating $15/$100 step cliffs).
+	if plan.TotalBudgetUSD > 0 {
+		plan.MarginalEVFloorUSD = round2(math.Min(5000.0, math.Max(250.0, eng.ShadowPrice()*bandit.DefaultFlagshipCost)))
+		rawItemCap := 0.15 * plan.TotalBudgetUSD * (1.0 - math.Exp(-plan.TotalBudgetUSD/25.0))
+		plan.Wave1MaxItemCostUSD = round2(math.Min(math.Max(0.50, 0.15*plan.TotalBudgetUSD), math.Max(0.50, rawItemCap)))
+	}
+
+	// M7: unbiased mean-surplus wave split (fixing 24-arm Wave-1 vs 12-arm Wave-2 cardinality bias).
+	if plan.EnableChains && plan.TotalBudgetUSD > 0 {
+		smoothW1 := 0.20 + 0.25*(1.0-math.Exp(-plan.TotalBudgetUSD/60.0))
+		blended := smoothW1
+		if hasHistory {
+			if empiricalW1, ok := computeUnbiasedWave1Share(allRanked, eng.ShadowPrice()); ok {
+				blended = 0.5*smoothW1 + 0.5*empiricalW1
+			}
+		}
 		blended = math.Min(0.70, math.Max(0.15, blended))
 		plan.Wave1Share = round4(blended)
 		plan.Wave1CapUSD = roundFn(plan.TotalBudgetUSD * plan.Wave1Share)
@@ -480,11 +491,91 @@ func applyBanditAdaptation(plan *SwarmPlan, req PlanRequest, roundFn func(float6
 	}
 }
 
+func computeUnbiasedWave1Share(ranked []bandit.Decision, shadowPrice float64) (float64, bool) {
+	var w1Surplus, w2Surplus, w1Raw, w2Raw float64
+	var w1Count, w2Count int
+	for _, d := range ranked {
+		raw := math.Max(0, d.UCBIndex)
+		surplus := math.Max(0, d.UCBIndex-shadowPrice)
+		if d.Arm.Method == bandit.MethodLogicChain {
+			w2Surplus += surplus
+			w2Raw += raw
+			w2Count++
+		} else {
+			w1Surplus += surplus
+			w1Raw += raw
+			w1Count++
+		}
+	}
+	if w1Count == 0 || w2Count == 0 {
+		return 0, false
+	}
+	meanW1 := w1Surplus / float64(w1Count)
+	meanW2 := w2Surplus / float64(w2Count)
+	if meanW1+meanW2 > 0 {
+		return meanW1 / (meanW1 + meanW2), true
+	}
+	meanRawW1 := w1Raw / float64(w1Count)
+	meanRawW2 := w2Raw / float64(w2Count)
+	if meanRawW1+meanRawW2 > 0 {
+		return meanRawW1 / (meanRawW1 + meanRawW2), true
+	}
+	return 0, false
+}
+
+func applyRoleModels(raw map[string]string, pool []ModelProfile, rProf, fProf *ModelProfile) map[string]string {
+	if len(raw) == 0 {
+		return nil
+	}
+	clean := make(map[string]string, len(raw))
+	for k, v := range raw {
+		nk := strings.ToLower(strings.TrimSpace(k))
+		nv := strings.TrimSpace(v)
+		if nk != "" && nv != "" {
+			clean[nk] = nv
+		}
+	}
+	if len(clean) == 0 {
+		return nil
+	}
+	resolve := func(keys ...string) string {
+		for _, k := range keys {
+			if m := clean[k]; m != "" {
+				return m
+			}
+		}
+		return ""
+	}
+	overrideProfile := func(target *ModelProfile, modelName string) {
+		if modelName == "" {
+			return
+		}
+		for _, p := range pool {
+			if p.ID == modelName || strings.EqualFold(p.Model, modelName) || strings.EqualFold(p.Name, modelName) {
+				*target = p
+				return
+			}
+		}
+		inR, outR := CatalogFallbackRates(modelName)
+		*target = ModelProfile{
+			ID:              modelName,
+			Name:            modelName,
+			Model:           modelName,
+			InputPerMillion: inR,
+			OutPerMillion:   outR,
+		}
+	}
+	overrideProfile(rProf, resolve("wave1", "scout", "forager", "default"))
+	overrideProfile(fProf, resolve("wave2", "alchemist", "critic", "default"))
+	return clean
+}
+
 // RebalanceWaveBudget sweeps unspent Wave-1 surface budget into Wave-2 chain reserve when open chains await verification.
 func RebalanceWaveBudget(plan SwarmPlan, wave1SpentUSD float64, pendingChains int) SwarmPlan {
 	out := plan
 	out.ActiveLayers = slices.Clone(plan.ActiveLayers)
 	out.TopArms = slices.Clone(plan.TopArms)
+	out.RoleModels = maps.Clone(plan.RoleModels)
 	if !out.EnableChains || pendingChains <= 0 {
 		return out
 	}

@@ -32,111 +32,31 @@ var ErrBoardStorage = errors.New("swarm board storage error")
 // ErrStaleFenceEpoch indicates a task mutation carried an outdated fencing token after a lease claim, reclaim, or handoff.
 var ErrStaleFenceEpoch = errors.New("stale swarm task fence epoch")
 
-// TaskClaimConflictError wraps ErrTaskAlreadyClaimed with the current owner and a suggested next unclaimed task ID.
-type TaskClaimConflictError struct {
-	TaskID       string
-	OwnerAgentID string
-	NextTaskID   string
-}
-
-// Error formats the claim conflict with actionable guidance for the caller.
-func (e *TaskClaimConflictError) Error() string {
-	if e == nil {
-		return ErrTaskAlreadyClaimed.Error()
-	}
-	if e.NextTaskID != "" {
-		return fmt.Sprintf("task %s is already claimed by %s; claim %s instead or omit task_id to auto-assign", e.TaskID, e.OwnerAgentID, e.NextTaskID)
-	}
-	return fmt.Sprintf("task %s is already claimed by %s", e.TaskID, e.OwnerAgentID)
-}
-
-// Unwrap allows errors.Is(err, ErrTaskAlreadyClaimed) to match TaskClaimConflictError.
-func (e *TaskClaimConflictError) Unwrap() error {
-	return ErrTaskAlreadyClaimed
-}
-
-// SwarmTask represents a single claimable work item on a project's 3-column Kanban taskbar.
-type SwarmTask struct {
-	ID            string  `json:"id"`
-	Title         string  `json:"title"`
-	Description   string  `json:"description,omitempty"`
-	Column        string  `json:"column"`   // todo | in_progress | done
-	Priority      string  `json:"priority"` // P0 | P1 | P2 | P3
-	Role          string  `json:"role"`     // scout | forager | alchemist | critic | guard
-	OwnerAgentID  string  `json:"owner_agent_id,omitempty"`
-	LinkedItemID  string  `json:"linked_item_id,omitempty"` // CHAIN-xxx | LEAD-xxx | BAR-xxx:role
-	Blocked       bool    `json:"blocked,omitempty"`
-	BlockedReason string  `json:"blocked_reason,omitempty"`
-	Resolution    string  `json:"resolution,omitempty"` // verified | ruled_out | completed
-	TokensUsed    int     `json:"tokens_used,omitempty"`
-	CostUSD       float64 `json:"cost_usd,omitempty"`
-	DurationSec   float64 `json:"duration_sec,omitempty"`
-	CreatedUTC    string  `json:"created_utc"`
-	ClaimedUTC    string  `json:"claimed_utc,omitempty"`
-	LeaseUntilUTC string  `json:"lease_until_utc,omitempty"`
-	CompletedUTC  string  `json:"completed_utc,omitempty"`
-	FenceEpoch    uint64  `json:"fence_epoch,omitempty"`
-}
-
-// SwarmMessage stores a scrubbed inter-agent relay message, handoff note, or alert on the project board.
-type SwarmMessage struct {
-	ID         string `json:"id"`
-	FromAgent  string `json:"from_agent"`
-	ToAgent    string `json:"to_agent,omitempty"` // "" or "all" for swarm-wide broadcast
-	Role       string `json:"role,omitempty"`
-	TaskID     string `json:"task_id,omitempty"`
-	Kind       string `json:"kind"` // note | handoff | blocker | alert | celebrate
-	Body       string `json:"body"`
-	CreatedUTC string `json:"created_utc"`
-}
-
-// BoardStats summarizes column counts, blockers, and cumulative task telemetry on a project board.
-type BoardStats struct {
-	TodoCount       int     `json:"todo_count"`
-	InProgressCount int     `json:"in_progress_count"`
-	DoneCount       int     `json:"done_count"`
-	BlockedCount    int     `json:"blocked_count"`
-	MessageCount    int     `json:"message_count"`
-	TotalTokens     int     `json:"total_tokens"`
-	TotalCostUSD    float64 `json:"total_cost_usd"`
-	TotalDuration   float64 `json:"total_duration_sec"`
-}
-
-// SwarmBoard holds the shared 3-column Kanban tasks and inter-agent relay feed for one project.
-type SwarmBoard struct {
-	ProjectSlug string         `json:"project_slug"`
-	TargetURL   string         `json:"target_url,omitempty"`
-	Tasks       []SwarmTask    `json:"tasks"`
-	Messages    []SwarmMessage `json:"messages"`
-	Stats       BoardStats     `json:"stats"`
-	UpdatedUTC  string         `json:"updated_utc"`
-	LastWALSeq  uint64         `json:"last_wal_seq,omitempty"`
-}
-
 // BoardInput parameterizes operations on a project's shared 3-column Kanban taskbar and relay feed.
 type BoardInput struct {
-	Project       string  `json:"project"`
-	TargetURL     string  `json:"target_url"`
-	SessionID     string  `json:"session_id,omitempty"`
-	Action        string  `json:"action"` // status | sync | add | claim | complete | release | block | post | handoff
-	TaskID        string  `json:"task_id,omitempty"`
-	Title         string  `json:"title,omitempty"`
-	Description   string  `json:"description,omitempty"`
-	Priority      string  `json:"priority,omitempty"`
-	Role          string  `json:"role,omitempty"`
-	AgentID       string  `json:"agent_id,omitempty"`
-	ToAgent       string  `json:"to_agent,omitempty"`
-	LinkedItemID  string  `json:"linked_item_id,omitempty"`
-	Message       string  `json:"message,omitempty"`
-	Kind          string  `json:"kind,omitempty"`
-	BlockedReason string  `json:"blocked_reason,omitempty"`
-	Resolution    string  `json:"resolution,omitempty"`
-	TokensUsed    int     `json:"tokens_used,omitempty"`
-	CostUSD       float64 `json:"cost_usd,omitempty"`
-	DurationSec   float64 `json:"duration_sec,omitempty"`
-	EVUSD         float64 `json:"ev_usd,omitempty"`
-	LeaseMinutes  int     `json:"lease_minutes,omitempty"`
-	FenceEpoch    uint64  `json:"fence_epoch,omitempty"`
+	Project       string          `json:"project"`
+	TargetURL     string          `json:"target_url"`
+	SessionID     string          `json:"session_id,omitempty"`
+	Action        string          `json:"action"` // status | sync | add | claim | reclaim | resume | checkpoint | heartbeat | update | complete | release | block | post | handoff
+	TaskID        string          `json:"task_id,omitempty"`
+	Title         string          `json:"title,omitempty"`
+	Description   string          `json:"description,omitempty"`
+	Priority      string          `json:"priority,omitempty"`
+	Role          string          `json:"role,omitempty"`
+	AgentID       string          `json:"agent_id,omitempty"`
+	ToAgent       string          `json:"to_agent,omitempty"`
+	LinkedItemID  string          `json:"linked_item_id,omitempty"`
+	Message       string          `json:"message,omitempty"`
+	Kind          string          `json:"kind,omitempty"`
+	BlockedReason string          `json:"blocked_reason,omitempty"`
+	Resolution    string          `json:"resolution,omitempty"`
+	TokensUsed    int             `json:"tokens_used,omitempty"`
+	CostUSD       float64         `json:"cost_usd,omitempty"`
+	DurationSec   float64         `json:"duration_sec,omitempty"`
+	EVUSD         float64         `json:"ev_usd,omitempty"`
+	LeaseMinutes  int             `json:"lease_minutes,omitempty"`
+	FenceEpoch    uint64          `json:"fence_epoch,omitempty"`
+	ResumeBody    *TaskResumeBody `json:"resume_body,omitempty"`
 }
 
 // UnmarshalJSON decodes BoardInput while accepting common agent field aliases (project_id, target/url, id, task, agent, body/note, tokens, cost, duration).
@@ -144,23 +64,24 @@ func (b *BoardInput) UnmarshalJSON(data []byte) error {
 	type alias BoardInput
 	aux := struct {
 		*alias
-		ProjectID    string   `json:"project_id"`
-		Target       string   `json:"target"`
-		URL          string   `json:"url"`
-		ID           string   `json:"id"`
-		Task         string   `json:"task"`
-		Agent        string   `json:"agent"`
-		FromAgent    string   `json:"from_agent"`
-		Body         string   `json:"body"`
-		Note         string   `json:"note"`
-		Reason       string   `json:"reason"`
-		SourceID     string   `json:"source_id"`
-		Tokens       int      `json:"tokens"`
-		Cost         *float64 `json:"cost"`
-		Duration     *float64 `json:"duration"`
-		EV           *float64 `json:"ev"`
-		Epoch        uint64   `json:"epoch"`
-		FencingToken uint64   `json:"fencing_token"`
+		ProjectID    string          `json:"project_id"`
+		Target       string          `json:"target"`
+		URL          string          `json:"url"`
+		ID           string          `json:"id"`
+		Task         string          `json:"task"`
+		Agent        string          `json:"agent"`
+		FromAgent    string          `json:"from_agent"`
+		Body         string          `json:"body"`
+		Note         string          `json:"note"`
+		Reason       string          `json:"reason"`
+		SourceID     string          `json:"source_id"`
+		Tokens       int             `json:"tokens"`
+		Cost         *float64        `json:"cost"`
+		Duration     *float64        `json:"duration"`
+		EV           *float64        `json:"ev"`
+		Epoch        uint64          `json:"epoch"`
+		FencingToken uint64          `json:"fencing_token"`
+		Checkpoint   *TaskResumeBody `json:"checkpoint"`
 	}{
 		alias: (*alias)(b),
 	}
@@ -222,6 +143,9 @@ func (b *BoardInput) UnmarshalJSON(data []byte) error {
 			b.FenceEpoch = aux.FencingToken
 		}
 	}
+	if b.ResumeBody == nil && aux.Checkpoint != nil {
+		b.ResumeBody = aux.Checkpoint
+	}
 	return nil
 }
 
@@ -255,7 +179,7 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		}
 		var nextTask *SwarmTask
 		if cands := claimableTasksSorted(board.Tasks, normalizeRole(in.Role), time.Now().UTC()); len(cands) > 0 {
-			cp := cands[0]
+			cp := cloneSwarmTask(cands[0])
 			nextTask = &cp
 		}
 		return BoardResult{
@@ -270,7 +194,7 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		syncPM    *ProjectMemory
 		syncPMErr error
 	)
-	if action == "sync" || action == "claim" {
+	if action == "sync" || action == "claim" || action == "reclaim" || action == "resume" {
 		s.mu.Lock()
 		if pm, err := s.loadExistingLocked(in.TargetURL, in.Project); err == nil && pm != nil {
 			cp := cloneProjectMemory(pm)
@@ -282,7 +206,7 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 	}
 
 	s.boardMu.Lock()
-	board, existedBefore, rollback, err := s.beginBoardTxLocked(slug, in.TargetURL)
+	board, existedBefore, rollback, err := s.beginBoardTxLocked(slug, in.TargetURL, syncPM != nil)
 	if err != nil {
 		s.boardMu.Unlock()
 		return BoardResult{}, err
@@ -303,7 +227,8 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		linkedResStatus  string
 		dirty            bool
 		walSeq           uint64
-		walSnap          SwarmBoard
+		walDelta         *walBoardDelta
+		walSnap          *SwarmBoard
 	)
 	res.Action = action
 	res.ProjectSlug = board.ProjectSlug
@@ -341,9 +266,15 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 			Role:         role,
 			LinkedItemID: linked,
 			CreatedUTC:   nowUTC,
+			ResumeBody:   sanitizeTaskResumeBody(in.ResumeBody),
 		})
-		res.Task = &task
+		taskCopy := cloneSwarmTask(task)
+		res.Task = &taskCopy
 		dirty = created || !existedBefore
+		if dirty && existedBefore {
+			tDelta := cloneSwarmTask(task)
+			walDelta = &walBoardDelta{TargetURL: board.TargetURL, UpdatedUTC: nowUTC, UpsertTask: &tDelta}
+		}
 		if agentID != "" && created {
 			activity = &AgentActivityInput{
 				AgentID:        agentID,
@@ -353,7 +284,7 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 				CurrentProject: board.ProjectSlug,
 			}
 		}
-	case "claim":
+	case "claim", "reclaim", "resume":
 		if agentID == "" {
 			rollback()
 			s.boardMu.Unlock()
@@ -365,7 +296,6 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 			s.boardMu.Unlock()
 			return BoardResult{}, leaseErr
 		}
-		// Auto-sync pending CHAIN-*/LEAD-*/Brainstorm slices when claiming so swarms never stall on an empty board.
 		if syncPM != nil {
 			added, changed := syncBoardFromProjectLocked(board, syncPM, nowUTC)
 			res.SyncedTasks = added
@@ -382,11 +312,10 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 			return BoardResult{}, claimErr
 		}
 		if idx < 0 {
-			// Nothing left to claim.
 			if dirty {
 				board.UpdatedUTC = nowUTC
 				recomputeBoardStats(board)
-				walSeq, walSnap = s.prepareBoardCommitLocked(slug, board)
+				walSeq, walSnap = s.prepareBoardCommitLocked(slug, board, nil)
 			} else if !existedBefore {
 				rollback()
 			}
@@ -395,25 +324,44 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 			res.Board = snap
 			s.boardMu.Unlock()
 			if dirty && s.baseDir != "" {
-				if pErr := s.commitBoardWAL(slug, walSeq, action, walSnap); pErr != nil {
+				if pErr := s.commitBoardWAL(slug, walSeq, action, nil, walSnap); pErr != nil {
 					return BoardResult{}, pErr
 				}
 			}
 			return res, nil
 		}
-		prevOwner := board.Tasks[idx].OwnerAgentID
-		alreadyOwned := board.Tasks[idx].Column == "in_progress" && strings.EqualFold(prevOwner, agentID)
-		board.Tasks[idx].Column = "in_progress"
-		board.Tasks[idx].OwnerAgentID = agentID
-		board.Tasks[idx].Blocked = false
-		board.Tasks[idx].BlockedReason = ""
-		if board.Tasks[idx].ClaimedUTC == "" {
-			board.Tasks[idx].ClaimedUTC = nowUTC
+		t := &board.Tasks[idx]
+		prevOwner := t.OwnerAgentID
+		wasExpiredReclaim := t.Column == "in_progress" && prevOwner != "" && !strings.EqualFold(prevOwner, agentID) && leaseExpired(t.LeaseUntilUTC, now)
+		alreadyOwned := t.Column == "in_progress" && strings.EqualFold(prevOwner, agentID)
+		t.Column = "in_progress"
+		t.OwnerAgentID = agentID
+		t.Blocked = false
+		t.BlockedReason = ""
+		if t.ClaimedUTC == "" {
+			t.ClaimedUTC = nowUTC
 		}
-		board.Tasks[idx].LeaseUntilUTC = leaseUntil
-		board.Tasks[idx].FenceEpoch++
-		claimedCopy := board.Tasks[idx]
+		t.LeaseUntilUTC = leaseUntil
+		t.FenceEpoch++
+		if wasExpiredReclaim || ((action == "reclaim" || action == "resume") && prevOwner != "" && !strings.EqualFold(prevOwner, agentID)) {
+			if t.ResumeBody == nil {
+				t.ResumeBody = &TaskResumeBody{}
+			}
+			if wasExpiredReclaim {
+				t.ResumeBody.TimeoutCount++
+			}
+			t.ResumeBody.ResumedFromAgent = prevOwner
+			t.ResumeBody.UpdatedAt = nowUTC
+		}
+		if in.ResumeBody != nil {
+			t.ResumeBody = mergeTaskResumeBody(t.ResumeBody, in.ResumeBody, nowUTC)
+		}
+		claimedCopy := cloneSwarmTask(*t)
 		res.Task = &claimedCopy
+		if res.SyncedTasks == 0 && existedBefore {
+			tDelta := cloneSwarmTask(*t)
+			walDelta = &walBoardDelta{TargetURL: board.TargetURL, UpdatedUTC: nowUTC, UpsertTask: &tDelta}
+		}
 		dirty = true
 		if prevOwner != "" && !strings.EqualFold(prevOwner, agentID) {
 			clearPrevOwnerID = prevOwner
@@ -433,7 +381,7 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 				XPDelta:          xpTaskClaimed,
 			}
 		}
-	case "heartbeat", "update":
+	case "checkpoint", "heartbeat", "update":
 		idx := findTaskIndex(board.Tasks, in.TaskID)
 		if idx < 0 {
 			rollback()
@@ -466,6 +414,9 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		if desc := sanitizeBoardText(in.Description, maxBoardBodyBytes); desc != "" {
 			t.Description = desc
 		}
+		if in.ResumeBody != nil {
+			t.ResumeBody = mergeTaskResumeBody(t.ResumeBody, in.ResumeBody, nowUTC)
+		}
 		if in.TokensUsed > 0 {
 			t.TokensUsed = addClampedInt(t.TokensUsed, in.TokensUsed)
 		}
@@ -475,8 +426,12 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		if dur := clampPositive(in.DurationSec); dur > 0 {
 			t.DurationSec = roundMetric(t.DurationSec + dur)
 		}
-		cp := *t
+		cp := cloneSwarmTask(*t)
 		res.Task = &cp
+		if existedBefore {
+			tDelta := cloneSwarmTask(*t)
+			walDelta = &walBoardDelta{TargetURL: board.TargetURL, UpdatedUTC: nowUTC, UpsertTask: &tDelta}
+		}
 		dirty = true
 	case "complete":
 		idx := findTaskIndex(board.Tasks, in.TaskID)
@@ -522,11 +477,15 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 				}
 			}
 		}
+		if in.ResumeBody != nil {
+			t.ResumeBody = mergeTaskResumeBody(t.ResumeBody, in.ResumeBody, nowUTC)
+		}
 		t.CompletedUTC = nowUTC
-		doneCopy := *t
+		doneCopy := cloneSwarmTask(*t)
 		res.Task = &doneCopy
 		dirty = true
 
+		var msgCopy *SwarmMessage
 		if note := sanitizeBoardText(in.Message, maxBoardBodyBytes); note != "" {
 			msg := appendBoardMessage(board, SwarmMessage{
 				FromAgent:  fallbackAgentName(agentID, doneCopy.OwnerAgentID),
@@ -538,6 +497,12 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 				CreatedUTC: nowUTC,
 			})
 			res.Message = &msg
+			m := msg
+			msgCopy = &m
+		}
+		if existedBefore {
+			tDelta := cloneSwarmTask(*t)
+			walDelta = &walBoardDelta{TargetURL: board.TargetURL, UpdatedUTC: nowUTC, UpsertTask: &tDelta, AppendMsg: msgCopy}
 		}
 		if doneCopy.LinkedItemID != "" && (strings.HasPrefix(strings.ToUpper(doneCopy.LinkedItemID), "CHAIN-") || strings.HasPrefix(strings.ToUpper(doneCopy.LinkedItemID), "LEAD-")) {
 			linkedToResolve = doneCopy.LinkedItemID
@@ -600,9 +565,16 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		t.LeaseUntilUTC = ""
 		t.Blocked = false
 		t.BlockedReason = ""
+		if in.ResumeBody != nil {
+			t.ResumeBody = mergeTaskResumeBody(t.ResumeBody, in.ResumeBody, nowUTC)
+		}
 		t.FenceEpoch++
-		cp := *t
+		cp := cloneSwarmTask(*t)
 		res.Task = &cp
+		if existedBefore {
+			tDelta := cloneSwarmTask(*t)
+			walDelta = &walBoardDelta{TargetURL: board.TargetURL, UpdatedUTC: nowUTC, UpsertTask: &tDelta}
+		}
 		dirty = true
 		if agentID != "" && strings.EqualFold(prevOwner, agentID) {
 			activity = &AgentActivityInput{
@@ -645,7 +617,10 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		}
 		t.Blocked = true
 		t.BlockedReason = reason
-		cp := *t
+		if in.ResumeBody != nil {
+			t.ResumeBody = mergeTaskResumeBody(t.ResumeBody, in.ResumeBody, nowUTC)
+		}
+		cp := cloneSwarmTask(*t)
 		res.Task = &cp
 		ownsTask := cp.OwnerAgentID != "" && agentID != "" && strings.EqualFold(cp.OwnerAgentID, agentID)
 		from := fallbackAgentName(agentID, "swarm-agent")
@@ -659,6 +634,10 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 			CreatedUTC: nowUTC,
 		})
 		res.Message = &msg
+		if existedBefore {
+			tDelta, mDelta := cloneSwarmTask(*t), msg
+			walDelta = &walBoardDelta{TargetURL: board.TargetURL, UpdatedUTC: nowUTC, UpsertTask: &tDelta, AppendMsg: &mDelta}
+		}
 		dirty = true
 		if agentID != "" {
 			act := AgentActivityInput{
@@ -724,7 +703,14 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 			t.ClaimedUTC = nowUTC
 			t.LeaseUntilUTC = now.Add(leaseTTL).Format(time.RFC3339)
 			t.FenceEpoch++
-			cp := *t
+			if in.ResumeBody != nil {
+				t.ResumeBody = mergeTaskResumeBody(t.ResumeBody, in.ResumeBody, nowUTC)
+			}
+			if t.ResumeBody != nil && prevOwner != "" && !strings.EqualFold(prevOwner, to) {
+				t.ResumeBody.ResumedFromAgent = prevOwner
+				t.ResumeBody.UpdatedAt = nowUTC
+			}
+			cp := cloneSwarmTask(*t)
 			res.Task = &cp
 			handedTask = true
 			if prevOwner != "" && !strings.EqualFold(prevOwner, from) && !strings.EqualFold(prevOwner, to) {
@@ -743,6 +729,14 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		})
 		res.Message = &msg
 		res.XPAwarded = xpSwarmHandoff
+		if existedBefore {
+			mDelta := msg
+			walDelta = &walBoardDelta{TargetURL: board.TargetURL, UpdatedUTC: nowUTC, AppendMsg: &mDelta}
+			if handedTask && res.Task != nil {
+				tDelta := cloneSwarmTask(*res.Task)
+				walDelta.UpsertTask = &tDelta
+			}
+		}
 		dirty = true
 		fromAct := AgentActivityInput{
 			AgentID:        from,
@@ -777,26 +771,25 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 	default:
 		rollback()
 		s.boardMu.Unlock()
-		return BoardResult{}, fmt.Errorf("unsupported swarm board action %q (use status, sync, add, claim, heartbeat, update, complete, release, block, post, or handoff)", action)
+		return BoardResult{}, fmt.Errorf("unsupported swarm board action %q (use status, sync, add, claim, reclaim, resume, checkpoint, heartbeat, update, complete, release, block, post, or handoff)", action)
 	}
 
 	if dirty {
 		board.UpdatedUTC = nowUTC
 		recomputeBoardStats(board)
-		walSeq, walSnap = s.prepareBoardCommitLocked(slug, board)
+		walSeq, walSnap = s.prepareBoardCommitLocked(slug, board, walDelta)
 	} else if !existedBefore {
 		rollback()
 	}
 
-	if cands := claimableTasksSorted(board.Tasks, role, now); len(cands) > 0 {
-		cp := cands[0]
-		res.NextRecommendedTask = &cp
+	if best, ok := bestClaimableTask(board.Tasks, role, now); ok {
+		res.NextRecommendedTask = &best
 	}
 	res.Board = cloneSwarmBoard(board)
 	s.boardMu.Unlock()
 
 	if dirty && s.baseDir != "" {
-		if err := s.commitBoardWAL(slug, walSeq, action, walSnap); err != nil {
+		if err := s.commitBoardWAL(slug, walSeq, action, walDelta, walSnap); err != nil {
 			return BoardResult{}, err
 		}
 	}
@@ -819,16 +812,17 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		s.mu.Unlock()
 	}
 
+	var fleetActs []AgentActivityInput
 	if activity != nil {
-		if err := s.RecordAgentActivity(*activity); err != nil {
-			res.XPAwarded = 0
-		}
-	}
-	if clearPrevOwnerID != "" {
-		s.clearAgentCurrentTask(clearPrevOwnerID, clearPrevTaskID)
+		fleetActs = append(fleetActs, *activity)
 	}
 	if handoffRecipient != nil {
-		_ = s.RecordAgentActivity(*handoffRecipient)
+		fleetActs = append(fleetActs, *handoffRecipient)
+	}
+	if (len(fleetActs) > 0 || clearPrevOwnerID != "") && s.fleetMgr != nil {
+		if err := s.fleetMgr.RecordBoardUpdates(fleetActs, clearPrevOwnerID, clearPrevTaskID, s.lessonsMgr.Count()); err != nil {
+			res.XPAwarded = 0
+		}
 	}
 	return res, nil
 }

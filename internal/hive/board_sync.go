@@ -1,13 +1,10 @@
 package hive
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net/url"
-	"os"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -114,13 +111,17 @@ func (s *Store) boardSlugsReadOnly() []string {
 	return out
 }
 
-func (s *Store) prepareBoardCommitLocked(slug string, board *SwarmBoard) (uint64, SwarmBoard) {
+func (s *Store) prepareBoardCommitLocked(slug string, board *SwarmBoard, delta *walBoardDelta) (uint64, *SwarmBoard) {
 	if s.boardSeqs == nil {
 		s.boardSeqs = make(map[string]uint64)
 	}
 	s.boardSeqs[slug]++
 	board.LastWALSeq = s.boardSeqs[slug]
-	return s.boardSeqs[slug], cloneSwarmBoard(board)
+	if delta != nil && s.boardWAL != nil && s.boardWAL.hasSnapshotHint(slug) {
+		return s.boardSeqs[slug], nil
+	}
+	cp := cloneSwarmBoard(board)
+	return s.boardSeqs[slug], &cp
 }
 
 func (s *Store) invalidateBoardCacheLocked(slug string) {
@@ -133,17 +134,8 @@ func (s *Store) invalidateBoardCacheLocked(slug string) {
 	}
 }
 
-func (s *Store) commitBoardWAL(slug string, seq uint64, op string, snap SwarmBoard) error {
-	if s.boardWAL == nil {
-		s.boardMu.Lock()
-		err := s.persistBoardLocked(&snap)
-		if err != nil {
-			s.invalidateBoardCacheLocked(slug)
-		}
-		s.boardMu.Unlock()
-		return err
-	}
-	if err := s.boardWAL.commit(slug, seq, op, snap); err != nil {
+func (s *Store) commitBoardWAL(slug string, seq uint64, op string, delta *walBoardDelta, snap *SwarmBoard) error {
+	if err := s.boardWAL.commit(slug, seq, op, delta, snap); err != nil {
 		s.boardMu.Lock()
 		s.invalidateBoardCacheLocked(slug)
 		s.boardMu.Unlock()
@@ -155,12 +147,15 @@ func (s *Store) commitBoardWAL(slug string, seq uint64, op string, snap SwarmBoa
 	return nil
 }
 
-func (s *Store) beginBoardTxLocked(slug, targetURL string) (*SwarmBoard, bool, func(), error) {
+func (s *Store) beginBoardTxLocked(slug, targetURL string, needBackup bool) (*SwarmBoard, bool, func(), error) {
 	existing, err := s.loadBoardReadOnlyLocked(slug)
 	if err != nil {
 		return nil, false, nil, err
 	}
 	if existing != nil {
+		if !needBackup {
+			return existing, true, func() {}, nil
+		}
 		snap := cloneSwarmBoard(existing)
 		return existing, true, func() { *existing = snap }, nil
 	}
@@ -197,38 +192,6 @@ func (s *Store) cacheBoardLocked(slug string, board *SwarmBoard) {
 		s.boardOrder = append(s.boardOrder, slug)
 	}
 	s.boards[slug] = board
-}
-
-func (s *Store) persistBoardLocked(board *SwarmBoard) error {
-	if s.baseDir == "" {
-		return nil
-	}
-	projDir := filepath.Join(s.baseDir, board.ProjectSlug)
-	dirExisted := false
-	if info, statErr := os.Stat(projDir); statErr == nil && info.IsDir() {
-		dirExisted = true
-	}
-	if err := s.ensureProjectDirLocked(projDir); err != nil {
-		s.lastPersistErr = err
-		return safeStorageErr(ErrBoardStorage, "mkdir", board.ProjectSlug, err)
-	}
-	raw, err := json.MarshalIndent(board, "", "  ")
-	if err != nil {
-		if !dirExisted {
-			_ = os.Remove(projDir)
-		}
-		s.lastPersistErr = err
-		return safeStorageErr(ErrBoardStorage, "marshal", board.ProjectSlug+"/board.json", err)
-	}
-	path := filepath.Join(projDir, "board.json")
-	if err := writeFileAtomic(path, append(raw, '\n')); err != nil {
-		if !dirExisted {
-			_ = os.Remove(projDir)
-		}
-		s.lastPersistErr = err
-		return safeStorageErr(ErrBoardStorage, "write", board.ProjectSlug+"/board.json", err)
-	}
-	return nil
 }
 
 func syncBoardFromProjectLocked(board *SwarmBoard, pm *ProjectMemory, nowUTC string) (int, bool) {
@@ -404,6 +367,14 @@ func isTaskClaimable(t SwarmTask, now time.Time) bool {
 	return t.Column == "in_progress" && (t.OwnerAgentID == "" || leaseExpired(t.LeaseUntilUTC, now))
 }
 
+func bestClaimableTask(tasks []SwarmTask, preferredRole string, now time.Time) (SwarmTask, bool) {
+	idx, err := selectTaskForClaim(tasks, "", "", preferredRole, now)
+	if err != nil || idx < 0 {
+		return SwarmTask{}, false
+	}
+	return cloneSwarmTask(tasks[idx]), true
+}
+
 func claimableTasksSorted(tasks []SwarmTask, preferredRole string, now time.Time) []SwarmTask {
 	var out []SwarmTask
 	for _, t := range tasks {
@@ -527,10 +498,144 @@ func emptySwarmBoard(slug, targetURL string) SwarmBoard {
 	}
 }
 
+func cloneTaskResumeBody(src *TaskResumeBody) *TaskResumeBody {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	cp.Facts = slices.Clone(src.Facts)
+	cp.Leads = slices.Clone(src.Leads)
+	cp.DeadEnds = slices.Clone(src.DeadEnds)
+	cp.Scratchpad = slices.Clone(src.Scratchpad)
+	cp.BanditSnapshot = cloneBanditSnapshot(src.BanditSnapshot)
+	return &cp
+}
+
+func cloneSwarmTask(src SwarmTask) SwarmTask {
+	src.ResumeBody = cloneTaskResumeBody(src.ResumeBody)
+	return src
+}
+
+func sanitizeDeadEndProbes(in []DeadEndProbe, capMax int) []DeadEndProbe {
+	if len(in) == 0 || capMax <= 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]DeadEndProbe, 0, min(len(in), capMax))
+	for _, d := range in {
+		ep := normalizeEndpoint(d.Endpoint, "")
+		if ep == "" {
+			ep = sanitizeBoardText(d.Endpoint, 256)
+		}
+		if ep == "" {
+			continue
+		}
+		method := strings.ToUpper(sanitizeLessonIdentifier(d.Method, 16))
+		reason := sanitizeBoardText(d.Reason, 240)
+		if reason == "" {
+			reason = "dead_end"
+		}
+		key := method + " " + ep
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		code := d.StatusCode
+		if code < 0 || code > 999 {
+			code = 0
+		}
+		out = append(out, DeadEndProbe{
+			Endpoint:   ep,
+			Method:     method,
+			Reason:     reason,
+			StatusCode: code,
+			ProbedAt:   sanitizeRFC3339(d.ProbedAt),
+		})
+		if len(out) >= capMax {
+			break
+		}
+	}
+	return out
+}
+
+func sanitizeTaskResumeBody(src *TaskResumeBody) *TaskResumeBody {
+	if src == nil {
+		return nil
+	}
+	appendUnique := func(in []string, maxItems, maxBytes int) []string {
+		if len(in) == 0 {
+			return nil
+		}
+		out := make([]string, 0, min(len(in), maxItems))
+		for _, item := range in {
+			clean := sanitizeBoardText(item, maxBytes)
+			if clean == "" || slices.Contains(out, clean) {
+				continue
+			}
+			out = append(out, clean)
+			if len(out) >= maxItems {
+				break
+			}
+		}
+		return out
+	}
+	out := &TaskResumeBody{
+		Facts:            appendUnique(src.Facts, 32, 240),
+		Leads:            appendUnique(src.Leads, 32, 240),
+		DeadEnds:         sanitizeDeadEndProbes(src.DeadEnds, 32),
+		Scratchpad:       appendUnique(src.Scratchpad, 24, 320),
+		LastStep:         sanitizeBoardText(src.LastStep, 200),
+		LastEndpoint:     normalizeEndpoint(src.LastEndpoint, ""),
+		BanditSnapshot:   sanitizeBanditSnapshot(src.BanditSnapshot),
+		TimeoutCount:     clampNonNegInt(src.TimeoutCount),
+		ResumedFromAgent: sanitizeLessonIdentifier(src.ResumedFromAgent, 64),
+		UpdatedAt:        sanitizeRFC3339(src.UpdatedAt),
+	}
+	if len(out.Facts) == 0 && len(out.Leads) == 0 && len(out.DeadEnds) == 0 && len(out.Scratchpad) == 0 &&
+		out.LastStep == "" && out.LastEndpoint == "" && out.BanditSnapshot == nil && out.TimeoutCount == 0 && out.ResumedFromAgent == "" {
+		return nil
+	}
+	return out
+}
+
+func mergeTaskResumeBody(dst, patch *TaskResumeBody, nowUTC string) *TaskResumeBody {
+	cleanPatch := sanitizeTaskResumeBody(patch)
+	if cleanPatch == nil {
+		return dst
+	}
+	var merged TaskResumeBody
+	if dst != nil {
+		merged = *cloneTaskResumeBody(dst)
+	}
+	merged.Facts = append(merged.Facts, cleanPatch.Facts...)
+	merged.Leads = append(merged.Leads, cleanPatch.Leads...)
+	merged.DeadEnds = append(merged.DeadEnds, cleanPatch.DeadEnds...)
+	merged.Scratchpad = append(merged.Scratchpad, cleanPatch.Scratchpad...)
+	if cleanPatch.LastStep != "" {
+		merged.LastStep = cleanPatch.LastStep
+	}
+	if cleanPatch.LastEndpoint != "" {
+		merged.LastEndpoint = cleanPatch.LastEndpoint
+	}
+	if cleanPatch.BanditSnapshot != nil {
+		merged.BanditSnapshot = cleanPatch.BanditSnapshot
+	}
+	if cleanPatch.TimeoutCount > merged.TimeoutCount {
+		merged.TimeoutCount = cleanPatch.TimeoutCount
+	}
+	if cleanPatch.ResumedFromAgent != "" {
+		merged.ResumedFromAgent = cleanPatch.ResumedFromAgent
+	}
+	merged.UpdatedAt = nowUTC
+	return sanitizeTaskResumeBody(&merged)
+}
+
 func cloneSwarmBoard(src *SwarmBoard) SwarmBoard {
 	cp := *src
 	cp.Tasks = make([]SwarmTask, len(src.Tasks))
-	copy(cp.Tasks, src.Tasks)
+	for i := range src.Tasks {
+		cp.Tasks[i] = cloneSwarmTask(src.Tasks[i])
+	}
 	cp.Messages = make([]SwarmMessage, len(src.Messages))
 	copy(cp.Messages, src.Messages)
 	return cp
@@ -562,6 +667,7 @@ func sanitizeLoadedBoard(b SwarmBoard, slug string) SwarmBoard {
 		t.ClaimedUTC = sanitizeRFC3339(t.ClaimedUTC)
 		t.LeaseUntilUTC = sanitizeRFC3339(t.LeaseUntilUTC)
 		t.CompletedUTC = sanitizeRFC3339(t.CompletedUTC)
+		t.ResumeBody = sanitizeTaskResumeBody(t.ResumeBody)
 		if t.Column == "done" {
 			t.Blocked = false
 			t.BlockedReason = ""
@@ -630,18 +736,6 @@ func resolveLeaseTTL(leaseMinutes int) (time.Duration, error) {
 		leaseMinutes = maxTaskLeaseMinutes
 	}
 	return time.Duration(leaseMinutes) * time.Minute, nil
-}
-
-func sanitizeRFC3339(raw string) string {
-	clean := strings.TrimSpace(raw)
-	if clean == "" || len(clean) > 48 {
-		return ""
-	}
-	ts, err := time.Parse(time.RFC3339, clean)
-	if err != nil {
-		return ""
-	}
-	return ts.UTC().Format(time.RFC3339)
 }
 
 func sanitizeBoardTargetURL(raw string) string {
@@ -741,49 +835,4 @@ func fallbackAgentName(vals ...string) string {
 		}
 	}
 	return "swarm-agent"
-}
-
-func clampPositive(v float64) float64 {
-	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
-		return 0
-	}
-	if v > maxMetricFloat {
-		return maxMetricFloat
-	}
-	return v
-}
-
-func roundMetric(v float64) float64 {
-	if math.IsNaN(v) || math.IsInf(v, 0) {
-		return 0
-	}
-	if v > maxMetricFloat {
-		v = maxMetricFloat
-	} else if v < -maxMetricFloat {
-		v = -maxMetricFloat
-	}
-	scaled := math.Round(v * 1000)
-	if math.IsInf(scaled, 0) || math.IsNaN(scaled) {
-		return 0
-	}
-	return scaled / 1000
-}
-
-func clampNonNegInt(v int) int {
-	if v <= 0 {
-		return 0
-	}
-	if v > maxCounterInt {
-		return maxCounterInt
-	}
-	return v
-}
-
-func addClampedInt(cur, delta int) int {
-	c := clampNonNegInt(cur)
-	d := clampNonNegInt(delta)
-	if d > maxCounterInt-c {
-		return maxCounterInt
-	}
-	return c + d
 }

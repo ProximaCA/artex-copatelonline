@@ -7,7 +7,6 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/http"
 	"sort"
 	"strings"
@@ -25,6 +24,8 @@ const (
 	NodeStatusOnline = "online"
 	// NodeStatusExpired indicates a worker node whose lease expired without renewal.
 	NodeStatusExpired = "expired"
+	// NodeStatusRevoked indicates a worker node permanently revoked by the Coordinator.
+	NodeStatusRevoked = "revoked"
 
 	maxMeshBodyBytes    = 1 << 20 // 1 MiB
 	maxCapabilitiesLen  = 32
@@ -88,41 +89,23 @@ type StatusResponse struct {
 	Nodes             []NodeInfo `json:"nodes"`
 }
 
-// SyncRequest carries an authenticated mesh synchronization RPC payload from a worker node.
-type SyncRequest struct {
-	NodeID     string          `json:"node_id,omitempty"`
-	Op         string          `json:"op"`
-	Project    string          `json:"project,omitempty"`
-	FenceEpoch uint64          `json:"fence_epoch,omitempty"`
-	Payload    json.RawMessage `json:"payload,omitempty"`
-}
-
-// SyncResponse is returned by pluggable Coordinator sync callbacks for POST /api/v1/mesh/rpc.
-type SyncResponse struct {
-	OK         bool            `json:"ok"`
-	FenceEpoch uint64          `json:"fence_epoch,omitempty"`
-	Code       string          `json:"code,omitempty"`
-	Error      string          `json:"error,omitempty"`
-	HTTPStatus int             `json:"-"`
-	Data       json.RawMessage `json:"data,omitempty"`
-}
-
-// SyncHandler processes a domain-specific mesh RPC without coupling internal/mesh to storage packages.
-type SyncHandler func(ctx context.Context, req SyncRequest) (SyncResponse, error)
-
 // CoordinatorConfig configures a Coordinator's authentication, event broker, lease timings, and sync hooks.
 type CoordinatorConfig struct {
-	Auth          *NodeAuth
-	JoinSecret    string
-	Broker        *Broker
-	LeaseTTL      time.Duration
-	TokenTTL      time.Duration
-	MaxNodes      int
-	Now           func() time.Time
-	OnSyncTask    SyncHandler
-	OnSyncProof   SyncHandler
-	OnSyncGraph   SyncHandler
-	OnSyncRestore SyncHandler
+	Auth           *NodeAuth
+	JoinSecret     string
+	Broker         *Broker
+	LeaseTTL       time.Duration
+	TokenTTL       time.Duration
+	MaxNodes       int
+	Now            func() time.Time
+	RevocationList *RevocationList
+	RevocationFile string
+	OnSyncTask     SyncHandler
+	OnSyncProof    SyncHandler
+	OnSyncGraph    SyncHandler
+	OnSyncRestore  SyncHandler
+	OnCRDTMerge    SyncHandler
+	OnWitnessSign  func(ctx context.Context, nodeID string, payload json.RawMessage) (json.RawMessage, error)
 }
 
 // Coordinator serves the fail-closed mesh HTTP API, tracks worker leases, and broadcasts lifecycle events.
@@ -134,10 +117,14 @@ type Coordinator struct {
 	tokenTTL       time.Duration
 	maxNodes       int
 	nowFn          func() time.Time
+	revocations    *RevocationList
+	revocationErr  error
 	onSyncTask     SyncHandler
 	onSyncProof    SyncHandler
 	onSyncGraph    SyncHandler
 	onSyncRestore  SyncHandler
+	onCRDTMerge    SyncHandler
+	onWitnessSign  func(ctx context.Context, nodeID string, payload json.RawMessage) (json.RawMessage, error)
 
 	mu    sync.RWMutex
 	nodes map[string]*NodeInfo
@@ -198,6 +185,22 @@ func NewCoordinator(cfg CoordinatorConfig) *Coordinator {
 		}
 	}
 
+	revocations := cfg.RevocationList
+	var revErr error
+	if revocations == nil {
+		if strings.TrimSpace(cfg.RevocationFile) != "" {
+			revocations, revErr = NewRevocationList(cfg.RevocationFile)
+		} else {
+			revocations, _ = NewRevocationList("")
+		}
+	}
+	if revocations != nil && cfg.Now != nil {
+		revocations.setClock(nowFn)
+	}
+	if auth != nil && revocations != nil {
+		auth.SetRevocationList(revocations)
+	}
+
 	return &Coordinator{
 		auth:           auth,
 		joinSecretHash: joinHash,
@@ -206,10 +209,14 @@ func NewCoordinator(cfg CoordinatorConfig) *Coordinator {
 		tokenTTL:       tokenTTL,
 		maxNodes:       maxNodes,
 		nowFn:          nowFn,
+		revocations:    revocations,
+		revocationErr:  revErr,
 		onSyncTask:     cfg.OnSyncTask,
 		onSyncProof:    cfg.OnSyncProof,
 		onSyncGraph:    cfg.OnSyncGraph,
 		onSyncRestore:  cfg.OnSyncRestore,
+		onCRDTMerge:    cfg.OnCRDTMerge,
+		onWitnessSign:  cfg.OnWitnessSign,
 		nodes:          make(map[string]*NodeInfo),
 	}
 }
@@ -217,11 +224,6 @@ func NewCoordinator(cfg CoordinatorConfig) *Coordinator {
 // Broker returns the unified SSE Broker owned by this Coordinator.
 func (c *Coordinator) Broker() *Broker {
 	return c.broker
-}
-
-// Auth returns the NodeAuth verifier used by this Coordinator.
-func (c *Coordinator) Auth() *NodeAuth {
-	return c.auth
 }
 
 // Close shuts down the Coordinator's Broker so active SSE streams terminate cleanly.
@@ -239,6 +241,8 @@ func (c *Coordinator) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/mesh/nodes", c.handleStatus)
 	mux.HandleFunc("GET /api/v1/mesh/events", c.handleEvents)
 	mux.HandleFunc("POST /api/v1/mesh/rpc", c.handleRPC)
+	mux.HandleFunc("POST /api/v1/mesh/revoke", c.handleRevoke)
+	mux.HandleFunc("POST /api/v1/mesh/witness", c.handleWitness)
 }
 
 // Handler returns a standalone http.Handler serving all Coordinator routes.
@@ -280,7 +284,7 @@ func (c *Coordinator) evictOldestExpiredLocked() bool {
 	var oldestID string
 	var oldestSeen time.Time
 	for id, n := range c.nodes {
-		if n.Status != NodeStatusExpired {
+		if n.Status != NodeStatusExpired && n.Status != NodeStatusRevoked {
 			continue
 		}
 		if oldestID == "" || n.LastSeen.Before(oldestSeen) || (n.LastSeen.Equal(oldestSeen) && id < oldestID) {
@@ -355,7 +359,7 @@ func (c *Coordinator) verifyJoinSecret(candidate string) bool {
 }
 
 func (c *Coordinator) authenticateNode(r *http.Request) (string, time.Time, int, apiError) {
-	if c.auth == nil {
+	if c.auth == nil || c.revocationErr != nil {
 		return "", time.Time{}, http.StatusUnauthorized, apiError{Code: "MESH_AUTH_FAILED", Error: ErrAuthDisabled.Error()}
 	}
 	tok, err := ExtractRequestToken(r)
@@ -366,11 +370,14 @@ func (c *Coordinator) authenticateNode(r *http.Request) (string, time.Time, int,
 	if err != nil {
 		return "", time.Time{}, http.StatusUnauthorized, classifyAuthError(err)
 	}
+	if c.IsRevoked(nodeID) {
+		return "", time.Time{}, http.StatusUnauthorized, classifyAuthError(ErrNodeRevoked)
+	}
 	return nodeID, exp, 0, apiError{}
 }
 
 func (c *Coordinator) authenticateNodeOrSecret(r *http.Request) (string, int, apiError) {
-	if c.auth == nil && !c.hasJoinSecret() {
+	if (c.auth == nil && !c.hasJoinSecret()) || c.revocationErr != nil {
 		return "", http.StatusUnauthorized, apiError{Code: "MESH_AUTH_FAILED", Error: ErrAuthDisabled.Error()}
 	}
 	tok, err := ExtractRequestToken(r)
@@ -378,8 +385,15 @@ func (c *Coordinator) authenticateNodeOrSecret(r *http.Request) (string, int, ap
 		return "", http.StatusUnauthorized, classifyAuthError(err)
 	}
 	if c.auth != nil {
-		if nodeID, verifyErr := c.auth.VerifyToken(tok, c.nowFn().UTC()); verifyErr == nil {
+		nodeID, verifyErr := c.auth.VerifyToken(tok, c.nowFn().UTC())
+		if verifyErr == nil {
+			if c.IsRevoked(nodeID) {
+				return "", http.StatusUnauthorized, classifyAuthError(ErrNodeRevoked)
+			}
 			return nodeID, 0, apiError{}
+		}
+		if errors.Is(verifyErr, ErrNodeRevoked) {
+			return "", http.StatusUnauthorized, classifyAuthError(verifyErr)
 		}
 	}
 	if c.verifyJoinSecret(tok) {
@@ -389,7 +403,7 @@ func (c *Coordinator) authenticateNodeOrSecret(r *http.Request) (string, int, ap
 }
 
 func (c *Coordinator) handleJoin(w http.ResponseWriter, r *http.Request) {
-	if c.auth == nil || !c.hasJoinSecret() {
+	if c.auth == nil || !c.hasJoinSecret() || c.revocationErr != nil {
 		writeMeshJSON(w, http.StatusUnauthorized, apiError{Code: "MESH_AUTH_FAILED", Error: ErrAuthDisabled.Error()})
 		return
 	}
@@ -411,6 +425,10 @@ func (c *Coordinator) handleJoin(w http.ResponseWriter, r *http.Request) {
 	req.NodeID = strings.TrimSpace(req.NodeID)
 	if err := ValidateNodeID(req.NodeID); err != nil {
 		writeMeshJSON(w, http.StatusBadRequest, apiError{Code: "MESH_INVALID_NODE_ID", Error: err.Error()})
+		return
+	}
+	if c.IsRevoked(req.NodeID) {
+		writeMeshJSON(w, http.StatusUnauthorized, classifyAuthError(ErrNodeRevoked))
 		return
 	}
 
@@ -582,132 +600,6 @@ func (c *Coordinator) handleEvents(w http.ResponseWriter, r *http.Request) {
 	}
 	topic := strings.TrimSpace(r.URL.Query().Get("topic"))
 	c.broker.ServeSSE(w, r, topic)
-}
-
-func (c *Coordinator) handleRPC(w http.ResponseWriter, r *http.Request) {
-	nodeID, _, status, apiErr := c.authenticateNode(r)
-	if status != 0 {
-		writeMeshJSON(w, status, apiErr)
-		return
-	}
-
-	var req SyncRequest
-	if err := decodeMeshJSON(w, r, &req); err != nil {
-		writeMeshJSON(w, http.StatusBadRequest, apiError{Code: "MESH_INVALID_JSON", Error: "invalid rpc payload"})
-		return
-	}
-	req.Op = strings.TrimSpace(req.Op)
-	if req.Op == "" {
-		writeMeshJSON(w, http.StatusBadRequest, apiError{Code: "MESH_INVALID_OP", Error: "rpc op is required"})
-		return
-	}
-	// Pin NodeID strictly to the cryptographically authenticated token identity.
-	req.NodeID = nodeID
-
-	if strings.EqualFold(req.Op, "node.heartbeat") {
-		var hb HeartbeatRequest
-		if len(req.Payload) > 0 {
-			if err := json.Unmarshal(req.Payload, &hb); err != nil {
-				writeMeshJSON(w, http.StatusBadRequest, apiError{Code: "MESH_INVALID_JSON", Error: "invalid heartbeat rpc payload"})
-				return
-			}
-		}
-		if hb.ActiveTasks < 0 {
-			hb.ActiveTasks = 0
-		}
-		now := c.nowFn().UTC()
-		snap, ok := c.touchNode(nodeID, now, hb.ActiveTasks, hb.Addr, hb.Capabilities)
-		if !ok {
-			writeMeshJSON(w, http.StatusServiceUnavailable, apiError{Code: "MESH_CAPACITY_EXCEEDED", Error: "coordinator node capacity reached"})
-			return
-		}
-		c.broker.Publish("mesh", "node.heartbeat", snap)
-		rawSnap, _ := json.Marshal(snap)
-		writeMeshJSON(w, http.StatusOK, SyncResponse{OK: true, Data: rawSnap})
-		return
-	}
-
-	handler := c.resolveSyncHandler(req.Op)
-	if handler == nil {
-		writeMeshJSON(w, http.StatusNotImplemented, SyncResponse{
-			OK:    false,
-			Code:  "MESH_SYNC_UNCONFIGURED",
-			Error: "sync handler not configured for op: " + req.Op,
-		})
-		return
-	}
-
-	resp, err := handler(r.Context(), req)
-	if err != nil {
-		code := resp.HTTPStatus
-		if code == 0 {
-			code = http.StatusInternalServerError
-		}
-		if resp.Code == "" {
-			resp.Code = "MESH_SYNC_ERROR"
-		}
-		if resp.Error == "" {
-			resp.Error = err.Error()
-		}
-		resp.OK = false
-		writeMeshJSON(w, code, resp)
-		return
-	}
-
-	code := resp.HTTPStatus
-	if code == 0 {
-		if resp.OK {
-			code = http.StatusOK
-		} else {
-			code = http.StatusConflict
-		}
-	}
-	writeMeshJSON(w, code, resp)
-}
-
-func (c *Coordinator) resolveSyncHandler(op string) SyncHandler {
-	lower := strings.ToLower(op)
-	switch {
-	case strings.HasPrefix(lower, "task.") || strings.HasPrefix(lower, "board."):
-		return c.onSyncTask
-	case strings.HasPrefix(lower, "proof."):
-		return c.onSyncProof
-	case strings.HasPrefix(lower, "graph."):
-		return c.onSyncGraph
-	case strings.HasPrefix(lower, "restore.") || strings.HasPrefix(lower, "session."):
-		return c.onSyncRestore
-	default:
-		return nil
-	}
-}
-
-func decodeMeshJSON(w http.ResponseWriter, r *http.Request, dst any) error {
-	reader := http.MaxBytesReader(w, r.Body, maxMeshBodyBytes)
-	defer func() { _ = reader.Close() }()
-	dec := json.NewDecoder(reader)
-	if err := dec.Decode(dst); err != nil {
-		return err
-	}
-	var extra any
-	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		return io.ErrUnexpectedEOF
-	}
-	return nil
-}
-
-func writeMeshJSON(w http.ResponseWriter, code int, v any) {
-	payload, err := json.Marshal(v)
-	if err != nil {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusInternalServerError)
-		_, _ = w.Write([]byte("{\"code\":\"MESH_ENCODE_ERROR\",\"error\":\"response serialization error\"}\n"))
-		return
-	}
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(code)
-	_, _ = w.Write(payload)
-	_, _ = w.Write([]byte("\n"))
 }
 
 func cloneNodeInfo(n *NodeInfo) NodeInfo {

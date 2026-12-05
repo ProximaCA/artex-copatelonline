@@ -325,6 +325,15 @@ func cloneProjectMemory(pm *ProjectMemory) ProjectMemory {
 			out.GraphEdgeCalibrations[k] = v
 		}
 	}
+	if pm.EnvProfile != nil {
+		ep := *pm.EnvProfile
+		ep.Principals = slices.Clone(pm.EnvProfile.Principals)
+		ep.StackHints = slices.Clone(pm.EnvProfile.StackHints)
+		out.EnvProfile = &ep
+	}
+	if len(pm.DeadEnds) > 0 {
+		out.DeadEnds = slices.Clone(pm.DeadEnds)
+	}
 	return out
 }
 

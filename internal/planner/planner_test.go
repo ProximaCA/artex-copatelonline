@@ -194,3 +194,87 @@ func TestComputeBanditPolicyAndSnapshotAdaptation(t *testing.T) {
 		t.Fatalf("expected adapted Wave1+Wave2 caps to sum to TotalBudgetUSD, got %+v", adapted)
 	}
 }
+
+func TestAdaptiveSmoothBudgetScalingAndUnbiasedWaveSplitM7(t *testing.T) {
+	// Adaptive PolicyMode eliminates the discontinuous $15.00 -> $15.01 regime cliff.
+	p15 := Compute(PlanRequest{
+		TargetURL:    "https://api.example.com",
+		EnableChains: true,
+		EarlyStopEV:  true,
+		BudgetMode:   "usd",
+		BudgetUSD:    15.00,
+		PolicyMode:   bandit.PolicyUCBEV,
+	}, nil)
+	p1501 := Compute(PlanRequest{
+		TargetURL:    "https://api.example.com",
+		EnableChains: true,
+		EarlyStopEV:  true,
+		BudgetMode:   "usd",
+		BudgetUSD:    15.01,
+		PolicyMode:   bandit.PolicyUCBEV,
+	}, nil)
+	if math.Abs(p1501.Wave1Share-p15.Wave1Share) > 0.005 {
+		t.Fatalf("discontinuity in adaptive Wave1Share across $15: %.4f -> %.4f", p15.Wave1Share, p1501.Wave1Share)
+	}
+	if math.Abs(p1501.Wave1MaxItemCostUSD-p15.Wave1MaxItemCostUSD) > 0.05 {
+		t.Fatalf("discontinuity in adaptive Wave1MaxItemCostUSD across $15: %.2f -> %.2f", p15.Wave1MaxItemCostUSD, p1501.Wave1MaxItemCostUSD)
+	}
+	if math.Abs(p1501.MarginalEVFloorUSD-p15.MarginalEVFloorUSD) > 5.0 {
+		t.Fatalf("discontinuity in adaptive MarginalEVFloorUSD across $15: %.2f -> %.2f", p15.MarginalEVFloorUSD, p1501.MarginalEVFloorUSD)
+	}
+
+	// Verify 24 Wave-1 arms vs 12 Wave-2 arms with identical UCBIndex produce exact 0.5000 (not 0.6667!).
+	var equal []bandit.Decision
+	for _, k := range bandit.CanonicalArms(nil) {
+		equal = append(equal, bandit.Decision{Arm: k, UCBIndex: 5000.0})
+	}
+	share, ok := computeUnbiasedWave1Share(equal, 1500.0)
+	if !ok || math.Abs(share-0.5) > 1e-12 {
+		t.Fatalf("expected unbiased Wave-1 share 0.5000 on equal UCB across 24 W1 / 12 W2 arms, got %.6f (ok=%v)", share, ok)
+	}
+}
+
+func TestPlanRoleModelsOverride(t *testing.T) {
+	// Explicit wave1/wave2 overrides RoutineModel & FlagshipModel and preserves RoleModels map.
+	p1 := Compute(PlanRequest{
+		TargetURL:  "https://api.example.com",
+		BudgetMode: "usd",
+		BudgetUSD:  50.0,
+		RoleModels: map[string]string{
+			"wave1":     "gemini-2.5-flash",
+			"wave2":     "claude-opus-4",
+			"scout":     "claude-haiku-3.5",
+			"alchemist": "gpt-5",
+		},
+	}, nil)
+	if p1.RoutineModel != "gemini-2.5-flash" || p1.FlagshipModel != "claude-opus-4" {
+		t.Fatalf("expected wave1/wave2 RoleModels override, got routine=%q flagship=%q", p1.RoutineModel, p1.FlagshipModel)
+	}
+	if p1.RoleModels["scout"] != "claude-haiku-3.5" || p1.RoleModels["alchemist"] != "gpt-5" {
+		t.Fatalf("expected RoleModels preserved on SwarmPlan, got %+v", p1.RoleModels)
+	}
+
+	// Fallback to scout/alchemist when wave1/wave2 omitted, and default when only default is set.
+	p2 := Compute(PlanRequest{
+		TargetURL:  "https://api.example.com",
+		BudgetMode: "usd",
+		BudgetUSD:  50.0,
+		RoleModels: map[string]string{
+			"scout":     "claude-haiku-3.5",
+			"alchemist": "gpt-5-custom",
+		},
+	}, nil)
+	if p2.RoutineModel != "claude-haiku-3.5" || p2.FlagshipModel != "gpt-5-custom" {
+		t.Fatalf("expected scout/alchemist fallback, got routine=%q flagship=%q", p2.RoutineModel, p2.FlagshipModel)
+	}
+
+	p3 := Compute(PlanRequest{
+		TargetURL:  "https://api.example.com",
+		BudgetMode: "usd",
+		BudgetUSD:  50.0,
+		RoleModels: map[string]string{"default": "claude-sonnet-4"},
+	}, nil)
+	if p3.RoutineModel != "claude-sonnet-4" || p3.FlagshipModel != "claude-sonnet-4" {
+		t.Fatalf("expected default role model fallback, got routine=%q flagship=%q", p3.RoutineModel, p3.FlagshipModel)
+	}
+}

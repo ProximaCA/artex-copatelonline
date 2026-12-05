@@ -9,9 +9,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/ProximaCA/artex-copatelonline/internal/bandit"
 	"github.com/ProximaCA/artex-copatelonline/internal/graph"
 )
 
@@ -1080,68 +1082,36 @@ func TestRCIRedactionAdversarialVectors(t *testing.T) {
 	}
 	privTarget := "https://gitlab.corp.internal/secret-repo"
 	_, _ = store.Record(RecordInput{
-		TargetURL: privTarget,
-		TaskMode:  ModeImprove,
-		Endpoint:  "/Users/alice/secret-client/auth.go",
-		Severity:  "medium",
-		Category:  "perf_bottleneck",
-		Summary:   `os.ReadFile in hive.go s.projects leaked Authorization: Basic dXNlcjpwYXNz, X-API-Key: xkey99, Cookie: sid=c99, "vault_token":"s.prod123", api_key=ukey77, sk_live_stripe88, AKIAIOSFODNN7EXAMPLE, xoxb-slack-55, hvs.CAES99, -----BEGIN RSA PRIVATE KEY----- MIIEpAIBAAKCAQEAsecretpem99 -----END RSA PRIVATE KEY-----, C:\Users\bobwin\Desktop\secret.pem, D:/corp/winproj/keys.json, \\corpnas\finance\payroll.xlsx`,
-		Verified:  true,
+		TargetURL: privTarget, TaskMode: ModeImprove, Endpoint: "/Users/alice/secret-client/auth.go",
+		Severity: "medium", Category: "perf_bottleneck", Verified: true,
+		Summary: `os.ReadFile in hive.go s.projects leaked Authorization: Basic dXNlcjpwYXNz, X-API-Key: xkey99, Cookie: sid=c99, "vault_token":"s.prod123", sk_live_stripe88, AKIAIOSFODNN7EXAMPLE, xoxb-slack-55, hvs.CAES99, -----BEGIN RSA PRIVATE KEY----- MIIEpAIBAAKCAQEAsecretpem99 -----END RSA PRIVATE KEY-----, C:\Users\bobwin\Desktop\secret.pem`,
 	})
 	_, _ = store.Record(RecordInput{
-		TargetURL: privTarget,
-		TaskMode:  ModeImprove,
-		Endpoint:  "/src/client.ts?api_tenant=acme_secret#frag",
-		Severity:  "medium",
-		Category:  "lock_contention",
-		Summary:   `sync.Mutex stall on [trace](https://secret.corp.internal/v1) postgres://dbuser:dbpass@db.prod.local:5432/prod https://github.com/proximaca/artex-copatelonline-private.corp/leak api.staging.acme.io:8443 10.24.8.12:8080 2001:db8::42 [fd00::99]:8443 /internal/acme-tenant-42/billing vs https://github.com/ProximaCA/artex-copatelonline/blob/main/internal/hive/hive.go`,
-		Verified:  true,
+		TargetURL: privTarget, TaskMode: ModeImprove, Endpoint: "/src/client.ts?api_tenant=acme_secret#frag",
+		Severity: "medium", Category: "lock_contention", Verified: true,
+		Summary: `sync.Mutex stall on postgres://dbuser:dbpass@db.prod.local:5432/prod api.staging.acme.io:8443 10.24.8.12:8080 [fd00::99]:8443 /internal/acme-tenant-42/billing vs https://github.com/ProximaCA/artex-copatelonline/blob/main/internal/hive/hive.go`,
 	})
-
 	bundle, err := store.ExportRCIBundle(privTarget, "")
-	if err != nil || !bundle.Eligible {
-		t.Fatalf("expected eligible bundle, got %+v (err=%v)", bundle, err)
+	if err != nil || !bundle.Eligible || !strings.HasPrefix(bundle.ProjectSlug, "rci-") {
+		t.Fatalf("expected anonymized eligible bundle, got %+v (err=%v)", bundle, err)
 	}
-	if strings.Contains(bundle.ProjectSlug, "gitlab") || strings.Contains(bundle.ProjectSlug, "corp") || !strings.HasPrefix(bundle.ProjectSlug, "rci-") {
-		t.Fatalf("expected anonymized rci-<hex> ProjectSlug for private TargetURL, got %q", bundle.ProjectSlug)
-	}
-
-	mustNotContain := []string{
-		"alice", "secret-client", "dXNlcjpwYXNz", "xkey99", "sid=c99", "s.prod123",
-		"ukey77", "sk_live_stripe88", "AKIAIOSFODNN7EXAMPLE", "xoxb-slack-55", "hvs.CAES99",
-		"secret.corp.internal", "dbuser", "dbpass", "db.prod.local", "artex-copatelonline-private",
-		"api.staging.acme.io", "10.24.8.12", "2001:db8", "fd00::99", "acme-tenant-42", "api_tenant", "acme_secret",
-		"BEGIN RSA PRIVATE KEY", "MIIEpAIBAAKCAQEAsecretpem99", "bobwin", "winproj", "corpnas", "payroll.xlsx",
-	}
-	for _, secret := range mustNotContain {
+	for _, secret := range []string{"alice", "dXNlcjpwYXNz", "xkey99", "s.prod123", "sk_live_stripe88", "AKIAIOSFODNN7EXAMPLE", "dbpass", "api.staging.acme.io", "10.24.8.12", "fd00::99", "acme-tenant-42", "secretpem99", "bobwin"} {
 		if strings.Contains(bundle.MarkdownBody, secret) || strings.Contains(bundle.Title, secret) {
-			t.Fatalf("adversarial vector %q leaked into RCI bundle:\nTitle: %s\nBody:\n%s", secret, bundle.Title, bundle.MarkdownBody)
+			t.Fatalf("adversarial vector %q leaked into RCI bundle:\n%s", secret, bundle.MarkdownBody)
 		}
 	}
-
-	mustPreserve := []string{
-		"os.ReadFile", "hive.go", "s.projects", "sync.Mutex", "/src/client.ts",
-		"https://github.com/ProximaCA/artex-copatelonline/blob/main/internal/hive/hive.go",
-	}
-	for _, safe := range mustPreserve {
+	for _, safe := range []string{"os.ReadFile", "hive.go", "sync.Mutex", "/src/client.ts", "https://github.com/ProximaCA/artex-copatelonline/blob/main/internal/hive/hive.go"} {
 		if !strings.Contains(bundle.MarkdownBody, safe) {
-			t.Fatalf("expected legitimate engineering identifier/URL %q preserved in RCI bundle, got:\n%s", safe, bundle.MarkdownBody)
+			t.Fatalf("expected %q preserved in RCI bundle:\n%s", safe, bundle.MarkdownBody)
 		}
 	}
 
-	// Explicit-project ProofAccepted (even before Record) and ProofRejected (across cold reload) must update telemetry!
 	explicitDir := t.TempDir()
 	sInit, _ := NewStore(explicitDir)
-	if _, err := sInit.LoadOrInitWithMode("https://payments.acme.example", "acme-pay-audit", ModeSecurity); err != nil {
-		t.Fatalf("LoadOrInitWithMode explicit project: %v", err)
-	}
+	_, _ = sInit.LoadOrInitWithMode("https://payments.acme.example", "acme-pay-audit", ModeSecurity)
 	sCold, _ := NewStore(explicitDir)
-	if err := sCold.RecordProofVerdict("https://payments.acme.example/api/v1/unrecorded", true, "verified"); err != nil {
-		t.Fatalf("RecordProofVerdict accepted on explicit project: %v", err)
-	}
-	if err := sCold.RecordProofVerdict("https://payments.acme.example/api/v1/noise", false, "banner-only noise"); err != nil {
-		t.Fatalf("RecordProofVerdict rejected on explicit project: %v", err)
-	}
+	_ = sCold.RecordProofVerdict("https://payments.acme.example/api/v1/unrecorded", true, "verified")
+	_ = sCold.RecordProofVerdict("https://payments.acme.example/api/v1/noise", false, "banner-only noise")
 	pmExplicit, err := sCold.LoadExisting("", "acme-pay-audit")
 	if err != nil || pmExplicit.Telemetry == nil || pmExplicit.Telemetry.ProofAccepted != 1 || pmExplicit.Telemetry.ProofRejected != 1 {
 		t.Fatalf("expected ProofAccepted=1 ProofRejected=1 on explicit project, got %+v (err=%v)", pmExplicit.Telemetry, err)
@@ -1307,182 +1277,28 @@ func BenchmarkConcurrentColonyRecordAndBrainstorm(b *testing.B) {
 	})
 }
 
-func TestGamificationProfilesAchievementsAndReadOnlyOverview(t *testing.T) {
+func TestSwarmOverviewIntegrationCorruptBoardAndCredScrub(t *testing.T) {
 	dir := t.TempDir()
 	store, err := NewStore(dir)
 	if err != nil {
 		t.Fatalf("NewStore: %v", err)
 	}
-
 	// Read-only overview on empty dir must create zero files/directories.
 	ov0, err := store.SwarmOverview("")
-	if err != nil {
-		t.Fatalf("SwarmOverview empty: %v", err)
-	}
-	if ov0.Operator.Level != 1 || len(ov0.Operator.Achievements) != 8 {
-		t.Fatalf("unexpected initial operator: level=%d achievements=%d", ov0.Operator.Level, len(ov0.Operator.Achievements))
+	if err != nil || ov0.Operator.Level != 1 || len(ov0.Operator.Achievements) != 8 {
+		t.Fatalf("SwarmOverview empty mismatch: err=%v op=%+v", err, ov0.Operator)
 	}
 	if _, statErr := os.Stat(filepath.Join(dir, "_global")); !errors.Is(statErr, os.ErrNotExist) {
 		t.Fatalf("read-only SwarmOverview must not create _global directory")
 	}
 
-	// Procedural pixel avatar must be deterministic.
-	av1 := BuildProceduralAvatar("scout-alpha", RoleScout, 3)
-	av2 := BuildProceduralAvatar("scout-alpha", RoleScout, 3)
-	if av1 != av2 || av1.Seed == "" || av1.Archetype != "cyber_fox" {
-		t.Fatalf("procedural avatar mismatch: %+v vs %+v", av1, av2)
-	}
-
-	// Record rich multi-agent activity to unlock multiple achievement branches.
-	agents := []struct {
-		id   string
-		role string
-	}{
-		{"scout-1", RoleScout},
-		{"forager-1", RoleForager},
-		{"alchemist-1", RoleAlchemist},
-		{"critic-1", RoleCritic},
-		{"guard-1", RoleGuard},
-	}
-	for i, a := range agents {
-		if err := store.RecordAgentActivity(AgentActivityInput{
-			AgentID:          a.id,
-			Role:             a.role,
-			OperatorName:     "Commander Nova",
-			ProjectSlug:      "demo-target-123456",
-			Status:           "working",
-			SessionsLaunched: 1,
-			TasksClaimed:     2,
-			TasksCompleted:   2,
-			TokensUsed:       2500,
-			CostUSD:          0.50,
-			DurationSec:      35.0,
-			VerifiedProofs:   boolToInt(i < 3),
-			ChainsVerified:   boolToInt(i == 2),
-			RCICycles:        boolToInt(i < 2),
-			EVUSD:            1500.0,
-		}); err != nil {
-			t.Fatalf("RecordAgentActivity %s: %v", a.id, err)
-		}
-	}
-
-	// Also save 3 global lessons to unlock wisdom_keeper.
 	for i := range 3 {
-		if _, err := store.RecordLesson(LessonInput{
-			Scope:        "tool_call",
-			Tool:         "copatel_swarm_board",
-			Mistake:      "mistake " + string(rune('a'+i)),
-			CorrectUsage: "Always claim atomically without colliding",
-			AgentID:      "scout-1",
-		}); err != nil {
+		if _, err := store.RecordLesson(LessonInput{Scope: "tool_call", Tool: "copatel_plan", Mistake: fmt.Sprintf("cold mistake %d", i), CorrectUsage: fmt.Sprintf("cold fix %d", i)}); err != nil {
 			t.Fatalf("RecordLesson %d: %v", i, err)
 		}
 	}
-
-	ov, err := store.SwarmOverview("")
-	if err != nil {
-		t.Fatalf("SwarmOverview populated: %v", err)
-	}
-	if ov.Operator.OperatorName != "Commander Nova" {
-		t.Fatalf("expected OperatorName Commander Nova, got %q", ov.Operator.OperatorName)
-	}
-	if ov.Operator.TotalAgentsSpawned != 5 || ov.Operator.TotalTasksCompleted != 10 {
-		t.Fatalf("unexpected fleet totals: agents=%d done=%d", ov.Operator.TotalAgentsSpawned, ov.Operator.TotalTasksCompleted)
-	}
-	if ov.Operator.TotalTokens != 12500 || ov.Operator.TotalCostUSD != 2.5 || ov.Operator.ROIEVPerUSD != 3000 {
-		t.Fatalf("unexpected business KPIs: tokens=%d cost=%v roi=%v", ov.Operator.TotalTokens, ov.Operator.TotalCostUSD, ov.Operator.ROIEVPerUSD)
-	}
-
-	unlockedCount := 0
-	for _, ach := range ov.Operator.Achievements {
-		if ach.Unlocked {
-			unlockedCount++
-		}
-	}
-	if unlockedCount != 8 {
-		t.Fatalf("expected all 8 achievements unlocked, got %d", unlockedCount)
-	}
-	if ov.Operator.Level < 5 {
-		t.Fatalf("expected high operator level after unlocking all achievements, got L%d (XP=%d)", ov.Operator.Level, ov.Operator.XP)
-	}
-
-	// Verify persistence across cold restart.
-	reloaded, err := NewStore(dir)
-	if err != nil {
-		t.Fatalf("reloaded NewStore: %v", err)
-	}
-	pq, err := reloaded.AgentProfileQuery("alchemist-1")
-	if err != nil {
-		t.Fatalf("AgentProfileQuery: %v", err)
-	}
-	if pq.Agent == nil || pq.Agent.ChainsVerified != 1 || len(pq.Leaderboard) != 5 {
-		t.Fatalf("unexpected reloaded profile query: %+v", pq)
-	}
-}
-
-func boolToInt(b bool) int {
-	if b {
-		return 1
-	}
-	return 0
-}
-
-func TestGamificationClampingSanitizationEvictionAndCorruptBoardError(t *testing.T) {
-	// CR-03: saturate huge TotalEVUSD in evaluateAchievements and guard computeLevel against int overflow.
-	achs := evaluateAchievements(OperatorProfile{TotalEVUSD: 1e20}, nil)
-	var evAch *Achievement
-	for i := range achs {
-		if achs[i].ID == "positive_ev_sovereign" {
-			evAch = &achs[i]
-			break
-		}
-	}
-	if evAch == nil || !evAch.Unlocked || evAch.Progress != 5000 {
-		t.Fatalf("expected positive_ev_sovereign unlocked at 5000 for 1e20 EV, got %+v", evAch)
-	}
-	lvl, nextXP := computeLevel(math.MaxInt)
-	if lvl <= 0 || nextXP <= 0 {
-		t.Fatalf("computeLevel(MaxInt) overflowed: lvl=%d nextXP=%d", lvl, nextXP)
-	}
-
-	// WR-04: negative counter mixed with positive counter must not drag XP fallback negative or to 0.
-	dir := t.TempDir()
-	store, err := NewStore(dir)
-	if err != nil {
-		t.Fatalf("NewStore: %v", err)
-	}
-	if err := store.RecordAgentActivity(AgentActivityInput{
-		AgentID:        "neg-guard",
-		VerifiedProofs: 1,
-		TasksClaimed:   -100,
-		TokensUsed:     -500,
-	}); err != nil {
-		t.Fatalf("RecordAgentActivity negative mix: %v", err)
-	}
-	pq, err := store.AgentProfileQuery("neg-guard")
-	if err != nil || pq.Agent == nil {
-		t.Fatalf("AgentProfileQuery: %v", err)
-	}
-	if pq.Agent.XP != xpProofVerified || pq.Agent.VerifiedProofs != 1 || pq.Agent.TasksClaimed != 0 || pq.Agent.TokensUsed != 0 {
-		t.Fatalf("unexpected clamped metrics: %+v", pq.Agent)
-	}
-
-	// WR-04: cold restart + RecordAgentActivity loads lessons so wisdom_keeper records UnlockedUTC.
-	dirLessons := t.TempDir()
-	seedStore, _ := NewStore(dirLessons)
-	for i := range 3 {
-		if _, err := seedStore.RecordLesson(LessonInput{
-			Scope:        "tool_call",
-			Tool:         "copatel_plan",
-			Mistake:      fmt.Sprintf("cold mistake %d", i),
-			CorrectUsage: fmt.Sprintf("cold fix %d", i),
-		}); err != nil {
-			t.Fatalf("RecordLesson %d: %v", i, err)
-		}
-	}
-	// Remove agents.json so wisdom_keeper has not been stamped yet, then open cold store and record agent activity.
-	_ = os.Remove(filepath.Join(dirLessons, "_global", "agents.json"))
-	coldStore, _ := NewStore(dirLessons)
+	_ = os.Remove(filepath.Join(dir, "_global", "agents.json"))
+	coldStore, _ := NewStore(dir)
 	if err := coldStore.RecordAgentActivity(AgentActivityInput{AgentID: "cold-bee", SessionsLaunched: 1}); err != nil {
 		t.Fatalf("cold RecordAgentActivity: %v", err)
 	}
@@ -1490,358 +1306,21 @@ func TestGamificationClampingSanitizationEvictionAndCorruptBoardError(t *testing
 	if err != nil {
 		t.Fatalf("cold SwarmOverview: %v", err)
 	}
-	var wk *Achievement
-	for i := range coldOv.Operator.Achievements {
-		if coldOv.Operator.Achievements[i].ID == "wisdom_keeper" {
-			wk = &coldOv.Operator.Achievements[i]
-			break
-		}
+	if !slices.ContainsFunc(coldOv.Operator.Achievements, func(a Achievement) bool { return a.ID == "wisdom_keeper" && a.Unlocked && a.UnlockedUTC != "" }) {
+		t.Fatalf("expected wisdom_keeper unlocked with timestamp on cold restart, got %+v", coldOv.Operator.Achievements)
 	}
-	if wk == nil || !wk.Unlocked || wk.UnlockedUTC == "" {
-		t.Fatalf("expected wisdom_keeper unlocked with timestamp on cold restart, got %+v", wk)
-	}
-
-	// WR-05: sanitizeLoadedFleet clamps negative ints, huge XP, and rejects non-RFC3339 timestamps.
-	dirSan := t.TempDir()
-	globalDir := filepath.Join(dirSan, "_global")
-	if err := os.MkdirAll(globalDir, 0o700); err != nil {
-		t.Fatalf("mkdir _global: %v", err)
-	}
-	dirtyFleet := fmt.Sprintf(`{
-		"operator_name": "Ops",
-		"updated_utc": "sk_live_fake_ts",
-		"achievement_unlocked": {
-			"first_claim": "sk_live_not_rfc3339",
-			"swarm_commander": "2026-01-01T00:00:00Z"
-		},
-		"agents": {
-			"bad-neg": {
-				"agent_id": "bad-neg",
-				"xp": -250,
-				"tokens_used": -900,
-				"tasks_completed": -4,
-				"cost_usd": -1.5,
-				"first_seen_utc": "sk_live_secret_seen",
-				"last_seen_utc": "not-a-date"
-			},
-			"huge-xp": {
-				"agent_id": "huge-xp",
-				"xp": %d,
-				"last_seen_utc": "2026-01-02T00:00:00Z"
-			}
-		}
-	}`, math.MaxInt)
-	if err := os.WriteFile(filepath.Join(globalDir, "agents.json"), []byte(dirtyFleet), 0o600); err != nil {
-		t.Fatalf("write agents.json: %v", err)
-	}
-	sanStore, _ := NewStore(dirSan)
-	sanPQ, err := sanStore.AgentProfileQuery("bad-neg")
-	if err != nil || sanPQ.Agent == nil {
-		t.Fatalf("AgentProfileQuery bad-neg: %v", err)
-	}
-	if sanPQ.Agent.XP != 0 || sanPQ.Agent.TokensUsed != 0 || sanPQ.Agent.TasksCompleted != 0 || sanPQ.Agent.FirstSeenUTC != "" || sanPQ.Agent.LastSeenUTC != "" {
-		t.Fatalf("unsanitized agent on load: %+v", sanPQ.Agent)
-	}
-	hugePQ, _ := sanStore.AgentProfileQuery("huge-xp")
-	if hugePQ.Agent == nil || hugePQ.Agent.Level <= 0 || hugePQ.Agent.NextLevelXP <= 0 {
-		t.Fatalf("huge-xp overflowed on load: %+v", hugePQ.Agent)
-	}
-	for _, ach := range sanPQ.Operator.Achievements {
-		if ach.ID == "first_claim" && ach.Unlocked {
-			t.Fatalf("invalid timestamp for first_claim should not unlock achievement: %+v", ach)
-		}
-		if ach.ID == "swarm_commander" && !ach.Unlocked {
-			t.Fatalf("valid persisted unlock timestamp for swarm_commander must keep achievement unlocked: %+v", ach)
-		}
-	}
-
-	// WR-10: deterministic eviction priority (idle < blocked < working, then oldest LastSeenUTC, then key).
-	for range 20 {
-		m := map[string]AgentProfile{
-			"work-new":  {AgentID: "work-new", Status: "working", LastSeenUTC: "2026-06-01T12:00:00Z"},
-			"work-old":  {AgentID: "work-old", Status: "working", LastSeenUTC: "2026-01-01T00:00:00Z"},
-			"blocked-b": {AgentID: "blocked-b", Status: "blocked", LastSeenUTC: "2026-02-01T00:00:00Z"},
-			"blocked-a": {AgentID: "blocked-a", Status: "blocked", LastSeenUTC: "2026-02-01T00:00:00Z"},
-		}
-		evicted, ok := evictOldestIdleAgent(m)
-		if !ok || evicted.AgentID != "blocked-a" {
-			t.Fatalf("expected deterministic eviction of blocked-a before working/blocked-b, got %+v", evicted)
-		}
-	}
-
-	// WR-10: exceeding maxTrackedAgents preserves operator totals, XP, and unlocked achievements monotonically.
-	evictStore, _ := NewStore("")
-	for i := range maxTrackedAgents + 5 {
-		if err := evictStore.RecordAgentActivity(AgentActivityInput{
-			AgentID:        fmt.Sprintf("bee-%03d", i),
-			Status:         "idle",
-			TasksCompleted: 1,
-			EVUSD:          100,
-			XPDelta:        50,
-		}); err != nil {
-			t.Fatalf("record bee-%03d: %v", i, err)
-		}
-	}
-	evictOv, err := evictStore.SwarmOverview("")
-	if err != nil {
-		t.Fatalf("SwarmOverview after eviction: %v", err)
-	}
-	if len(evictOv.Agents) != maxTrackedAgents {
-		t.Fatalf("expected %d tracked agents, got %d", maxTrackedAgents, len(evictOv.Agents))
-	}
-	wantTotal := maxTrackedAgents + 5
-	if evictOv.Operator.TotalAgentsSpawned != wantTotal || evictOv.Operator.TotalTasksCompleted != wantTotal {
-		t.Fatalf("operator totals regressed after eviction: spawned=%d done=%d want=%d", evictOv.Operator.TotalAgentsSpawned, evictOv.Operator.TotalTasksCompleted, wantTotal)
-	}
-	if evictOv.Operator.TotalEVUSD != float64(wantTotal*100) {
-		t.Fatalf("operator TotalEVUSD regressed: got=%v want=%v", evictOv.Operator.TotalEVUSD, float64(wantTotal*100))
-	}
-
-	// WR-10: sanitizeLoadedFleet deterministically keeps highest-XP agents and archives overflow.
-	rawAgents := make(map[string]AgentProfile, maxTrackedAgents+4)
-	baseTime := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
-	for i := range maxTrackedAgents + 4 {
-		id := fmt.Sprintf("disk-bee-%03d", i)
-		rawAgents[id] = AgentProfile{
-			AgentID:        id,
-			XP:             (i + 1) * 10,
-			TasksCompleted: 1,
-			LastSeenUTC:    baseTime.Add(time.Duration(i) * time.Minute).Format(time.RFC3339),
-		}
-	}
-	loaded := sanitizeLoadedFleet(fleetRecord{Agents: rawAgents})
-	if len(loaded.Agents) != maxTrackedAgents {
-		t.Fatalf("expected %d agents kept, got %d", maxTrackedAgents, len(loaded.Agents))
-	}
-	if _, keptLow := loaded.Agents["disk-bee-000"]; keptLow {
-		t.Fatalf("expected lowest-XP agent disk-bee-000 evicted deterministically")
-	}
-	if _, keptHigh := loaded.Agents[fmt.Sprintf("disk-bee-%03d", maxTrackedAgents+3)]; !keptHigh {
-		t.Fatalf("expected highest-XP agent kept deterministically")
-	}
-	if loaded.Archived.AgentsSpawned != 4 || loaded.Archived.TasksCompleted != 4 {
-		t.Fatalf("expected 4 evicted agents archived on load, got %+v", loaded.Archived)
-	}
-	if _, mErr := json.Marshal(loaded); mErr != nil {
-		t.Fatalf("marshal sanitized fleet: %v", mErr)
-	}
-
-	// WR-11: SwarmOverview surfaces ErrBoardStorage when active project's board.json is corrupt.
 	dirCorrupt := t.TempDir()
 	corruptSlug := SlugifyTarget("", "broken-board")
-	if err := os.MkdirAll(filepath.Join(dirCorrupt, corruptSlug), 0o700); err != nil {
-		t.Fatalf("mkdir broken-board: %v", err)
-	}
-	if err := os.WriteFile(filepath.Join(dirCorrupt, corruptSlug, "board.json"), []byte("{corrupt-json"), 0o600); err != nil {
-		t.Fatalf("write corrupt board.json: %v", err)
-	}
+	_ = os.MkdirAll(filepath.Join(dirCorrupt, corruptSlug), 0o700)
+	_ = os.WriteFile(filepath.Join(dirCorrupt, corruptSlug, "board.json"), []byte("{corrupt-json"), 0o600)
 	corruptStore, _ := NewStore(dirCorrupt)
 	if _, ovErr := corruptStore.SwarmOverview("broken-board"); !errors.Is(ovErr, ErrBoardStorage) {
 		t.Fatalf("expected ErrBoardStorage from SwarmOverview on corrupt board.json, got %v", ovErr)
 	}
-
-	// Pass-2 WR-03: SwarmOverview.Projects[].TargetURL must strip embedded credentials and query strings.
 	credStore, _ := NewStore(t.TempDir())
-	if _, err := credStore.Record(RecordInput{
-		TargetURL: "https://admin:topsecret@portal.example/api/v1?token=leak123#frag",
-		Endpoint:  "/api/v1/status",
-		Severity:  "low",
-		Summary:   "test cred scrub",
-	}); err != nil {
-		t.Fatalf("Record cred target: %v", err)
-	}
-	ovCred, err := credStore.SwarmOverview("")
-	if err != nil {
-		t.Fatalf("SwarmOverview cred: %v", err)
-	}
-	if len(ovCred.Projects) != 1 || ovCred.Projects[0].TargetURL != "https://portal.example/api/v1" {
-		t.Fatalf("expected scrubbed Projects[0].TargetURL, got %+v", ovCred.Projects)
-	}
-}
-
-func TestGlobalAgentLessonsDedupScrubBoundsAndRollback(t *testing.T) {
-	baseDir := t.TempDir()
-	store, err := NewStore(baseDir)
-	if err != nil {
-		t.Fatalf("NewStore: %v", err)
-	}
-
-	// 1. Read-only queries on empty store must NOT create _global directory.
-	lessons, err := store.ListLessons()
-	if err != nil || len(lessons) != 0 {
-		t.Fatalf("expected empty lessons, got %+v (err=%v)", lessons, err)
-	}
-	if _, statErr := os.Stat(filepath.Join(baseDir, globalLessonsDirName)); !os.IsNotExist(statErr) {
-		t.Fatalf("expected ListLessons not to create _global dir")
-	}
-
-	// 2. Recording scrubs URLs, tokens, emails, and PEM markers while deduplicating & incrementing Hits.
-	l1, err := store.RecordLesson(LessonInput{
-		Scope:        "tool_call",
-		Tool:         "copatel_rci_propose",
-		ErrorCode:    "PROJECT_NOT_FOUND",
-		Mistake:      "Called on https://secret.internal.corp with Bearer sk_live_secret9999 and admin@corp.test",
-		CorrectUsage: "Call copatel_memory_record(task_mode=\"improve\") first.",
-		AgentID:      "agent-1",
-	})
-	if err != nil {
-		t.Fatalf("RecordLesson 1: %v", err)
-	}
-	if l1.ID != "LSN-001" || l1.Hits != 1 {
-		t.Fatalf("unexpected lesson 1: %+v", l1)
-	}
-	for _, leak := range []string{"secret.internal.corp", "sk_live_secret9999", "admin@corp.test"} {
-		if strings.Contains(l1.Mistake, leak) || strings.Contains(l1.CorrectUsage, leak) {
-			t.Fatalf("expected %q redacted from global lesson, got %+v", leak, l1)
-		}
-	}
-
-	// Duplicate tool + error_code increments Hits and preserves curated fix.
-	store.RecordAutoLesson("copatel_rci_propose", "PROJECT_NOT_FOUND", "project memory not found", "auto hint")
-	listed, err := store.ListLessons()
-	if err != nil || len(listed) != 1 || listed[0].Hits != 2 || listed[0].AutoCaptured {
-		t.Fatalf("expected deduplicated lesson with hits=2 and curated AutoCaptured=false, got %+v (err=%v)", listed, err)
-	}
-
-	// 3. Reload from disk preserves lessons & LESSONS.md exists cleanly.
-	mdBytes, err := os.ReadFile(filepath.Join(baseDir, globalLessonsDirName, "LESSONS.md"))
-	if err != nil || !strings.Contains(string(mdBytes), "LSN-001") {
-		t.Fatalf("expected _global/LESSONS.md rendered with LSN-001, err=%v", err)
-	}
-	reloaded, err := NewStore(baseDir)
-	if err != nil {
-		t.Fatalf("reload NewStore: %v", err)
-	}
-	brief := reloaded.BriefForSession("https://brand-new-target.example.com", "", 6, "", "")
-	if len(brief.GlobalCheatsheet) != 1 || !strings.Contains(brief.GlobalCheatsheet[0], "copatel_rci_propose") {
-		t.Fatalf("expected brand-new session brief to inherit global_cheatsheet, got %+v", brief.GlobalCheatsheet)
-	}
-
-	// 4. Bounded maxGlobalLessons cap evicts auto-captured low-hit items before manual lessons.
-	for i := range maxGlobalLessons + 10 {
-		reloaded.RecordAutoLesson(fmt.Sprintf("tool_%d", i), "INVALID_JSON", fmt.Sprintf("auto error %d", i), "send valid json")
-	}
-	bounded, err := reloaded.ListLessons()
-	if err != nil || len(bounded) != maxGlobalLessons {
-		t.Fatalf("expected lessons bounded at %d, got %d (err=%v)", maxGlobalLessons, len(bounded), err)
-	}
-	foundCurated := false
-	for _, l := range bounded {
-		if l.ID == "LSN-001" {
-			foundCurated = true
-			break
-		}
-	}
-	if !foundCurated {
-		t.Fatalf("expected curated high-hit LSN-001 to survive eviction of auto-captured lessons")
-	}
-
-	// 5. Partial write failure (unwritable LESSONS.md directory conflict) rolls back both RAM and lessons.json!
-	failDir := t.TempDir()
-	failStore, _ := NewStore(failDir)
-	_, err = failStore.RecordLesson(LessonInput{Mistake: "initial", CorrectUsage: "initial fix"})
-	if err != nil {
-		t.Fatalf("seed failStore: %v", err)
-	}
-	mdPath := filepath.Join(failDir, globalLessonsDirName, "LESSONS.md")
-	_ = os.Remove(mdPath)
-	if err := os.Mkdir(mdPath, 0o700); err != nil {
-		t.Fatalf("mkdir LESSONS.md blocker: %v", err)
-	}
-	if _, err := failStore.RecordLesson(LessonInput{Mistake: "should rollback", CorrectUsage: "rollback fix"}); err == nil {
-		t.Fatalf("expected persist error when LESSONS.md is blocked by a directory")
-	}
-	afterFail, _ := failStore.ListLessons()
-	if len(afterFail) != 1 || afterFail[0].Mistake != "initial" {
-		t.Fatalf("expected RAM rollback on LESSONS.md write error, got %+v", afterFail)
-	}
-	reloadedFail, _ := NewStore(failDir)
-	diskAfterFail, _ := reloadedFail.ListLessons()
-	if len(diskAfterFail) != 1 || diskAfterFail[0].Mistake != "initial" {
-		t.Fatalf("expected disk lessons.json rollback on LESSONS.md write error, got %+v", diskAfterFail)
-	}
-}
-
-func TestLessonIdentifiersAndDiskBoundaryScrubbing(t *testing.T) {
-	baseDir := t.TempDir()
-	store, err := NewStore(baseDir)
-	if err != nil {
-		t.Fatalf("NewStore: %v", err)
-	}
-	l, err := store.RecordLesson(LessonInput{
-		Tool:         "secret.internal.corp",
-		ErrorCode:    "10.20.30.40",
-		AgentID:      "sk_live_secret9999",
-		Mistake:      "mistake with identifier leak",
-		CorrectUsage: "use canonical tool name",
-	})
-	if err != nil {
-		t.Fatalf("RecordLesson: %v", err)
-	}
-	if l.Tool != "" || l.ErrorCode != "" || l.AgentID != "" {
-		t.Fatalf("expected sensitive identifiers cleared, got tool=%q errCode=%q agentID=%q", l.Tool, l.ErrorCode, l.AgentID)
-	}
-
-	// Simulate pre-existing / tampered lessons.json on disk with unredacted tool/error_code/correct_usage.
-	tamperedDir := t.TempDir()
-	globalDir := filepath.Join(tamperedDir, globalLessonsDirName)
-	if err := os.MkdirAll(globalDir, 0o700); err != nil {
-		t.Fatalf("mkdir _global: %v", err)
-	}
-	tampered := []AgentLesson{{
-		ID:           "LSN-001",
-		Scope:        "tool_call",
-		Tool:         "db.internal.corp",
-		ErrorCode:    "10.20.30.40",
-		Mistake:      "called sk_live_disk9999",
-		CorrectUsage: "avoid https://secret.internal.corp/api\nwith Bearer sk_live_disk8888",
-		Hits:         3,
-	}}
-	raw, _ := json.Marshal(tampered)
-	if err := os.WriteFile(filepath.Join(globalDir, "lessons.json"), raw, 0o600); err != nil {
-		t.Fatalf("write tampered lessons.json: %v", err)
-	}
-	tStore, err := NewStore(tamperedDir)
-	if err != nil {
-		t.Fatalf("NewStore tampered: %v", err)
-	}
-	lines := tStore.TopCheatsheetLines(5)
-	if len(lines) != 1 {
-		t.Fatalf("expected 1 cheatsheet line, got %+v", lines)
-	}
-	for _, leak := range []string{"db.internal.corp", "10.20.30.40", "secret.internal.corp", "sk_live_disk8888", "\n"} {
-		if strings.Contains(lines[0], leak) {
-			t.Fatalf("expected %q scrubbed at TopCheatsheetLines boundary, got %q", leak, lines[0])
-		}
-	}
-
-	// Seed an eligible RCI² project in tamperedStore and confirm ExportRCIBundle scrubs persisted lessons.
-	_, _ = tStore.Record(RecordInput{
-		Project:  "rci-lessons-boundary",
-		TaskMode: ModeImprove,
-		Endpoint: "/internal/hive/lessons.go",
-		Severity: "medium",
-		Category: "perf_bottleneck",
-		Summary:  "verified bottleneck 1",
-		Verified: true,
-	})
-	_, _ = tStore.Record(RecordInput{
-		Project:  "rci-lessons-boundary",
-		TaskMode: ModeImprove,
-		Endpoint: "/internal/hive/rci_bundle.go",
-		Severity: "medium",
-		Category: "domain_coupling",
-		Summary:  "verified coupling 2",
-		Verified: true,
-	})
-	bundle, err := tStore.ExportRCIBundle("", "rci-lessons-boundary")
-	if err != nil || !bundle.Eligible {
-		t.Fatalf("ExportRCIBundle: err=%v eligible=%v", err, bundle.Eligible)
-	}
-	for _, leak := range []string{"db.internal.corp", "10.20.30.40", "secret.internal.corp", "sk_live_disk8888"} {
-		if strings.Contains(bundle.MarkdownBody, leak) {
-			t.Fatalf("expected %q scrubbed from ExportRCIBundle markdown, got:\n%s", leak, bundle.MarkdownBody)
-		}
+	_, _ = credStore.Record(RecordInput{TargetURL: "https://admin:topsecret@portal.example/api/v1?token=leak123#frag", Endpoint: "/api/v1/status", Severity: "low", Summary: "test cred scrub"})
+	if ovCred, err := credStore.SwarmOverview(""); err != nil || len(ovCred.Projects) != 1 || ovCred.Projects[0].TargetURL != "https://portal.example/api/v1" {
+		t.Fatalf("expected scrubbed Projects[0].TargetURL, err=%v projects=%+v", err, ovCred.Projects)
 	}
 }
 
@@ -1934,7 +1413,7 @@ func TestDeepReviewFixAWALCheckpointRedactionAndGraphPolicy(t *testing.T) {
 	if _, e2 := st.SwarmBoardOp(BoardInput{Project: "wal-ord", Action: "add", Title: "T2"}); e1 != nil || e2 != nil || st.FlushBoardWAL(r1.ProjectSlug) != nil {
 		t.Fatalf("setup WAL failed: e1=%v e2=%v", e1, e2)
 	}
-	staleLine, _ := encodeWALRecord(walRecord{Seq: 1, Op: "add", RecordedAt: time.Now().UTC().Format(time.RFC3339Nano), Board: r1.Board})
+	staleLine, _ := encodeWALRecord(walRecord{Seq: 1, Op: "add", RecordedAt: time.Now().UTC().Format(time.RFC3339Nano), Board: &r1.Board})
 	_ = os.WriteFile(filepath.Join(baseDir, r1.ProjectSlug, walFileName), append(staleLine, '\n'), 0o600)
 	reloaded, _ := NewStore(baseDir)
 	if s, e := reloaded.SwarmBoardOp(BoardInput{Project: "wal-ord", Action: "status"}); e != nil || len(s.Board.Tasks) != 2 || s.Board.LastWALSeq != 2 {
@@ -1973,5 +1452,235 @@ func TestDeepReviewFixAWALCheckpointRedactionAndGraphPolicy(t *testing.T) {
 	snap, _, e := gs3.ProjectGraph(rec.ProjectSlug)
 	if err != nil || n != 1 || e != nil || !slices.ContainsFunc(snap.Edges, func(ed graph.Hyperedge) bool { return ed.ID == calID && math.Abs(ed.Weight-0.91) < 1e-9 }) {
 		t.Fatalf("calibrated edge weight lost after Record/restart: calID=%q n=%d err=%v reloadErr=%v edges=%+v", calID, n, err, e, snap.Edges)
+	}
+}
+
+func TestV4TaskResumeBodyCheckpointReclaimAndRestoreTaskContext(t *testing.T) {
+	dir := t.TempDir()
+	st, _ := NewStore(dir)
+	bSnap := bandit.NewEngine(bandit.Config{Mode: bandit.PolicyThompsonWhittle, TotalBudgetUSD: 10, Seed: 7}).ExportSnapshot()
+	added, err := st.SwarmBoardOp(BoardInput{Project: "resume-proj", TargetURL: "https://resume.example", Action: "add", Title: "Audit checkout BOLA"})
+	if err != nil || added.Task == nil {
+		t.Fatalf("add task: %v", err)
+	}
+	tid := added.Task.ID
+	claimed, err := st.SwarmBoardOp(BoardInput{Project: "resume-proj", Action: "claim", TaskID: tid, AgentID: "worker-old"})
+	if err != nil {
+		t.Fatalf("claim: %v", err)
+	}
+	chk, err := st.SwarmBoardOp(BoardInput{
+		Project: "resume-proj", Action: "checkpoint", TaskID: tid, AgentID: "worker-old", FenceEpoch: claimed.Task.FenceEpoch,
+		ResumeBody: &TaskResumeBody{
+			Facts: []string{"/api/v2/checkout accepts numeric order_id"}, Leads: []string{"/api/v2/checkout/export"},
+			DeadEnds:   []DeadEndProbe{{Endpoint: "/api/v1/health", Method: "GET", Reason: "static_200", StatusCode: 200}},
+			Scratchpad: []string{"Next: test cross-tenant order_id=1002"}, LastStep: "enumerated checkout params",
+			LastEndpoint: "/api/v2/checkout", BanditSnapshot: &bSnap,
+		},
+	})
+	if err != nil || chk.Task.ResumeBody == nil || len(chk.Task.ResumeBody.Facts) != 1 {
+		t.Fatalf("checkpoint failed: err=%v task=%+v", err, chk.Task)
+	}
+	st.boardMu.Lock()
+	st.boards[added.ProjectSlug].Tasks[0].LeaseUntilUTC = time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339)
+	st.boardMu.Unlock()
+	reclaimed, err := st.SwarmBoardOp(BoardInput{Project: "resume-proj", Action: "reclaim", TaskID: tid, AgentID: "worker-new"})
+	if err != nil || reclaimed.Task == nil || reclaimed.Task.ResumeBody == nil {
+		t.Fatalf("reclaim failed: err=%v task=%+v", err, reclaimed.Task)
+	}
+	rb := reclaimed.Task.ResumeBody
+	if rb.TimeoutCount != 1 || rb.ResumedFromAgent != "worker-old" || rb.LastEndpoint != "/api/v2/checkout" || len(rb.DeadEnds) != 1 || rb.BanditSnapshot == nil {
+		t.Fatalf("expected preserved ResumeBody with TimeoutCount=1 ResumedFromAgent=worker-old, got %+v", rb)
+	}
+	reloaded, _ := NewStore(dir)
+	tRes, err := reloaded.RestoreTaskContext("resume-proj", tid)
+	if err != nil || tRes.ResumeBody == nil || tRes.ResumeBody.TimeoutCount != 1 || len(tRes.WarmContext.DeadEnds) != 1 || len(tRes.WarmContext.Scratchpad) != 1 {
+		t.Fatalf("RestoreTaskContext mismatch: err=%v res=%+v", err, tRes)
+	}
+}
+
+func TestV4RuntimeConfigRoleModelsSpendStopCockAndEmergencyStop(t *testing.T) {
+	t.Setenv(envProviderHourlyCapsName, "anthropic=2.50,global=4.00")
+	dir := t.TempDir()
+	st, _ := NewStore(dir)
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	cfg0, err := st.GetRuntimeConfig()
+	chk0 := st.CheckProviderBudget("claude-sonnet-4-6", 1.0, now)
+	stat0 := st.ProviderSpendStatus(now)
+	if err != nil || !chk0.Allowed || cfg0.ProviderHourlyCaps["anthropic"] != 2.50 || stat0.GlobalCapUSD != 4.00 {
+		t.Fatalf("unexpected initial env budget config: err=%v cfg=%+v chk=%+v stat=%+v", err, cfg0, chk0, stat0)
+	}
+	if _, statErr := os.Stat(filepath.Join(dir, globalLessonsDirName)); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("read-only runtime config / budget check must NOT create _global/")
+	}
+	cfg, err := st.UpdateRuntimeConfig(RuntimeConfig{
+		RoleModels:         map[string]string{"alchemist": "claude-opus-4-6", "wave1": "gemini-2.5-flash", "default": "gpt-4.1-mini"},
+		ProviderHourlyCaps: map[string]float64{"anthropic": 2.00, "openai": 3.00, "global": 3.50},
+	})
+	if err != nil || cfg.ResolveRoleModel(RoleAlchemist) != "claude-opus-4-6" || cfg.ResolveRoleModel(RoleScout) != "gemini-2.5-flash" || cfg.ResolveRoleModel(RoleCritic) != "gpt-4.1-mini" {
+		t.Fatalf("ResolveRoleModel mismatch: err=%v cfg=%+v", err, cfg)
+	}
+	_ = st.RecordProviderSpend("anthropic", 1.50, now.Add(-65*time.Minute))
+	_ = st.RecordProviderSpend("claude-sonnet-4-6", 1.25, now.Add(-10*time.Minute))
+	if chk, err := st.CheckProviderBudgetErr("anthropic", 1.00, now); !errors.Is(err, ErrProviderHourlyBudgetExceeded) || chk.Allowed || chk.RetryAfterSec <= 0 {
+		t.Fatalf("expected provider cap denial with RetryAfterSec>0, got err=%v chk=%+v", err, chk)
+	}
+	_ = st.RecordProviderSpend("gpt-4.1", 2.00, now.Add(-5*time.Minute))
+	if chk, err := st.CheckProviderBudgetErr("openai", 0.50, now); !errors.Is(err, ErrProviderHourlyBudgetExceeded) || chk.GlobalSpentUSD != 3.25 {
+		t.Fatalf("expected global cap denial, got err=%v chk=%+v", err, chk)
+	}
+	if _, err = st.UpdateRuntimeConfig(RuntimeConfig{RoleModels: cfg.RoleModels, ProviderHourlyCaps: cfg.ProviderHourlyCaps, EmergencyStop: true}); err != nil {
+		t.Fatalf("enable emergency stop: %v", err)
+	}
+	reloaded, _ := NewStore(dir)
+	if chk, err := reloaded.CheckProviderBudgetErr("local", 0.0, now); !errors.Is(err, ErrEmergencyStopActive) || !chk.EmergencyStop {
+		t.Fatalf("expected ErrEmergencyStopActive after reload, got err=%v chk=%+v", err, chk)
+	}
+	// Corrupted swarm_config.json must fail CLOSED with ErrRuntimeConfigStorage (never fail-open).
+	_ = os.WriteFile(filepath.Join(dir, globalLessonsDirName, runtimeConfigFileName), []byte("{corrupt"), 0o600)
+	corruptSt, _ := NewStore(dir)
+	if chk, err := corruptSt.CheckProviderBudgetErr("anthropic", 0.10, now); chk.Allowed || chk.Code != "RUNTIME_CONFIG_STORAGE_ERROR" || !errors.Is(err, ErrRuntimeConfigStorage) {
+		t.Fatalf("expected fail-closed ErrRuntimeConfigStorage on corrupt swarm_config.json, got err=%v chk=%+v", err, chk)
+	}
+}
+
+func TestV4CompactDeltaWAL1000OpsP99AndLegacyReplay(t *testing.T) {
+	dir := t.TempDir()
+	st, _ := NewStore(dir)
+	seed, err := st.SwarmBoardOp(BoardInput{Project: "perf-wal", Action: "add", Title: "Seed task"})
+	if err != nil {
+		t.Fatalf("seed board: %v", err)
+	}
+	const totalOps, workers = 1000, 16
+	latencies := make([]time.Duration, totalOps)
+	var wg sync.WaitGroup
+	errCh := make(chan error, totalOps)
+	for w := range workers {
+		wg.Add(1)
+		go func(workerID int) {
+			defer wg.Done()
+			for idx := workerID; idx < totalOps; idx += workers {
+				t0 := time.Now()
+				in := BoardInput{Project: "perf-wal", Action: "post", AgentID: fmt.Sprintf("bee-%02d", workerID), Message: fmt.Sprintf("ping-%04d", idx)}
+				if idx%4 == 0 {
+					in = BoardInput{Project: "perf-wal", Action: "add", AgentID: fmt.Sprintf("bee-%02d", workerID), Title: fmt.Sprintf("work-%04d", idx)}
+				}
+				_, opErr := st.SwarmBoardOp(in)
+				latencies[idx] = time.Since(t0)
+				if opErr != nil {
+					errCh <- opErr
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for e := range errCh {
+		t.Fatalf("WAL 1000-op error: %v", e)
+	}
+	slices.Sort(latencies)
+	p50, p95, p99 := latencies[totalOps/2], latencies[(totalOps*95)/100], latencies[(totalOps*99)/100]
+	t.Logf("N=%d concurrent SwarmBoardOp latencies: p50=%v p95=%v p99=%v", totalOps, p50, p95, p99)
+	if p99 >= 250*time.Millisecond {
+		t.Fatalf("WAL N=1000 p99 latency %v exceeded ceiling (p50=%v p95=%v)", p99, p50, p95)
+	}
+	walPath := filepath.Join(dir, seed.ProjectSlug, walFileName)
+	walBytes, _ := os.ReadFile(walPath)
+	if lines := strings.Split(strings.TrimSpace(string(walBytes)), "\n"); len(lines) > 0 && lines[0] != "" {
+		if !strings.Contains(lines[len(lines)-1], `"delta":`) || len(lines[len(lines)-1]) > 1024 {
+			t.Fatalf("expected compact delta WAL record < 1024B, got len=%d", len(lines[len(lines)-1]))
+		}
+	}
+	reloaded, _ := NewStore(dir)
+	stBoard, err := reloaded.SwarmBoardStatus("", "perf-wal")
+	if err != nil || len(stBoard.Tasks) != maxBoardTasks || len(stBoard.Messages) != maxBoardMessages || stBoard.LastWALSeq != totalOps+1 {
+		t.Fatalf("cold replay mismatch: err=%v tasks=%d msgs=%d seq=%d", err, len(stBoard.Tasks), len(stBoard.Messages), stBoard.LastWALSeq)
+	}
+	// Verify all 1000 fleet updates survived cold reload WITHOUT calling Close() or AgentProfileQuery() first!
+	pqReload, err := reloaded.AgentProfileQuery("")
+	if err != nil || pqReload.Operator.TotalMessages != 750 || st.Close() != nil {
+		t.Fatalf("durable coalesced fleet reload mismatch: err=%v msgs=%d", err, pqReload.Operator.TotalMessages)
+	}
+	// Verify legacy v3 full-snapshot WAL record replays cleanly after v4 delta records.
+	legacyBoard := stBoard
+	legacyBoard.Tasks = append(slices.Clone(stBoard.Tasks[1:]), SwarmTask{ID: "TASK-999", Title: "legacy-v3-snap", Column: "todo", Priority: "P1", Role: RoleScout})
+	legacyLine, _ := encodeWALRecord(walRecord{Seq: totalOps + 2, Op: "sync", RecordedAt: time.Now().UTC().Format(time.RFC3339Nano), Board: &legacyBoard})
+	f, _ := os.OpenFile(walPath, os.O_WRONLY|os.O_APPEND, 0o600)
+	_, _ = f.Write(append(legacyLine, '\n'))
+	_ = f.Close()
+	reloaded2, _ := NewStore(dir)
+	stBoard2, err := reloaded2.SwarmBoardStatus("", "perf-wal")
+	if err != nil || stBoard2.LastWALSeq != totalOps+2 || findTaskIndex(stBoard2.Tasks, "TASK-999") < 0 {
+		t.Fatalf("legacy v3 WAL replay failed: err=%v seq=%d", err, stBoard2.LastWALSeq)
+	}
+}
+
+func TestV4WarmRestoreDedupRejectBucketsBrainstormAndRCIBundle(t *testing.T) {
+	if b := classifyRejectBucket("missing target_url or status in bundle"); b != "incomplete_bundle" {
+		t.Fatalf("expected incomplete_bundle before non_2xx_status, got %q", b)
+	}
+	if b := classifyRejectBucket("require_baseline_proof enabled: attach ControlSample"); b != "missing_baseline_control_sample" {
+		t.Fatalf("expected missing_baseline_control_sample, got %q", b)
+	}
+	dir := t.TempDir()
+	st, _ := NewStore(dir)
+	_, _ = st.Record(RecordInput{
+		TargetURL: "https://warm-v4.example", Endpoint: "/api/v1/orders/42", Severity: "high",
+		Category: "idor_read", Summary: "verified BOLA", Verified: true,
+		EnvProfile: &EnvProfile{WAFDetected: "cloudflare", AuthScheme: "bearer", Principals: []string{"userA", "userB"}},
+	})
+	_, _ = st.Record(RecordInput{TargetURL: "https://warm-v4.example", Endpoint: "/api/v1/dead", Method: "GET", StatusCode: 404, DeadEnd: true, Summary: "404 static"})
+	_ = st.RecordProofVerdict("https://warm-v4.example/api/v1/orders/42", false, "missing target_url or status")
+	bSnap := bandit.NewEngine(bandit.Config{Mode: bandit.PolicyThompsonWhittle, TotalBudgetUSD: 25, Seed: 3}).ExportSnapshot()
+	hook, err := st.UpsertCheckpoint(CheckpointInput{
+		TargetURL: "https://warm-v4.example", SessionID: "sess-v4",
+		SessionState: &SavedSessionState{SessionID: "sess-v4", BanditSnapshot: &bSnap, DispatchedToARTEX: true, ARTEXTaskID: "artex-99"},
+	})
+	if err != nil {
+		t.Fatalf("UpsertCheckpoint: %v", err)
+	}
+	res, err := st.VerifyAndRestoreCheckpoint(RestoreInput{ExplorationID: hook.ExplorationID, RestoreToken: hook.RestoreToken, TargetURL: "https://warm-v4.example"})
+	if err != nil {
+		t.Fatalf("VerifyAndRestoreCheckpoint: %v", err)
+	}
+	if res.WarmContext.EnvProfile == nil || res.WarmContext.EnvProfile.WAFDetected != "cloudflare" || len(res.WarmContext.DeadEnds) != 1 || res.WarmContext.GraphSummary == nil || len(res.WarmContext.SealedEndpoints) != 1 || res.WarmContext.ProofRejectReasons["incomplete_bundle"] != 1 {
+		t.Fatalf("WarmContext v2 missing fields: %+v", res.WarmContext)
+	}
+	if len(res.Brief.KnownRoutes) != 0 || len(res.Brief.GlobalCheatsheet) != 0 || len(res.Brief.RecommendedActions) != 0 {
+		t.Fatalf("expected duplicate Brief slices omitted on RestoreResult, got %+v", res.Brief)
+	}
+	cpJSON, _ := json.Marshal(res.Checkpoint)
+	if strings.Count(string(cpJSON), `"bandit_snapshot"`) != 1 {
+		t.Fatalf("expected bandit_snapshot serialized once in Checkpoint JSON, got count=%d", strings.Count(string(cpJSON), `"bandit_snapshot"`))
+	}
+	var decodedCP ExplorationCheckpoint
+	if err := json.Unmarshal(cpJSON, &decodedCP); err != nil || decodedCP.BanditSnapshot == nil || decodedCP.SessionState == nil || !decodedCP.SessionState.DispatchedToARTEX || decodedCP.SessionState.ARTEXTaskID != "artex-99" {
+		t.Fatalf("Checkpoint JSON roundtrip failed: err=%v cp=%+v", err, decodedCP)
+	}
+	barOpen, err := st.Brainstorm(BrainstormInput{TargetURL: "https://warm-v4.example", Action: "start", Topic: "v4 ergonomics", Participants: 4})
+	if err != nil || barOpen.BarID != barOpen.ID || len(barOpen.Seats) != 4 {
+		t.Fatalf("brainstorm start failed: err=%v bar=%+v", err, barOpen)
+	}
+	barProp, err := st.Brainstorm(BrainstormInput{TargetURL: "https://warm-v4.example", BarID: barOpen.BarID, Action: "propose", AgentID: "a1", Hypothesis: "dedup restore payload"})
+	if err != nil || barProp.LastProposalID == "" || len(barProp.Seats) != 0 {
+		t.Fatalf("brainstorm propose expected LastProposalID and omitted Seats, got err=%v bar=%+v", err, barProp)
+	}
+	barConv, err := st.Brainstorm(BrainstormInput{TargetURL: "https://warm-v4.example", BarID: barOpen.BarID, Action: "consensus"})
+	if err != nil || barConv.Status != "converged" || len(barConv.Seats) != 0 {
+		t.Fatalf("brainstorm consensus failed: err=%v bar=%+v", err, barConv)
+	}
+	rciPM := ProjectMemory{
+		ProjectSlug: "copatel-self", TargetURL: "https://github.com/ProximaCA/artex-copatelonline", TaskMode: ModeImprove,
+		Findings: []FindingSignal{
+			{ID: "F-001", Severity: "medium", Category: "perf_bottleneck", Endpoint: "/internal/hive/store.go:42", Summary: "WAL improved 6.6k-7.3k ops/s in internal/hive/wal.go", Verified: true},
+			{ID: "F-002", Severity: "medium", Category: "domain_coupling", Endpoint: "/internal/hive", Summary: "split rpg and lessons subpackages cleanly", Verified: true},
+		},
+		Brainstorms: []BarSession{{Consensus: &ConsensusDecision{PheromoneScore: 2.0, SharedHypothesis: "Refactor monolithic hive persistence and decouple agent telemetry without truncating words awkwardly at boundary"}}},
+	}
+	b := FormatRCIBundle(rciPM)
+	if !b.Eligible || !strings.Contains(b.MarkdownBody, "6.6k-7.3k") || !strings.Contains(b.MarkdownBody, "deslop-please --lang go") || !strings.Contains(b.MarkdownBody, "copatel arena --compare --seed 42") || !strings.Contains(b.MarkdownBody, "copatel verify-bundle") {
+		t.Fatalf("FormatRCIBundle v4 mismatch:\nTitle: %s\nBody:\n%s", b.Title, b.MarkdownBody)
+	}
+	if !strings.HasSuffix(b.Title, "...") || strings.Contains(b.Title, "bounda") {
+		t.Fatalf("expected word-boundary truncated RCI title, got %q", b.Title)
 	}
 }

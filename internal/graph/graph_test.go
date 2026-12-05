@@ -650,3 +650,154 @@ func TestCanStopFlushesDirtyPropagationWithEmptyCandidates(t *testing.T) {
 		t.Fatalf("CanStop(nil, ...) returned false after negative upstream observation")
 	}
 }
+
+func TestTarjanPrunesSerialDiamondsAndPolytreesExact(t *testing.T) {
+	// 1. Two serial diamonds: A -> {B,C} -> M -> {D,E} -> T (7 nodes <= 12): verify exact <1e-10 vs brute force
+	//    AND verify Tarjan articulation pruning keeps MaxCutsetUsed == 1 (M separates diamond 1 from diamond 2).
+	g2 := New()
+	for _, id := range []string{"A", "B", "C", "M", "D", "E", "T"} {
+		lo := -2.0
+		if id == "A" {
+			lo = logit(0.45)
+		}
+		mustAddNode(t, g2, Node{ID: id, Kind: KindPrimitive, LogOdds: lo})
+	}
+	mustAddEdge(t, g2, Hyperedge{ID: "e1", TailIDs: []string{"A"}, HeadID: "B", Weight: 0.75})
+	mustAddEdge(t, g2, Hyperedge{ID: "e2", TailIDs: []string{"A"}, HeadID: "C", Weight: 0.65})
+	mustAddEdge(t, g2, Hyperedge{ID: "e3", TailIDs: []string{"B"}, HeadID: "M", Weight: 0.80})
+	mustAddEdge(t, g2, Hyperedge{ID: "e4", TailIDs: []string{"C"}, HeadID: "M", Weight: 0.70})
+	mustAddEdge(t, g2, Hyperedge{ID: "e5", TailIDs: []string{"M"}, HeadID: "D", Weight: 0.85})
+	mustAddEdge(t, g2, Hyperedge{ID: "e6", TailIDs: []string{"M"}, HeadID: "E", Weight: 0.60})
+	mustAddEdge(t, g2, Hyperedge{ID: "e7", TailIDs: []string{"D", "E"}, HeadID: "T", Weight: 0.90})
+
+	res2 := g2.Propagate()
+	bf2 := bruteForceMarginals(g2)
+	if res2.MaxCutsetUsed != 1 || res2.ApproxLowerBound {
+		t.Fatalf("expected Tarjan pruning MaxCutsetUsed=1 approx=false on 2 serial diamonds, got cutset=%d approx=%v", res2.MaxCutsetUsed, res2.ApproxLowerBound)
+	}
+	for id, want := range bf2 {
+		if diff := math.Abs(res2.Posteriors[id] - want); diff > 1e-10 {
+			t.Fatalf("serial diamond marginal mismatch on %s: got %.12f want %.12f (diff=%.3e)", id, res2.Posteriors[id], want, diff)
+		}
+	}
+
+	// 2. Eight serial diamonds in chain (would overflow MaxCutsetSize=6 without Tarjan pruning!):
+	//    must stay exact with MaxCutsetUsed == 1 and ApproxLowerBound == false.
+	g8 := New()
+	mustAddNode(t, g8, Node{ID: "m0", Kind: KindDisclosure, LogOdds: logit(0.60)})
+	for i := range 8 {
+		prev := fmt.Sprintf("m%d", i)
+		bID := fmt.Sprintf("b%d", i)
+		cID := fmt.Sprintf("c%d", i)
+		next := fmt.Sprintf("m%d", i+1)
+		mustAddNode(t, g8, Node{ID: bID, Kind: KindAccess, LogOdds: -2.0})
+		mustAddNode(t, g8, Node{ID: cID, Kind: KindCallback, LogOdds: -2.0})
+		mustAddNode(t, g8, Node{ID: next, Kind: KindImpact, LogOdds: -3.0})
+		mustAddEdge(t, g8, Hyperedge{ID: fmt.Sprintf("ab%d", i), TailIDs: []string{prev}, HeadID: bID, Weight: 0.80})
+		mustAddEdge(t, g8, Hyperedge{ID: fmt.Sprintf("ac%d", i), TailIDs: []string{prev}, HeadID: cID, Weight: 0.70})
+		mustAddEdge(t, g8, Hyperedge{ID: fmt.Sprintf("bm%d", i), TailIDs: []string{bID}, HeadID: next, Weight: 0.85})
+		mustAddEdge(t, g8, Hyperedge{ID: fmt.Sprintf("cm%d", i), TailIDs: []string{cID}, HeadID: next, Weight: 0.75})
+	}
+	res8 := g8.Propagate()
+	if res8.MaxCutsetUsed != 1 || res8.ApproxLowerBound {
+		t.Fatalf("8 serial diamonds overflowed cutset: cutset=%d approx=%v (want 1, false)", res8.MaxCutsetUsed, res8.ApproxLowerBound)
+	}
+}
+
+func TestLookaheadVoISmithKadanePreventsPrematureHaltM2(t *testing.T) {
+	// 3-hop conjunctive chain where EVERY single prerequisite fails myopic 1-step VoI:
+	// p = (0.25, 0.35, 0.30), q = 0.90, V = $25,000, lambda = 1500, cVer = $2.00 (tau = 0.12), cProbe = $0.05.
+	// Single-step max piPos = 0.90 * 0.35 * 0.30 = 0.0945 < 0.12 => myopic 1-step deltaEV == 0!
+	// Exact Smith-Kadane optimal screening order sorts ascending by c/(1-p): u1 (0.25) -> u3 (0.30) -> u2 (0.35).
+	g := New()
+	mustAddNode(t, g, Node{ID: "u1", Kind: KindDisclosure, LogOdds: logit(0.25)})
+	mustAddNode(t, g, Node{ID: "u2", Kind: KindAccess, LogOdds: logit(0.35)})
+	mustAddNode(t, g, Node{ID: "u3", Kind: KindCallback, LogOdds: logit(0.30)})
+	mustAddNode(t, g, Node{ID: "crit", Kind: KindImpact, LogOdds: -8.0, ImpactUSD: 25_000})
+	mustAddEdge(t, g, Hyperedge{ID: "chain3", TailIDs: []string{"u1", "u2", "u3"}, HeadID: "crit", Weight: 0.90, Confidence: 1.0})
+
+	plans := g.LookaheadVoIWithCosts(1500.0, 0.05, 2.0)
+	if len(plans) != 1 || !plans[0].ShouldProbe || plans[0].ExpectedNetRiskUSD <= 0 {
+		t.Fatalf("expected positive multi-step lookahead plan on 3-hop conjunctive chain, got %+v", plans)
+	}
+	if len(plans[0].Steps) != 3 || plans[0].Steps[0].NodeID != "u1" || plans[0].Steps[1].NodeID != "u3" || plans[0].Steps[2].NodeID != "u2" {
+		t.Fatalf("expected Smith-Kadane order [u1, u3, u2], got %+v", plans[0].Steps)
+	}
+
+	// CanStop must NOT halt prematurely when a positive-VoI multi-hop conjunctive chain is live.
+	if g.CanStop(nil, 1500.0, 2.0) {
+		t.Fatalf("CanStop halted prematurely on live positive-VoI 3-hop conjunctive chain")
+	}
+
+	// RankProbes must lift optimal first screening step u1 to ShouldProbe=true.
+	ranked := g.RankProbes([]ProbeCandidate{
+		{NodeID: "u1", TargetNodeID: "crit", ProbeCostUSD: 0.05, VerifyCostUSD: 2.0},
+		{NodeID: "u2", TargetNodeID: "crit", ProbeCostUSD: 0.05, VerifyCostUSD: 2.0},
+	}, 1500.0)
+	if len(ranked) != 2 || ranked[0].NodeID != "u1" || !ranked[0].ShouldProbe || ranked[0].VoIRiskUSD <= 0 {
+		t.Fatalf("expected RankProbes to prioritize u1 via lookahead VoI, got %+v", ranked)
+	}
+}
+
+func TestPortfolioVoIAndIdempotentBanzhafCreditM2(t *testing.T) {
+	// Recon node u feeds TWO unverified impact targets t1 and t2; verify portfolio VoI sums across both
+	// and ComputeBanzhafCredit attributes normalized, deterministic, idempotent causal credit.
+	g := New()
+	mustAddNode(t, g, Node{ID: "u", Kind: KindDisclosure, LogOdds: logit(0.40)})
+	mustAddNode(t, g, Node{ID: "strong", Kind: KindAccess, LogOdds: logit(0.50)})
+	mustAddNode(t, g, Node{ID: "weak", Kind: KindCallback, LogOdds: logit(0.50)})
+	mustAddNode(t, g, Node{ID: "t1", Kind: KindImpact, LogOdds: -6.0, ImpactUSD: 4000})
+	mustAddNode(t, g, Node{ID: "t2", Kind: KindImpact, LogOdds: -6.0, ImpactUSD: 4000})
+	mustAddEdge(t, g, Hyperedge{ID: "ut1", TailIDs: []string{"u"}, HeadID: "t1", Weight: 0.50})
+	mustAddEdge(t, g, Hyperedge{ID: "ut2", TailIDs: []string{"u"}, HeadID: "t2", Weight: 0.50})
+	mustAddEdge(t, g, Hyperedge{ID: "st1", TailIDs: []string{"strong"}, HeadID: "t1", Weight: 0.85})
+	mustAddEdge(t, g, Hyperedge{ID: "wt1", TailIDs: []string{"weak"}, HeadID: "t1", Weight: 0.15})
+
+	single := g.RankProbes([]ProbeCandidate{{NodeID: "u", TargetNodeID: "t1", ProbeCostUSD: 0.05, VerifyCostUSD: 0.75}}, 1500.0)
+	port := g.RankProbes([]ProbeCandidate{{NodeID: "u", ProbeCostUSD: 0.05, VerifyCostUSD: 0.75}}, 1500.0)
+	if len(single) != 1 || len(port) != 1 || port[0].DeltaEVRiskUSD <= single[0].DeltaEVRiskUSD {
+		t.Fatalf("expected portfolio VoI across {t1,t2} to exceed single-target t1: port=%+v single=%+v", port, single)
+	}
+
+	c1 := g.ComputeBanzhafCredit("t1")
+	c2 := g.ComputeBanzhafCredit("t1")
+	if len(c1) != 3 {
+		t.Fatalf("expected 3 credited ancestors for t1, got %v", c1)
+	}
+	sum := 0.0
+	for id, w := range c1 {
+		sum += w
+		if math.Abs(c2[id]-w) > 1e-12 {
+			t.Fatalf("ComputeBanzhafCredit not idempotent on %s: %.12f vs %.12f", id, w, c2[id])
+		}
+	}
+	if math.Abs(sum-1.0) > 1e-12 {
+		t.Fatalf("expected Banzhaf credit weights to sum to 1.0, got %.12f (%v)", sum, c1)
+	}
+	if c1["strong"] <= c1["weak"] {
+		t.Fatalf("expected stronger causal parent to receive more Banzhaf credit: strong=%.4f weak=%.4f", c1["strong"], c1["weak"])
+	}
+}
+
+func TestCachedDenseGraphSyncsOnFuseObservationX05(t *testing.T) {
+	g := New()
+	mustAddNode(t, g, Node{ID: "a", Kind: KindDisclosure, LogOdds: -4.0})
+	mustAddNode(t, g, Node{ID: "b", Kind: KindImpact, LogOdds: -6.0, ImpactUSD: 50_000})
+	mustAddEdge(t, g, Hyperedge{ID: "e1", TailIDs: []string{"a"}, HeadID: "b", Weight: 0.90})
+
+	r1 := g.Propagate()
+	cachedPtr := g.cachedDense
+	if cachedPtr == nil {
+		t.Fatalf("expected cachedDense to be populated after Propagate()")
+	}
+	if _, err := g.FuseObservation("a", 12.0, true, "ev-1"); err != nil {
+		t.Fatalf("FuseObservation: %v", err)
+	}
+	r2 := g.Propagate()
+	if g.cachedDense != cachedPtr {
+		t.Fatalf("expected FuseObservation NOT to rebuild cachedDense")
+	}
+	if r2.Posteriors["b"] <= r1.Posteriors["b"]+0.5 {
+		t.Fatalf("expected Propagate after FuseObservation to reflect updated posterior: r1=%.4f r2=%.4f", r1.Posteriors["b"], r2.Posteriors["b"])
+	}
+}

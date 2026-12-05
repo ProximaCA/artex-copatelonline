@@ -52,16 +52,17 @@ type Decision struct {
 
 // Snapshot captures portable Bandit EV-Engine state for deterministic session resumption.
 type Snapshot struct {
-	Mode               PolicyMode `json:"mode"`
-	TotalBudgetUSD     float64    `json:"total_budget_usd"`
-	RemainingBudgetUSD float64    `json:"remaining_budget_usd"`
-	RemainingSteps     int        `json:"remaining_steps"`
-	TotalPulls         int64      `json:"total_pulls"`
-	GammaForget        float64    `json:"gamma_forget"`
-	ShadowPrice        float64    `json:"shadow_price_lambda"`
-	Seed               uint64     `json:"seed"`
-	SeedStream         uint64     `json:"seed_stream"`
-	Arms               []ArmState `json:"arms"`
+	Mode               PolicyMode        `json:"mode"`
+	TotalBudgetUSD     float64           `json:"total_budget_usd"`
+	RemainingBudgetUSD float64           `json:"remaining_budget_usd"`
+	RemainingSteps     int               `json:"remaining_steps"`
+	TotalPulls         int64             `json:"total_pulls"`
+	GammaForget        float64           `json:"gamma_forget"`
+	ShadowPrice        float64           `json:"shadow_price_lambda"`
+	Seed               uint64            `json:"seed"`
+	SeedStream         uint64            `json:"seed_stream"`
+	Arms               []ArmState        `json:"arms"`
+	HierarchicalPool   *HierarchicalPool `json:"hierarchical_pool,omitempty"`
 }
 
 // Engine executes thread-safe, O(1)-per-probe bandit allocation and dual shadow-price updates.
@@ -80,6 +81,7 @@ type Engine struct {
 	shadowPrice  float64
 	arms         map[ArmKey]*ArmState
 	orderedCache []ArmKey
+	pool         HierarchicalPool
 }
 
 // NewEngine constructs a Bandit EV-Engine initialized with canonical priors and smooth shadow price.
@@ -113,6 +115,7 @@ func NewEngine(cfg Config) *Engine {
 		gammaForget: gamma,
 		shadowPrice: lambda,
 		arms:        make(map[ArmKey]*ArmState, 36),
+		pool:        newHierarchicalPool(),
 	}
 
 	for _, key := range CanonicalArms(cfg.ActiveLayers) {
@@ -347,8 +350,8 @@ func (e *Engine) observe(key ArmKey, normalizedYield, costUSD float64, updateCos
 	}
 
 	y := clampFloat(sanitizeFinite(normalizedYield, 0), 0, 1)
-	arm.Alpha = clampFloat(arm.PriorAlpha+e.gammaForget*(arm.Alpha-arm.PriorAlpha)+y, MinBetaParam, MaxBetaParam)
-	arm.Beta = clampFloat(arm.PriorBeta+e.gammaForget*(arm.Beta-arm.PriorBeta)+(1.0-y), MinBetaParam, MaxBetaParam)
+	e.updatePosteriorWithCUSUMLocked(arm, y)
+	e.updateHierarchicalPoolLocked(normKey, y)
 	arm.Pulls++
 	if y >= 0.5 {
 		arm.Hits++
@@ -378,14 +381,108 @@ func (e *Engine) observe(key ArmKey, normalizedYield, costUSD float64, updateCos
 	} else if updateCost {
 		e.remBudget = math.Max(0, e.remBudget-cost)
 	}
+	pacedCost := cost
 	if remSteps > 0 {
 		e.remSteps = remSteps
 	} else if e.remSteps > 1 {
-		e.remSteps--
+		stepUnits := 1
+		if updateCost && cost > DefaultRoutineCostUSD {
+			stepUnits = max(1, int(math.Round(cost/DefaultRoutineCostUSD)))
+			pacedCost = cost / float64(stepUnits)
+		}
+		e.remSteps = max(1, e.remSteps-stepUnits)
 	}
 
 	stepSize := math.Sqrt(math.Log(float64(max(2, len(e.arms)))) / float64(max(1, e.initSteps)))
-	e.shadowPrice = NextShadowPrice(e.shadowPrice, cost, e.remBudget, e.remSteps, stepSize)
+	e.shadowPrice = NextShadowPrice(e.shadowPrice, pacedCost, e.remBudget, e.remSteps, stepSize)
+}
+
+func (e *Engine) updatePosteriorWithCUSUMLocked(arm *ArmState, y float64) {
+	if arm.Pulls >= MinCUSUMArmPulls && e.gammaForget < 0.9999 {
+		p0 := clampFloat(arm.PosteriorMean(), 0.05, 0.95)
+		pDown := math.Max(0.01, p0*0.20)
+		pUp := math.Min(0.95, math.Max(0.25, p0*3.0))
+		llrDown := y*math.Log(pDown/p0) + (1.0-y)*math.Log((1.0-pDown)/(1.0-p0))
+		llrUp := y*math.Log(pUp/p0) + (1.0-y)*math.Log((1.0-pUp)/(1.0-p0))
+		arm.CUSUMDown = clampFloat(arm.CUSUMDown+llrDown, 0, 50.0)
+		arm.CUSUMUp = clampFloat(arm.CUSUMUp+llrUp, 0, 50.0)
+
+		if arm.CUSUMDown >= DefaultCUSUMThreshold && p0 > 0.12 && arm.Alpha > arm.PriorAlpha+1.0 {
+			arm.Alpha = clampFloat(arm.PriorAlpha, MinBetaParam, MaxBetaParam)
+			arm.Beta = clampFloat(arm.PriorBeta+2.0+(1.0-y), MinBetaParam, MaxBetaParam)
+			arm.CUSUMDown, arm.CUSUMUp = 0, 0
+			arm.RegimeShifts++
+			e.dampLayerPoolLocked(arm.Key.Layer)
+			return
+		}
+		if arm.CUSUMUp >= DefaultCUSUMThreshold && p0 < 0.60 && arm.Beta > arm.PriorBeta+1.0 {
+			arm.Alpha = clampFloat(arm.PriorAlpha+2.0+y, MinBetaParam, MaxBetaParam)
+			arm.Beta = clampFloat(arm.PriorBeta, MinBetaParam, MaxBetaParam)
+			arm.CUSUMDown, arm.CUSUMUp = 0, 0
+			arm.RegimeShifts++
+			return
+		}
+	}
+	arm.Alpha = clampFloat(arm.PriorAlpha+e.gammaForget*(arm.Alpha-arm.PriorAlpha)+y, MinBetaParam, MaxBetaParam)
+	arm.Beta = clampFloat(arm.PriorBeta+e.gammaForget*(arm.Beta-arm.PriorBeta)+(1.0-y), MinBetaParam, MaxBetaParam)
+}
+
+func (e *Engine) updateHierarchicalPoolLocked(k ArmKey, y float64) {
+	def := newDefaultBetaStats()
+	step := func(cur BetaStats) BetaStats {
+		return BetaStats{
+			Alpha: clampFloat(def.Alpha+e.gammaForget*(cur.Alpha-def.Alpha)+y, MinBetaParam, MaxBetaParam),
+			Beta:  clampFloat(def.Beta+e.gammaForget*(cur.Beta-def.Beta)+(1.0-y), MinBetaParam, MaxBetaParam),
+		}
+	}
+	e.pool.Global = step(e.pool.Global)
+	getOrDef := func(m map[string]BetaStats, key string) BetaStats {
+		if st, ok := m[key]; ok {
+			return st
+		}
+		return def
+	}
+	e.pool.Layer[k.Layer] = step(getOrDef(e.pool.Layer, k.Layer))
+	e.pool.Method[k.Method] = step(getOrDef(e.pool.Method, k.Method))
+	e.pool.Tier[k.AssetTier] = step(getOrDef(e.pool.Tier, k.AssetTier))
+	e.pool.TotalObs = clampFloat(e.gammaForget*e.pool.TotalObs+1.0, 0, MaxBetaParam)
+}
+
+func (e *Engine) dampLayerPoolLocked(layer string) {
+	st, ok := e.pool.Layer[layer]
+	if !ok {
+		return
+	}
+	def := newDefaultBetaStats()
+	e.pool.Layer[layer] = BetaStats{
+		Alpha: clampFloat(def.Alpha+0.5*(st.Alpha-def.Alpha), MinBetaParam, MaxBetaParam),
+		Beta:  clampFloat(def.Beta+0.5*(st.Beta-def.Beta), MinBetaParam, MaxBetaParam),
+	}
+}
+
+// ApplyAnchoredPrior sets an idempotent, KL-trust-region-bounded prior relative to the canonical arm prior.
+// Calling ApplyAnchoredPrior repeatedly with the same target produces the exact same arm prior without additive stacking.
+func (e *Engine) ApplyAnchoredPrior(k ArmKey, targetAlpha, targetBeta, maxKL float64) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	normKey := k.Normalize()
+	arm, ok := e.arms[normKey]
+	if !ok {
+		if len(e.arms) >= MaxArms {
+			return false
+		}
+		arm = e.ensureArmLocked(normKey)
+	}
+	baseA, baseB, _ := DefaultArmPrior(normKey)
+	projA, projB := ProjectBetaKL(targetAlpha, targetBeta, baseA, baseB, maxKL)
+	obsA := math.Max(0, arm.Alpha-arm.PriorAlpha)
+	obsB := math.Max(0, arm.Beta-arm.PriorBeta)
+	arm.PriorAlpha = projA
+	arm.PriorBeta = projB
+	arm.Alpha = clampFloat(projA+obsA, MinBetaParam, MaxBetaParam)
+	arm.Beta = clampFloat(projB+obsB, MinBetaParam, MaxBetaParam)
+	return true
 }
 
 // ApplyPriorNudge shifts an arm's Beta prior and exogenous chain-unlock deltaEV (for RCI and Causal Hypergraph).
@@ -477,6 +574,7 @@ func (e *Engine) ExportSnapshot() Snapshot {
 		Seed:               e.seed,
 		SeedStream:         e.seedStream,
 		Arms:               arms,
+		HierarchicalPool:   e.pool.clone(),
 	}
 }
 
@@ -512,6 +610,7 @@ func (e *Engine) RestoreSnapshot(snap Snapshot) error {
 	e.seed = seed1
 	e.seedStream = seed2
 	e.rng = randv2.New(randv2.NewPCG(seed1, seed2))
+	e.pool = sanitizeHierarchicalPool(snap.HierarchicalPool)
 
 	e.arms = make(map[ArmKey]*ArmState, min(MaxArms, max(36, len(snap.Arms))))
 	e.orderedCache = nil
@@ -536,13 +635,54 @@ func (e *Engine) RestoreSnapshot(snap Snapshot) error {
 	return nil
 }
 
+func (e *Engine) effectivePosteriorLocked(arm *ArmState) (effAlpha, effBeta float64) {
+	if e.pool.TotalObs <= 0 {
+		return arm.Alpha, arm.Beta
+	}
+	meanOf := func(st BetaStats) float64 {
+		denom := st.Alpha + st.Beta
+		if denom <= 0 {
+			return DefaultBaseYield
+		}
+		return clampFloat(st.Alpha/denom, 1e-4, 1.0-1e-4)
+	}
+	def := newDefaultBetaStats()
+	lG := logitProb(meanOf(e.pool.Global))
+	getOrDef := func(m map[string]BetaStats, key string) BetaStats {
+		if st, ok := m[key]; ok {
+			return st
+		}
+		return def
+	}
+	lL := logitProb(meanOf(getOrDef(e.pool.Layer, arm.Key.Layer)))
+	lM := logitProb(meanOf(getOrDef(e.pool.Method, arm.Key.Method)))
+	lA := logitProb(meanOf(getOrDef(e.pool.Tier, arm.Key.AssetTier)))
+	lift := clampFloat(0.85*(lL-lG)+0.50*(lM-lG)+0.50*(lA-lG), -3.5, 3.5)
+	pEB := clampFloat(sigmoidLogit(lG+lift), 0.015, 0.98)
+
+	baseA, baseB, _ := DefaultArmPrior(arm.Key)
+	rciShiftA := arm.PriorAlpha - baseA
+	rciShiftB := arm.PriorBeta - baseB
+	ebMinA := math.Min(arm.PriorAlpha, 0.15)
+	ebA := clampFloat(DefaultPriorStrength*pEB+rciShiftA, math.Max(MinBetaParam, ebMinA), MaxBetaParam)
+	ebB := clampFloat(DefaultPriorStrength*(1.0-pEB)+rciShiftB, MinBetaParam, MaxBetaParam)
+
+	wPool := math.Min(1.0, e.pool.TotalObs/12.0)
+	effPriorA := (1.0-wPool)*arm.PriorAlpha + wPool*ebA
+	effPriorB := (1.0-wPool)*arm.PriorBeta + wPool*ebB
+	effAlpha = clampFloat(effPriorA+(arm.Alpha-arm.PriorAlpha), MinBetaParam, MaxBetaParam)
+	effBeta = clampFloat(effPriorB+(arm.Beta-arm.PriorBeta), MinBetaParam, MaxBetaParam)
+	return effAlpha, effBeta
+}
+
 func (e *Engine) computeArmIndicesLocked(arm *ArmState, reward, deltaEV, effCost float64) (whittleIdx, ucbIdx, postHit float64) {
-	postHit = arm.PosteriorMean()
+	effA, effB := e.effectivePosteriorLocked(arm)
+	postHit = clampFloat(effA/math.Max(MinBetaParam, effA+effB), 0, 1)
 	costSpread := math.Max(0, arm.CostMax-arm.CostMin)
-	ucbIdx = UCBEVIndex(reward, arm.Alpha, arm.Beta, effCost, costSpread, deltaEV, max(int64(1), e.totalPulls), MinProbeCostUSD)
+	ucbIdx = UCBEVIndex(reward, effA, effB, effCost, costSpread, deltaEV, max(int64(1), e.totalPulls), MinProbeCostUSD)
 	switch e.mode {
 	case PolicyThompsonWhittle:
-		sampledTheta := SampleBeta(e.rng, arm.Alpha, arm.Beta)
+		sampledTheta := SampleBeta(e.rng, effA, effB)
 		whittleIdx = (reward*sampledTheta + deltaEV) / math.Max(MinProbeCostUSD, effCost)
 	case PolicyUCBEV:
 		whittleIdx = ucbIdx
@@ -553,9 +693,10 @@ func (e *Engine) computeArmIndicesLocked(arm *ArmState, reward, deltaEV, effCost
 }
 
 func (e *Engine) computeDeterministicArmIndicesLocked(arm *ArmState, reward, deltaEV, effCost float64) (whittleIdx, ucbIdx, postHit float64) {
-	postHit = arm.PosteriorMean()
+	effA, effB := e.effectivePosteriorLocked(arm)
+	postHit = clampFloat(effA/math.Max(MinBetaParam, effA+effB), 0, 1)
 	costSpread := math.Max(0, arm.CostMax-arm.CostMin)
-	ucbIdx = UCBEVIndex(reward, arm.Alpha, arm.Beta, effCost, costSpread, deltaEV, max(int64(1), e.totalPulls), MinProbeCostUSD)
+	ucbIdx = UCBEVIndex(reward, effA, effB, effCost, costSpread, deltaEV, max(int64(1), e.totalPulls), MinProbeCostUSD)
 	if e.mode == PolicyUCBEV {
 		whittleIdx = ucbIdx
 	} else {

@@ -274,6 +274,84 @@ func (c *Client) SyncRPC(ctx context.Context, req SyncRequest) (SyncResponse, er
 	return resp, nil
 }
 
+// MergeCRDT synchronizes a local CRDTState via POST /api/v1/mesh/rpc (op="crdt.merge") and returns the merged state.
+func (c *Client) MergeCRDT(ctx context.Context, state CRDTState) (CRDTMergeResponse, error) {
+	rawState, err := json.Marshal(state)
+	if err != nil {
+		return CRDTMergeResponse{}, err
+	}
+	syncResp, err := c.SyncRPC(ctx, SyncRequest{
+		Op:      "crdt.merge",
+		Project: state.Project,
+		Payload: rawState,
+	})
+	if err != nil {
+		return CRDTMergeResponse{}, err
+	}
+	if !syncResp.OK {
+		if syncResp.Error != "" {
+			return CRDTMergeResponse{}, fmt.Errorf("mesh crdt.merge rejected (%s): %s", syncResp.Code, syncResp.Error)
+		}
+		return CRDTMergeResponse{}, fmt.Errorf("mesh crdt.merge rejected (%s)", syncResp.Code)
+	}
+	var out CRDTMergeResponse
+	if len(bytes.TrimSpace(syncResp.Data)) == 0 {
+		return out, nil
+	}
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal(syncResp.Data, &probe); err == nil {
+		if _, hasState := probe["state"]; hasState {
+			if err := json.Unmarshal(syncResp.Data, &out); err != nil {
+				return CRDTMergeResponse{}, err
+			}
+			return out, nil
+		}
+	}
+	if err := json.Unmarshal(syncResp.Data, &out.State); err != nil {
+		return CRDTMergeResponse{}, err
+	}
+	return out, nil
+}
+
+// RevokeNode revokes nodeID on the Coordinator via POST /api/v1/mesh/revoke using the configured JoinSecret.
+func (c *Client) RevokeNode(ctx context.Context, nodeID, reason string) (RevokeResponse, error) {
+	if c.joinSecret == "" {
+		return RevokeResponse{}, ErrMissingToken
+	}
+	cleanID := strings.TrimSpace(nodeID)
+	if err := ValidateNodeID(cleanID); err != nil {
+		return RevokeResponse{}, err
+	}
+	var resp RevokeResponse
+	if _, err := c.doJSON(ctx, http.MethodPost, "/api/v1/mesh/revoke", c.joinSecret, RevokeRequest{
+		NodeID: cleanID,
+		Reason: reason,
+	}, &resp); err != nil {
+		return RevokeResponse{}, err
+	}
+	return resp, nil
+}
+
+// RequestWitnessSign submits payload to POST /api/v1/mesh/witness and returns the coordinator witness signature payload.
+func (c *Client) RequestWitnessSign(ctx context.Context, payload json.RawMessage) (json.RawMessage, error) {
+	tok := c.NodeToken()
+	if tok == "" {
+		return nil, ErrMissingToken
+	}
+	trimmed := bytes.TrimSpace(payload)
+	if len(trimmed) == 0 || !json.Valid(trimmed) {
+		return nil, errors.New("witness payload must be valid JSON")
+	}
+	var resp WitnessSignResponse
+	if _, err := c.doJSON(ctx, http.MethodPost, "/api/v1/mesh/witness", tok, json.RawMessage(trimmed), &resp); err != nil {
+		return nil, err
+	}
+	if !resp.OK || len(bytes.TrimSpace(resp.Signature)) == 0 {
+		return nil, errors.New("coordinator returned empty witness signature")
+	}
+	return resp.Signature, nil
+}
+
 // StreamEvents subscribes to GET /api/v1/mesh/events using header-only authentication and Last-Event-ID resume.
 func (c *Client) StreamEvents(ctx context.Context, handler func(Event) error) error {
 	return c.StreamEventsWithOptions(ctx, StreamOptions{LastEventID: c.LastEventID()}, handler)

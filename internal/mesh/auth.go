@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -57,6 +58,10 @@ var (
 	ErrTokenExpired = errors.New("mesh node token expired")
 	// ErrInvalidJoinSecret is returned when a join request presents a mismatched shared secret.
 	ErrInvalidJoinSecret = errors.New("invalid mesh join secret")
+	// ErrNodeRevoked is returned when a revoked mesh node attempts to join, authenticate, or stream events.
+	ErrNodeRevoked = errors.New("mesh node has been revoked")
+	// ErrRevocationStorage is returned when loading or persisting the mesh revocation list fails.
+	ErrRevocationStorage = errors.New("mesh revocation storage failure")
 )
 
 var forbiddenAuthQueryKeys = map[string]struct{}{
@@ -75,6 +80,9 @@ type NodeAuth struct {
 	key            []byte
 	joinSecretHash []byte
 	nowFn          func() time.Time
+
+	revMu       sync.RWMutex
+	revocations *RevocationList
 }
 
 // LoadOrCreateKey reads a persisted 32-byte coordinator key from path or generates one atomically with 0600 permissions.
@@ -102,13 +110,8 @@ func LoadOrCreateKey(path string) ([]byte, error) {
 		return nil, fmt.Errorf("%w: unable to generate signing key", ErrKeyStorage)
 	}
 
-	dir := filepath.Dir(cleanPath)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, fmt.Errorf("%w: unable to prepare signing key directory", ErrKeyStorage)
-	}
-
 	encoded := []byte(hex.EncodeToString(key) + "\n")
-	if err := writeKeyAtomic(dir, cleanPath, encoded); err != nil {
+	if err := writeFileAtomic0600(cleanPath, ".mesh-key-*", encoded, ErrKeyStorage); err != nil {
 		return nil, err
 	}
 	return key, nil
@@ -150,17 +153,21 @@ func readBoundedKeyFile(path string) ([]byte, error) {
 	return raw, nil
 }
 
-func writeKeyAtomic(dir, targetPath string, content []byte) error {
+func writeFileAtomic0600(targetPath, tmpPattern string, content []byte, storageErr error) error {
 	if info, err := os.Lstat(targetPath); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return fmt.Errorf("%w: target signing key path must not be a symlink", ErrKeyStorage)
+			return fmt.Errorf("%w: target path must not be a symlink", storageErr)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("%w: unable to inspect target signing key", ErrKeyStorage)
+		return fmt.Errorf("%w: unable to inspect target path", storageErr)
 	}
-	tmp, err := os.CreateTemp(dir, ".mesh-key-*")
+	dir := filepath.Dir(targetPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("%w: unable to prepare parent directory", storageErr)
+	}
+	tmp, err := os.CreateTemp(dir, tmpPattern)
 	if err != nil {
-		return fmt.Errorf("%w: unable to create temporary signing key", ErrKeyStorage)
+		return fmt.Errorf("%w: unable to create temporary file", storageErr)
 	}
 	tmpName := tmp.Name()
 	cleanup := true
@@ -172,24 +179,34 @@ func writeKeyAtomic(dir, targetPath string, content []byte) error {
 
 	if err := tmp.Chmod(0o600); err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("%w: unable to restrict signing key permissions", ErrKeyStorage)
+		return fmt.Errorf("%w: unable to restrict file permissions", storageErr)
 	}
 	if _, err := tmp.Write(content); err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("%w: unable to write signing key", ErrKeyStorage)
+		return fmt.Errorf("%w: unable to write temporary file", storageErr)
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
-		return fmt.Errorf("%w: unable to sync signing key", ErrKeyStorage)
+		return fmt.Errorf("%w: unable to sync temporary file", storageErr)
 	}
 	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("%w: unable to close signing key", ErrKeyStorage)
+		return fmt.Errorf("%w: unable to close temporary file", storageErr)
 	}
 	if err := os.Rename(tmpName, targetPath); err != nil {
-		return fmt.Errorf("%w: unable to commit signing key", ErrKeyStorage)
+		return fmt.Errorf("%w: unable to commit file", storageErr)
 	}
+	syncDirBestEffort(dir)
 	cleanup = false
 	return nil
+}
+
+func syncDirBestEffort(dir string) {
+	df, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = df.Sync()
+	_ = df.Close()
 }
 
 // NewNodeAuth constructs a NodeAuth backed by a copy of key (at least 32 bytes).
@@ -256,6 +273,27 @@ func (a *NodeAuth) VerifyJoinSecret(candidate string) bool {
 	return subtle.ConstantTimeCompare(sum[:], a.joinSecretHash) == 1
 }
 
+// SetRevocationList attaches or clears a RevocationList enforced on every token verification.
+func (a *NodeAuth) SetRevocationList(rl *RevocationList) {
+	if a == nil {
+		return
+	}
+	a.revMu.Lock()
+	a.revocations = rl
+	a.revMu.Unlock()
+}
+
+// IsRevoked reports whether nodeID is revoked in the attached RevocationList.
+func (a *NodeAuth) IsRevoked(nodeID string) bool {
+	if a == nil {
+		return false
+	}
+	a.revMu.RLock()
+	rl := a.revocations
+	a.revMu.RUnlock()
+	return rl != nil && rl.IsRevoked(nodeID)
+}
+
 // ValidateNodeID enforces strict charset and length rules for mesh node identifiers.
 func ValidateNodeID(nodeID string) error {
 	if len(nodeID) == 0 || len(nodeID) > MaxNodeIDLen {
@@ -272,6 +310,48 @@ func ValidateNodeID(nodeID string) error {
 		}
 	}
 	return nil
+}
+
+// SanitizeNodeID normalizes hostnames and arbitrary labels (such as macbook.local or cloud FQDNs)
+// into a valid mesh node ID satisfying ValidateNodeID, or returns "" if no alphanumeric characters exist.
+func SanitizeNodeID(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(trimmed), MaxNodeIDLen))
+	prevDash := false
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		switch {
+		case isAlphaNum:
+			b.WriteByte(c)
+			prevDash = false
+		case c == '_':
+			if b.Len() > 0 {
+				b.WriteByte('_')
+				prevDash = false
+			}
+		default:
+			if b.Len() > 0 && !prevDash {
+				b.WriteByte('-')
+				prevDash = true
+			}
+		}
+	}
+	out := strings.TrimRight(b.String(), "-_")
+	if len(out) > MaxNodeIDLen {
+		out = strings.TrimRight(out[:MaxNodeIDLen], "-_")
+	}
+	if ValidateNodeID(out) != nil {
+		return ""
+	}
+	return out
 }
 
 // MintToken creates a signed cmn1.<nodeID>.<expUnix>.<hmacHex> token valid for ttl from the current UTC time.
@@ -348,6 +428,9 @@ func (a *NodeAuth) VerifyTokenDetailed(token string, now time.Time) (string, tim
 	if subtle.ConstantTimeCompare(gotMAC, wantMAC) != 1 {
 		return "", time.Time{}, ErrInvalidToken
 	}
+	if a.IsRevoked(nodeID) {
+		return "", time.Time{}, ErrNodeRevoked
+	}
 
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -419,6 +502,8 @@ func classifyAuthError(err error) apiError {
 	switch {
 	case errors.Is(err, ErrQueryTokenForbidden):
 		return apiError{Code: "MESH_QUERY_TOKEN_FORBIDDEN", Error: err.Error()}
+	case errors.Is(err, ErrNodeRevoked):
+		return apiError{Code: "MESH_NODE_REVOKED", Error: err.Error()}
 	case errors.Is(err, ErrTokenExpired):
 		return apiError{Code: "MESH_TOKEN_EXPIRED", Error: err.Error()}
 	default:

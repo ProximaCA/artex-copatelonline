@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1117,5 +1118,494 @@ func TestClientSyncRPCDomain4xxAndAuthFailureCR01(t *testing.T) {
 	}
 	if _, err := badTokClient.SyncRPC(context.Background(), SyncRequest{Op: "graph.get", Project: "p"}); err == nil || !strings.Contains(err.Error(), "MESH_AUTH_FAILED") {
 		t.Fatalf("expected MESH_AUTH_FAILED error on invalid cmn1 token, got %v", err)
+	}
+}
+
+func TestMergeCRDTJoinSemilatticeProperties(t *testing.T) {
+	stateA := CRDTState{
+		Project: "proj-alpha",
+		Tasks: map[string]CRDTTask{
+			"T-1": {ID: "T-1", Status: "claimed", OwnerAgentID: "scout-1", FenceEpoch: 2, UpdatedUnixNS: 100, NodeID: "node-a"},
+			"T-2": {ID: "T-2", Status: "todo", FenceEpoch: 1, UpdatedUnixNS: 100, NodeID: "node-a"},
+			"T-3": {ID: "T-3", Status: "claimed", OwnerAgentID: "a", FenceEpoch: 3, UpdatedUnixNS: 500, NodeID: "node-a"},
+		},
+		Findings: map[string]CRDTItem{
+			"F-1": {ID: "F-1", Kind: "bola", Summary: "invoice leak", HitCount: 2, UpdatedUnixNS: 10, NodeID: "node-a"},
+		},
+		Lessons: map[string]CRDTItem{
+			"L-1": {ID: "L-1", Kind: "auth", Summary: "use header token", HitCount: 3, UpdatedUnixNS: 10, NodeID: "node-a"},
+		},
+		GraphNodes: map[string]CRDTNode{
+			"N-1": {ID: "N-1", Label: "GET /invoices", ObservedAt: 100, EvidenceRefs: []string{"r1", "r2"}, Verified: false, Posterior: 0.65},
+		},
+		ProofRoots: map[string]string{
+			"proj-alpha": "root-seq-2",
+			"proj-beta":  "2:beta-root-old",
+		},
+		ProofSeqs: map[string]uint64{
+			"proj-alpha": 2,
+		},
+	}
+
+	stateB := CRDTState{
+		Project: "proj-alpha",
+		Tasks: map[string]CRDTTask{
+			"T-1": {ID: "T-1", Status: "done", OwnerAgentID: "scout-2", FenceEpoch: 3, UpdatedUnixNS: 90, NodeID: "node-b"},
+			"T-3": {ID: "T-3", Status: "done", OwnerAgentID: "b", FenceEpoch: 3, UpdatedUnixNS: 500, NodeID: "node-b"},
+		},
+		Findings: map[string]CRDTItem{
+			"F-1": {ID: "F-1", Kind: "bola", Summary: "invoice leak verified", HitCount: 1, UpdatedUnixNS: 20, NodeID: "node-b"},
+			"F-2": {ID: "F-2", Kind: "ssrf", Summary: "webhook ssrf", HitCount: 1, UpdatedUnixNS: 15, NodeID: "node-b"},
+		},
+		Lessons: map[string]CRDTItem{
+			"L-1": {ID: "L-1", Kind: "auth", Summary: "use header token", HitCount: 7, UpdatedUnixNS: 5, NodeID: "node-b"},
+		},
+		GraphNodes: map[string]CRDTNode{
+			"N-1": {ID: "N-1", Label: "", ObservedAt: 200, EvidenceRefs: []string{"r3", "r1"}, Verified: true, Posterior: 0.92},
+			"N-2": {ID: "N-2", Label: "POST /payouts", ObservedAt: 150, EvidenceRefs: []string{"r4"}, Verified: true, Posterior: 0.95},
+		},
+		ProofRoots: map[string]string{
+			"proj-alpha": "root-seq-5",
+			"proj-beta":  "10:beta-root-new",
+		},
+		ProofSeqs: map[string]uint64{
+			"proj-alpha": 5,
+		},
+	}
+
+	stateC := CRDTState{
+		Project: "proj-alpha",
+		Tasks: map[string]CRDTTask{
+			"T-2": {ID: "T-2", Status: "done", OwnerAgentID: "guard-3", FenceEpoch: 1, UpdatedUnixNS: 250, NodeID: "node-c"},
+			"T-4": {ID: "T-4", Status: "todo", FenceEpoch: 1, UpdatedUnixNS: 1, NodeID: "node-c"},
+		},
+		Lessons: map[string]CRDTItem{
+			"L-1": {ID: "L-1", Kind: "auth", Summary: "never query token", HitCount: 5, UpdatedUnixNS: 30, NodeID: "node-c"},
+			"L-2": {ID: "L-2", Kind: "mesh", Summary: "sanitize node id", HitCount: 1, UpdatedUnixNS: 40, NodeID: "node-c"},
+		},
+		GraphNodes: map[string]CRDTNode{
+			"N-1": {ID: "N-1", Label: "GET /invoices/{id}", ObservedAt: 150, EvidenceRefs: []string{"r2", "r5"}, Verified: false, Posterior: 0.80},
+		},
+		ProofRoots: map[string]string{
+			"proj-alpha": "root-seq-4",
+			"proj-gamma": "1:gamma-root",
+		},
+		ProofSeqs: map[string]uint64{
+			"proj-alpha": 4,
+		},
+	}
+
+	// Idempotence: Merge(A, A) == A and changed == false.
+	aa, changedAA := MergeCRDT(stateA, stateA)
+	if changedAA {
+		t.Fatalf("expected Merge(A, A) changed=false, got true")
+	}
+	if !reflect.DeepEqual(aa, stateA) {
+		t.Fatalf("idempotence violated: Merge(A, A)=%+v want %+v", aa, stateA)
+	}
+
+	// Commutativity: Merge(A, B) == Merge(B, A).
+	ab, changedAB := MergeCRDT(stateA, stateB)
+	ba, _ := MergeCRDT(stateB, stateA)
+	if !changedAB {
+		t.Fatalf("expected Merge(A, B) changed=true")
+	}
+	if !reflect.DeepEqual(ab, ba) {
+		t.Fatalf("commutativity violated:\nAB=%+v\nBA=%+v", ab, ba)
+	}
+
+	// Associativity: Merge(Merge(A, B), C) == Merge(A, Merge(B, C)).
+	abC, _ := MergeCRDT(ab, stateC)
+	bc, _ := MergeCRDT(stateB, stateC)
+	aBC, _ := MergeCRDT(stateA, bc)
+	if !reflect.DeepEqual(abC, aBC) {
+		t.Fatalf("associativity violated:\n(AB)C=%+v\nA(BC)=%+v", abC, aBC)
+	}
+
+	// Verify semantic invariants on merged state (AB)C.
+	if abC.Tasks["T-1"].FenceEpoch != 3 || abC.Tasks["T-1"].Status != "done" {
+		t.Fatalf("expected T-1 higher FenceEpoch to win, got %+v", abC.Tasks["T-1"])
+	}
+	if abC.Tasks["T-3"].NodeID != "node-b" {
+		t.Fatalf("expected T-3 NodeID tie-break node-b > node-a, got %+v", abC.Tasks["T-3"])
+	}
+	if abC.Lessons["L-1"].HitCount != 7 {
+		t.Fatalf("expected L-1 max HitCount=7, got %+v", abC.Lessons["L-1"])
+	}
+	if abC.GraphNodes["N-1"].ObservedAt != 200 || !abC.GraphNodes["N-1"].Verified || abC.GraphNodes["N-1"].Posterior != 0.92 {
+		t.Fatalf("unexpected merged N-1: %+v", abC.GraphNodes["N-1"])
+	}
+	wantRefs := []string{"r1", "r2", "r3", "r5"}
+	if !reflect.DeepEqual(abC.GraphNodes["N-1"].EvidenceRefs, wantRefs) {
+		t.Fatalf("expected sorted union EvidenceRefs=%v, got %v", wantRefs, abC.GraphNodes["N-1"].EvidenceRefs)
+	}
+	if abC.ProofRoots["proj-alpha"] != "root-seq-5" || abC.ProofSeqs["proj-alpha"] != 5 {
+		t.Fatalf("expected proj-alpha seq 5 root to win, got root=%q seq=%d", abC.ProofRoots["proj-alpha"], abC.ProofSeqs["proj-alpha"])
+	}
+	if abC.ProofRoots["proj-beta"] != "10:beta-root-new" {
+		t.Fatalf("expected numeric prefix seq 10 > 2, got %q", abC.ProofRoots["proj-beta"])
+	}
+
+	// Re-merging converged state is a no-op (changed == false).
+	again, changedAgain := MergeCRDT(abC, stateA)
+	if changedAgain || !reflect.DeepEqual(again, abC) {
+		t.Fatalf("expected converged re-merge to be idempotent no-op, changed=%v", changedAgain)
+	}
+
+	// Inputs must remain unmutated.
+	if len(stateA.Tasks) != 3 || stateA.Tasks["T-1"].FenceEpoch != 2 || len(stateA.GraphNodes["N-1"].EvidenceRefs) != 2 {
+		t.Fatalf("MergeCRDT mutated stateA: %+v", stateA)
+	}
+}
+
+func TestClientMergeCRDTRPCRoundtrip(t *testing.T) {
+	key, err := LoadOrCreateKey(filepath.Join(t.TempDir(), "crdt.key"))
+	if err != nil {
+		t.Fatalf("key: %v", err)
+	}
+	auth, err := NewNodeAuth(key)
+	if err != nil {
+		t.Fatalf("auth: %v", err)
+	}
+
+	var stateMu sync.Mutex
+	coordState := CRDTState{
+		Project: "demo",
+		Tasks: map[string]CRDTTask{
+			"T-1": {ID: "T-1", Status: "claimed", FenceEpoch: 1, UpdatedUnixNS: 10, NodeID: "coord"},
+		},
+	}
+
+	coord := NewCoordinator(CoordinatorConfig{
+		Auth:       auth,
+		JoinSecret: "crdt-secret",
+		Broker:     NewBroker(BrokerConfig{DisableKeepalive: true}),
+		OnCRDTMerge: func(_ context.Context, req SyncRequest) (SyncResponse, error) {
+			var incoming CRDTState
+			if err := json.Unmarshal(req.Payload, &incoming); err != nil {
+				return SyncResponse{OK: false, Code: "MESH_INVALID_JSON", Error: err.Error(), HTTPStatus: http.StatusBadRequest}, nil
+			}
+			stateMu.Lock()
+			merged, changed := MergeCRDT(coordState, incoming)
+			coordState = merged
+			stateMu.Unlock()
+			raw, _ := json.Marshal(CRDTMergeResponse{State: merged, Changed: changed})
+			return SyncResponse{OK: true, Data: raw}, nil
+		},
+	})
+	baseURL, cleanup := startTestServer(t, coord.Handler(), false, 5*time.Second)
+	defer cleanup()
+	defer coord.Close()
+
+	cl, err := NewClient(ClientConfig{
+		CoordinatorURL: baseURL,
+		JoinSecret:     "crdt-secret",
+		NodeID:         "worker-crdt",
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if _, err := cl.Join(context.Background()); err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+
+	delta := CRDTState{
+		Project: "demo",
+		Tasks: map[string]CRDTTask{
+			"T-1": {ID: "T-1", Status: "done", FenceEpoch: 2, UpdatedUnixNS: 50, NodeID: "worker-crdt"},
+		},
+		Findings: map[string]CRDTItem{
+			"F-9": {ID: "F-9", Kind: "idor", Summary: "confirmed", HitCount: 1, UpdatedUnixNS: 50, NodeID: "worker-crdt"},
+		},
+	}
+
+	resp1, err := cl.MergeCRDT(context.Background(), delta)
+	if err != nil {
+		t.Fatalf("MergeCRDT #1: %v", err)
+	}
+	if !resp1.Changed || resp1.State.Tasks["T-1"].Status != "done" || resp1.State.Findings["F-9"].Summary != "confirmed" {
+		t.Fatalf("unexpected MergeCRDT #1 response: %+v", resp1)
+	}
+
+	resp2, err := cl.MergeCRDT(context.Background(), delta)
+	if err != nil {
+		t.Fatalf("MergeCRDT #2: %v", err)
+	}
+	if resp2.Changed {
+		t.Fatalf("expected idempotent repeat MergeCRDT changed=false, got true")
+	}
+}
+
+func TestRevocationPersistenceAndFailClosed401(t *testing.T) {
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "mesh.key")
+	revPath := filepath.Join(dir, DefaultRevocationFileName)
+	clk := newFakeClock(time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC))
+
+	key, err := LoadOrCreateKey(keyPath)
+	if err != nil {
+		t.Fatalf("key: %v", err)
+	}
+	auth, err := NewNodeAuth(key)
+	if err != nil {
+		t.Fatalf("auth: %v", err)
+	}
+	auth.nowFn = clk.Now
+
+	coord := NewCoordinator(CoordinatorConfig{
+		Auth:           auth,
+		JoinSecret:     "revoke-admin-secret",
+		Broker:         NewBroker(BrokerConfig{DisableKeepalive: true, Now: clk.Now}),
+		Now:            clk.Now,
+		RevocationFile: revPath,
+		OnSyncTask: func(_ context.Context, _ SyncRequest) (SyncResponse, error) {
+			return SyncResponse{OK: true}, nil
+		},
+		OnWitnessSign: func(_ context.Context, nodeID string, payload json.RawMessage) (json.RawMessage, error) {
+			return json.RawMessage(`{"witness":"ok","node":"` + nodeID + `"}`), nil
+		},
+	})
+	baseURL, cleanup := startTestServer(t, coord.Handler(), false, 5*time.Second)
+	defer cleanup()
+	defer coord.Close()
+
+	badWorker, err := NewClient(ClientConfig{
+		CoordinatorURL: baseURL,
+		JoinSecret:     "revoke-admin-secret",
+		NodeID:         "worker-bad",
+	})
+	if err != nil {
+		t.Fatalf("NewClient bad: %v", err)
+	}
+	goodWorker, err := NewClient(ClientConfig{
+		CoordinatorURL: baseURL,
+		JoinSecret:     "revoke-admin-secret",
+		NodeID:         "worker-good",
+	})
+	if err != nil {
+		t.Fatalf("NewClient good: %v", err)
+	}
+	if _, err := badWorker.Join(context.Background()); err != nil {
+		t.Fatalf("badWorker Join: %v", err)
+	}
+	if _, err := goodWorker.Join(context.Background()); err != nil {
+		t.Fatalf("goodWorker Join: %v", err)
+	}
+
+	// Non-admin worker token MUST NOT be permitted to call POST /api/v1/mesh/revoke.
+	reqUnauthorized, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, baseURL+"/api/v1/mesh/revoke", strings.NewReader(`{"node_id":"worker-good"}`))
+	reqUnauthorized.Header.Set("Authorization", "Bearer "+badWorker.NodeToken())
+	respUnauth, err := http.DefaultClient.Do(reqUnauthorized)
+	if err != nil {
+		t.Fatalf("unauthorized revoke request: %v", err)
+	}
+	_ = respUnauth.Body.Close()
+	if respUnauth.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when worker token calls /revoke, got %d", respUnauth.StatusCode)
+	}
+
+	// Admin revokes worker-bad via Client.RevokeNode.
+	adminClient, err := NewClient(ClientConfig{
+		CoordinatorURL: baseURL,
+		JoinSecret:     "revoke-admin-secret",
+	})
+	if err != nil {
+		t.Fatalf("adminClient: %v", err)
+	}
+	revResp, err := adminClient.RevokeNode(context.Background(), "worker-bad", "compromised laptop")
+	if err != nil {
+		t.Fatalf("RevokeNode: %v", err)
+	}
+	if !revResp.Revoked || revResp.Entry.NodeID != "worker-bad" || revResp.Entry.Reason != "compromised laptop" {
+		t.Fatalf("unexpected RevokeResponse: %+v", revResp)
+	}
+
+	// Verify 0600 permissions on revoked_nodes.json.
+	info, err := os.Stat(revPath)
+	if err != nil {
+		t.Fatalf("stat revoked_nodes.json: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 perms on revoked_nodes.json, got %o", info.Mode().Perm())
+	}
+
+	// VerifyToken directly returns ErrNodeRevoked.
+	if _, err := auth.VerifyToken(badWorker.NodeToken(), clk.Now()); !errors.Is(err, ErrNodeRevoked) {
+		t.Fatalf("expected ErrNodeRevoked from VerifyToken, got %v", err)
+	}
+
+	// Every mesh endpoint rejects active token / rejoin of worker-bad with 401 MESH_NODE_REVOKED.
+	if _, err := badWorker.Heartbeat(context.Background(), 1); err == nil || !strings.Contains(err.Error(), "401 MESH_NODE_REVOKED") {
+		t.Fatalf("expected 401 MESH_NODE_REVOKED on Heartbeat, got %v", err)
+	}
+	if _, err := badWorker.SyncRPC(context.Background(), SyncRequest{Op: "task.sync"}); err == nil || !strings.Contains(err.Error(), "401 MESH_NODE_REVOKED") {
+		t.Fatalf("expected 401 MESH_NODE_REVOKED on SyncRPC, got %v", err)
+	}
+	if _, err := badWorker.Join(context.Background()); err == nil || !strings.Contains(err.Error(), "401 MESH_NODE_REVOKED") {
+		t.Fatalf("expected 401 MESH_NODE_REVOKED on Join, got %v", err)
+	}
+	if _, err := badWorker.RequestWitnessSign(context.Background(), json.RawMessage(`{"receipt":"abc"}`)); err == nil || !strings.Contains(err.Error(), "401 MESH_NODE_REVOKED") {
+		t.Fatalf("expected 401 MESH_NODE_REVOKED on Witness, got %v", err)
+	}
+
+	// Check GET /api/v1/mesh/events and GET /api/v1/mesh/status directly for 401 MESH_NODE_REVOKED JSON body.
+	for _, endpoint := range []string{"/api/v1/mesh/events", "/api/v1/mesh/status"} {
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, baseURL+endpoint, nil)
+		req.Header.Set("Authorization", "Bearer "+badWorker.NodeToken())
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("GET %s: %v", endpoint, err)
+		}
+		var ae apiError
+		_ = json.NewDecoder(resp.Body).Decode(&ae)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized || ae.Code != "MESH_NODE_REVOKED" {
+			t.Fatalf("GET %s: expected 401 MESH_NODE_REVOKED, got %d %+v", endpoint, resp.StatusCode, ae)
+		}
+	}
+
+	// Sibling worker-good remains fully operational.
+	if _, err := goodWorker.Heartbeat(context.Background(), 2); err != nil {
+		t.Fatalf("goodWorker Heartbeat failed after sibling revoke: %v", err)
+	}
+
+	// Reload from disk into a fresh RevocationList and Coordinator and verify persistence.
+	reloaded, err := NewRevocationList(revPath)
+	if err != nil {
+		t.Fatalf("reload RevocationList: %v", err)
+	}
+	if !reloaded.IsRevoked("worker-bad") || reloaded.IsRevoked("worker-good") {
+		t.Fatalf("reloaded revocation state mismatch: entries=%+v", reloaded.Entries())
+	}
+
+	// Symlink at revoked_nodes.json MUST fail closed.
+	symPath := filepath.Join(dir, "symlink_revoked.json")
+	if err := os.Symlink(revPath, symPath); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if _, err := NewRevocationList(symPath); !errors.Is(err, ErrRevocationStorage) {
+		t.Fatalf("expected ErrRevocationStorage for symlink revocation file, got %v", err)
+	}
+}
+
+func TestWitnessCoSignRoundtripAndFailClosed(t *testing.T) {
+	key, err := LoadOrCreateKey(filepath.Join(t.TempDir(), "witness.key"))
+	if err != nil {
+		t.Fatalf("key: %v", err)
+	}
+	auth, err := NewNodeAuth(key)
+	if err != nil {
+		t.Fatalf("auth: %v", err)
+	}
+
+	// 1. Coordinator without OnWitnessSign fails closed with 501 MESH_WITNESS_UNCONFIGURED.
+	unconfigured := NewCoordinator(CoordinatorConfig{
+		Auth:       auth,
+		JoinSecret: "witness-secret",
+		Broker:     NewBroker(BrokerConfig{DisableKeepalive: true}),
+	})
+	urlUnconf, cleanUnconf := startTestServer(t, unconfigured.Handler(), false, 5*time.Second)
+	defer cleanUnconf()
+	defer unconfigured.Close()
+
+	clUnconf, err := NewClient(ClientConfig{
+		CoordinatorURL: urlUnconf,
+		JoinSecret:     "witness-secret",
+		NodeID:         "worker-w0",
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if _, err := clUnconf.Join(context.Background()); err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+	if _, err := clUnconf.RequestWitnessSign(context.Background(), json.RawMessage(`{"receipt_hash":"abc"}`)); err == nil || !strings.Contains(err.Error(), "501 MESH_WITNESS_UNCONFIGURED") {
+		t.Fatalf("expected 501 MESH_WITNESS_UNCONFIGURED, got %v", err)
+	}
+
+	// 2. Coordinator with OnWitnessSign signs payload and pins authenticated nodeID.
+	var gotNodeID string
+	coord := NewCoordinator(CoordinatorConfig{
+		Auth:       auth,
+		JoinSecret: "witness-secret",
+		Broker:     NewBroker(BrokerConfig{DisableKeepalive: true}),
+		OnWitnessSign: func(_ context.Context, nodeID string, payload json.RawMessage) (json.RawMessage, error) {
+			gotNodeID = nodeID
+			var m map[string]string
+			if err := json.Unmarshal(payload, &m); err != nil {
+				return nil, err
+			}
+			return json.Marshal(map[string]string{
+				"witness_id":   "coord-primary",
+				"node_id":      nodeID,
+				"receipt_hash": m["receipt_hash"],
+				"sig":          "ed25519-test-sig",
+			})
+		},
+	})
+	baseURL, cleanup := startTestServer(t, coord.Handler(), false, 5*time.Second)
+	defer cleanup()
+	defer coord.Close()
+
+	cl, err := NewClient(ClientConfig{
+		CoordinatorURL: baseURL,
+		JoinSecret:     "witness-secret",
+		NodeID:         "worker-w1",
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if _, err := cl.Join(context.Background()); err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+
+	sigRaw, err := cl.RequestWitnessSign(context.Background(), json.RawMessage(`{"receipt_hash":"deadbeef"}`))
+	if err != nil {
+		t.Fatalf("RequestWitnessSign: %v", err)
+	}
+	if gotNodeID != "worker-w1" {
+		t.Fatalf("expected pinned nodeID worker-w1, got %q", gotNodeID)
+	}
+	var att map[string]string
+	if err := json.Unmarshal(sigRaw, &att); err != nil {
+		t.Fatalf("unmarshal witness attestation: %v", err)
+	}
+	if att["witness_id"] != "coord-primary" || att["receipt_hash"] != "deadbeef" || att["sig"] != "ed25519-test-sig" {
+		t.Fatalf("unexpected witness attestation: %+v", att)
+	}
+
+	// Invalid JSON payload is rejected before calling server.
+	if _, err := cl.RequestWitnessSign(context.Background(), json.RawMessage(`{not-json`)); err == nil {
+		t.Fatalf("expected error on invalid JSON witness payload")
+	}
+}
+
+func TestSanitizeNodeID(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{in: "macbook.local", want: "macbook-local"},
+		{in: "MacBook-Pro.local", want: "macbook-pro-local"},
+		{in: "ip-10-0-1-42.ec2.internal", want: "ip-10-0-1-42-ec2-internal"},
+		{in: "worker_01", want: "worker_01"},
+		{in: "  ---___bad..host//name!!  ", want: "bad-host-name"},
+		{in: "...", want: ""},
+		{in: "---", want: ""},
+		{in: "   ", want: ""},
+		{in: "", want: ""},
+		{in: strings.Repeat("a", 80) + ".local", want: strings.Repeat("a", MaxNodeIDLen)},
+		{in: strings.Repeat("a", 63) + ".local", want: strings.Repeat("a", 63)},
+	}
+	for _, tc := range cases {
+		got := SanitizeNodeID(tc.in)
+		if got != tc.want {
+			t.Fatalf("SanitizeNodeID(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		if got != "" {
+			if err := ValidateNodeID(got); err != nil {
+				t.Fatalf("SanitizeNodeID(%q) = %q failed ValidateNodeID: %v", tc.in, got, err)
+			}
+		}
 	}
 }

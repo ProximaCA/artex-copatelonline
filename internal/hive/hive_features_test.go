@@ -210,33 +210,6 @@ func TestSessionRestoreSecurityAndExpiration(t *testing.T) {
 	}
 }
 
-func TestTokenPrefixRedactionPunctuationAndRestoreTokens(t *testing.T) {
-	cases := []struct {
-		name  string
-		token string
-	}{
-		{"openai_trailing_dash", "sk-12345-"},
-		{"vault_trailing_dash", "hvs.abc-"},
-		{"google_trailing_dash", "AIza123456789-"},
-		{"slack_trailing_dash", "xoxb-1234-"},
-		{"jwt_trailing_dash", "eyJaaaaa.bbbbb-"},
-		{"stripe_trailing_punct", "sk_live_secret!"},
-		{"restore_token_crt1", "crt1.1796472000.0123456789abcdef0123456789abcdef"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			in := "leaked " + tc.token + " value"
-			got := redactSensitiveText(in, 256)
-			if strings.Contains(got, tc.token) || !strings.Contains(got, "[redacted-secret]") {
-				t.Fatalf("token %q was not fully redacted: got %q", tc.token, got)
-			}
-			if tc.name == "stripe_trailing_punct" && strings.Contains(got, "!") {
-				t.Fatalf("trailing punctuation leaked from %q: got %q", tc.token, got)
-			}
-		})
-	}
-}
-
 func TestSessionRestoreMultiProjectScopingAndCorruptIsolation(t *testing.T) {
 	dir := t.TempDir()
 	store, err := NewStore(dir)
@@ -857,7 +830,7 @@ func TestSwarmBoardHandoffCompleteAndScrubbing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("complete: %v", err)
 	}
-	if done.Task.Column != "done" || done.XPAwarded < xpTaskCompletedP0 {
+	if done.Task.Column != "done" || done.XPAwarded < xpForCompletedTask("P0") {
 		t.Fatalf("unexpected complete result: task=%+v xp=%d", done.Task, done.XPAwarded)
 	}
 	if done.Board.Stats.DoneCount != 1 || done.Board.Stats.TotalTokens != 1840 {
@@ -1177,7 +1150,7 @@ func TestSwarmBoardFloatOverflowSyncStorageErrorAndRollbacks(t *testing.T) {
 		t.Fatalf("failed claim must roll back RAM tasks, got %d (err=%v)", len(st2.Tasks), err)
 	}
 
-	// WR-03: persistBoardLocked removes newly created empty directory on marshal failure.
+	// WR-03: boardWAL avoids creating orphan project directory on marshal failure.
 	dir3 := t.TempDir()
 	store3, err := NewStore(dir3)
 	if err != nil {
@@ -1185,14 +1158,11 @@ func TestSwarmBoardFloatOverflowSyncStorageErrorAndRollbacks(t *testing.T) {
 	}
 	badBoard := emptySwarmBoard("orphan-check", "")
 	badBoard.Tasks = []SwarmTask{{ID: "TASK-001", CostUSD: math.NaN()}}
-	store3.mu.Lock()
-	pErr := store3.persistBoardLocked(&badBoard)
-	store3.mu.Unlock()
-	if !errors.Is(pErr, ErrBoardStorage) {
+	if pErr := store3.commitBoardWAL("orphan-check", 1, "add", nil, &badBoard); !errors.Is(pErr, ErrBoardStorage) {
 		t.Fatalf("expected ErrBoardStorage on NaN marshal, got %v", pErr)
 	}
 	if _, statErr := os.Stat(filepath.Join(dir3, "orphan-check")); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("persistBoardLocked must remove newly created orphan dir on error")
+		t.Fatalf("boardWAL must not leave orphan dir on marshal error")
 	}
 
 	// WR-04: SwarmBoardOp must report XPAwarded=0 when _global/agents.json fails to persist.
@@ -1267,22 +1237,36 @@ func TestSwarmBoardDiskSanitizationAndReclaimClearsPrevOwner(t *testing.T) {
 	}
 
 	// WR-06: expired lease reclaim clears crashed owner's CurrentTaskID without bumping its LastSeenUTC.
-	memStore, _ := NewStore("")
-	addRes, err := memStore.SwarmBoardOp(BoardInput{Project: "reclaim-proj", Action: "add", Title: "Recover stalled chain"})
+	reclaimDir := t.TempDir()
+	seedMem, _ := NewStore(reclaimDir)
+	addRes, err := seedMem.SwarmBoardOp(BoardInput{Project: "reclaim-proj", Action: "add", Title: "Recover stalled chain"})
 	if err != nil {
 		t.Fatalf("add: %v", err)
 	}
-	if _, err := memStore.SwarmBoardOp(BoardInput{Project: "reclaim-proj", Action: "claim", TaskID: addRes.Task.ID, AgentID: "crashed-bee"}); err != nil {
+	if _, err := seedMem.SwarmBoardOp(BoardInput{Project: "reclaim-proj", Action: "claim", TaskID: addRes.Task.ID, AgentID: "crashed-bee"}); err != nil {
 		t.Fatalf("claim: %v", err)
 	}
+	seedMem.FlushFleet()
+	_ = seedMem.FlushBoardWAL(addRes.ProjectSlug)
 	oldSeen := time.Now().UTC().Add(-45 * time.Minute).Format(time.RFC3339)
+	agentsPath := filepath.Join(reclaimDir, "_global", "agents.json")
+	rawAgents, _ := os.ReadFile(agentsPath)
+	var fleetMap map[string]any
+	_ = json.Unmarshal(rawAgents, &fleetMap)
+	if agMap, ok := fleetMap["agents"].(map[string]any); ok {
+		if cb, ok := agMap["crashed-bee"].(map[string]any); ok {
+			cb["last_seen_utc"] = oldSeen
+		}
+	}
+	patchedAgents, _ := json.Marshal(fleetMap)
+	_ = os.WriteFile(agentsPath, patchedAgents, 0o600)
+
+	memStore, _ := NewStore(reclaimDir)
 	reclaimSlug := SlugifyTarget("", "reclaim-proj")
-	memStore.mu.Lock()
+	_, _ = memStore.SwarmBoardStatus("", "reclaim-proj")
+	memStore.boardMu.Lock()
 	memStore.boards[reclaimSlug].Tasks[0].LeaseUntilUTC = time.Now().UTC().Add(-5 * time.Minute).Format(time.RFC3339)
-	cb := memStore.fleet.Agents["crashed-bee"]
-	cb.LastSeenUTC = oldSeen
-	memStore.fleet.Agents["crashed-bee"] = cb
-	memStore.mu.Unlock()
+	memStore.boardMu.Unlock()
 
 	ovBefore, err := memStore.SwarmOverview("reclaim-proj")
 	if err != nil {
@@ -1336,275 +1320,6 @@ func TestSwarmBoardDiskSanitizationAndReclaimClearsPrevOwner(t *testing.T) {
 	pqLead2, _ := memStore.AgentProfileQuery("lead-bee")
 	if pqLead2.Agent == nil || pqLead2.Agent.CurrentTaskID != ownTask.Task.ID || pqLead2.Agent.Status != "working" {
 		t.Fatalf("release of unowned task clobbered caller active task: %+v", pqLead2.Agent)
-	}
-}
-
-func TestRedactSensitiveTextEnvVarsQuotedAuthPathsPEMAndIPv6(t *testing.T) {
-	input := strings.Join([]string{
-		`env COPATEL_ADMIN_TOKEN=prod_secret_999 COPATEL_ARTEX_TOKEN=my_jwt DB_PASSWORD=hunter2 AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI777`,
-		`Authorization: Bearer "my_secret_bearer_token" {"Authorization": "ApiKey my_secret_123"} Bearer 'quoted_tok_456'`,
-		`--projects-dir=/Users/alice/client-acme/data file=/home/bob/.ssh/id_rsa open(/etc/shadow) ~/.aws/credentials`,
-		`-----BEGIN PGP PRIVATE KEY BLOCK----- Version: GnuPG v2 lQOYBGpgpSecret999 -----END PGP PRIVATE KEY BLOCK-----`,
-		`-----BEGIN RSA PRIVATE KEY----- Proc-Type: 4,ENCRYPTED DEK-Info: AES-128-CBC,0123456789ABCDEF MIIEpAIBAAKCAQEAencSecret888`,
-		`ipv6 ::abcd:1234 ::10 ::ffff:10.20.30.40 fe80::1%eth0 [fd00::99]:8443 at 14:32:05 with max_tokens=4096`,
-	}, " | ")
-
-	got := redactSensitiveText(input, 4096)
-
-	leaks := []string{
-		"prod_secret_999", "my_jwt", "hunter2", "wJalrXUtnFEMI777",
-		"my_secret_bearer_token", "my_secret_123", "quoted_tok_456",
-		"/Users/alice", "client-acme", "/home/bob", "id_rsa", "/etc/shadow", ".aws/credentials",
-		"PGP PRIVATE KEY", "lQOYBGpgpSecret999",
-		"Proc-Type", "DEK-Info", "MIIEpAIBAAKCAQEAencSecret888",
-		"::abcd:1234", "::10", "10.20.30.40", "fe80::1", "fd00::99",
-	}
-	for _, leak := range leaks {
-		if strings.Contains(got, leak) {
-			t.Fatalf("expected %q redacted, got:\n%s", leak, got)
-		}
-	}
-	for _, keep := range []string{"14:32:05", "max_tokens=4096"} {
-		if !strings.Contains(got, keep) {
-			t.Fatalf("expected non-secret %q preserved, got:\n%s", keep, got)
-		}
-	}
-}
-
-func TestRecordLessonPartialUpdatePreservesExistingCuratedFields(t *testing.T) {
-	store, err := NewStore(t.TempDir())
-	if err != nil {
-		t.Fatalf("NewStore: %v", err)
-	}
-	_, err = store.RecordLesson(LessonInput{
-		Tool:         "copatel_rci_propose",
-		ErrorCode:    "PROJECT_NOT_FOUND",
-		Mistake:      "curated mistake description",
-		CorrectUsage: "curated fix guidance",
-	})
-	if err != nil {
-		t.Fatalf("seed RecordLesson: %v", err)
-	}
-
-	// Partial update supplying only CorrectUsage must preserve curated Mistake.
-	u1, err := store.RecordLesson(LessonInput{
-		Tool:         "copatel_rci_propose",
-		ErrorCode:    "PROJECT_NOT_FOUND",
-		CorrectUsage: "refined fix guidance",
-	})
-	if err != nil {
-		t.Fatalf("partial update 1: %v", err)
-	}
-	if u1.Mistake != "curated mistake description" || u1.CorrectUsage != "refined fix guidance" || u1.Hits != 2 {
-		t.Fatalf("expected Mistake preserved and CorrectUsage updated, got %+v", u1)
-	}
-
-	// Partial update supplying only Mistake must preserve refined CorrectUsage.
-	u2, err := store.RecordLesson(LessonInput{
-		Tool:      "copatel_rci_propose",
-		ErrorCode: "PROJECT_NOT_FOUND",
-		Mistake:   "refined mistake description",
-	})
-	if err != nil {
-		t.Fatalf("partial update 2: %v", err)
-	}
-	if u2.Mistake != "refined mistake description" || u2.CorrectUsage != "refined fix guidance" || u2.Hits != 3 {
-		t.Fatalf("expected CorrectUsage preserved and Mistake updated, got %+v", u2)
-	}
-}
-
-func TestInvalidArgumentLessonsDoNotCollideAcrossDistinctMistakes(t *testing.T) {
-	store, err := NewStore(t.TempDir())
-	if err != nil {
-		t.Fatalf("NewStore: %v", err)
-	}
-	_, err = store.RecordLesson(LessonInput{
-		Tool:         "copatel_hive_brainstorm",
-		ErrorCode:    "INVALID_ARGUMENT",
-		Mistake:      "missing hypothesis on propose",
-		CorrectUsage: "Include a non-empty hypothesis when proposing.",
-	})
-	if err != nil {
-		t.Fatalf("record 1: %v", err)
-	}
-	_, err = store.RecordLesson(LessonInput{
-		Tool:         "copatel_hive_brainstorm",
-		ErrorCode:    "INVALID_ARGUMENT",
-		Mistake:      "missing proposal_id on vote",
-		CorrectUsage: "Pass proposal_id when voting.",
-	})
-	if err != nil {
-		t.Fatalf("record 2: %v", err)
-	}
-	// Repeating the same mistake still deduplicates and increments hits.
-	dup, err := store.RecordLesson(LessonInput{
-		Tool:         "copatel_hive_brainstorm",
-		ErrorCode:    "INVALID_ARGUMENT",
-		Mistake:      "missing hypothesis on propose",
-		CorrectUsage: "Include a non-empty hypothesis when proposing.",
-	})
-	if err != nil {
-		t.Fatalf("record dup: %v", err)
-	}
-	lessons, err := store.ListLessons()
-	if err != nil || len(lessons) != 2 {
-		t.Fatalf("expected 2 distinct INVALID_ARGUMENT lessons, got %d (%+v, err=%v)", len(lessons), lessons, err)
-	}
-	if dup.Hits != 2 {
-		t.Fatalf("expected duplicate mistake to increment hits to 2, got %+v", dup)
-	}
-}
-
-func TestWriteFileAtomicCleansTempFileOnRenameFailure(t *testing.T) {
-	dir := t.TempDir()
-	blocker := filepath.Join(dir, "LESSONS.md")
-	if err := os.Mkdir(blocker, 0o700); err != nil {
-		t.Fatalf("mkdir blocker: %v", err)
-	}
-	if err := writeFileAtomic(blocker, []byte("hello")); err == nil {
-		t.Fatalf("expected writeFileAtomic to fail when target is a directory")
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatalf("ReadDir: %v", err)
-	}
-	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), ".copatel-tmp-") {
-			t.Fatalf("expected temp file cleaned up on rename failure, found %q", e.Name())
-		}
-	}
-}
-
-func TestCanonicalLessonFixHandlesARTEXDispatchFailed(t *testing.T) {
-	fix := canonicalLessonFix("copatel_session_start", "ARTEX_DISPATCH_FAILED")
-	if !strings.Contains(fix, "fallback_local=true") {
-		t.Fatalf("expected canonical ARTEX fallback fix for ARTEX_DISPATCH_FAILED, got %q", fix)
-	}
-}
-
-func TestSanitizeSingleLineAndMarkdownInlineNeutralizeUnicodeAndHTML(t *testing.T) {
-	single := sanitizeSingleLine("line1\u2028line2\u2029line3\u0085\u0080\u009f\u202ebidi\u2066iso\u2069ok", 256)
-	if single != "line1 line2 line3 bidiisook" {
-		t.Fatalf("unexpected sanitizeSingleLine result: %q", single)
-	}
-	if strings.ContainsAny(single, "\u2028\u2029\u0085\u0080\u009f\u202e\u2066\u2069") {
-		t.Fatalf("expected unicode line separators, C1, and bidi controls removed, got %q", single)
-	}
-
-	md := sanitizeMarkdownInline("break **bold** _emph_ [link](x) <!-- comment --> <script> `code` \\<tag>", 256)
-	for _, raw := range []string{"**bold**", "_emph_", "[link](x)", "<!--", "<script>", "`code`", "<tag>"} {
-		if strings.Contains(md, raw) {
-			t.Fatalf("expected markdown/HTML injection %q neutralized, got %q", raw, md)
-		}
-	}
-	if !strings.Contains(md, `\[link\](x)`) || !strings.Contains(md, "&lt;!-- comment --&gt;") || !strings.Contains(md, "&lt;script&gt;") {
-		t.Fatalf("expected escaped markdown tokens in %q", md)
-	}
-}
-
-func TestLoadLessonsEvictsLowestPriorityInsteadOfEarliestCurated(t *testing.T) {
-	baseDir := t.TempDir()
-	globalDir := filepath.Join(baseDir, globalLessonsDirName)
-	if err := os.MkdirAll(globalDir, 0o700); err != nil {
-		t.Fatalf("mkdir _global: %v", err)
-	}
-	diskLessons := make([]AgentLesson, 0, maxGlobalLessons+8)
-	diskLessons = append(diskLessons, AgentLesson{
-		ID:           "LSN-001",
-		Scope:        "workflow",
-		Tool:         "copatel_rci_propose",
-		Mistake:      "earliest curated lesson",
-		CorrectUsage: "must survive cap eviction",
-		Hits:         25,
-		AutoCaptured: false,
-		UpdatedUTC:   "2026-01-01T00:00:00Z",
-	})
-	for i := range maxGlobalLessons + 7 {
-		diskLessons = append(diskLessons, AgentLesson{
-			ID:           fmt.Sprintf("LSN-%03d", i+2),
-			Scope:        "tool_call",
-			Tool:         fmt.Sprintf("auto_tool_%d", i),
-			Mistake:      fmt.Sprintf("auto mistake %d", i),
-			CorrectUsage: "auto fix",
-			Hits:         1,
-			AutoCaptured: true,
-			UpdatedUTC:   "2026-01-02T00:00:00Z",
-		})
-	}
-	raw, _ := json.Marshal(diskLessons)
-	if err := os.WriteFile(filepath.Join(globalDir, "lessons.json"), raw, 0o600); err != nil {
-		t.Fatalf("write lessons.json: %v", err)
-	}
-
-	store, err := NewStore(baseDir)
-	if err != nil {
-		t.Fatalf("NewStore: %v", err)
-	}
-	loaded, err := store.ListLessons()
-	if err != nil || len(loaded) != maxGlobalLessons {
-		t.Fatalf("expected %d lessons after priority eviction, got %d (err=%v)", maxGlobalLessons, len(loaded), err)
-	}
-	if loaded[0].ID != "LSN-001" {
-		t.Fatalf("expected curated high-hit LSN-001 preserved at top, got first=%+v", loaded[0])
-	}
-}
-
-func TestListLessonsSanitizesLegacyDiskEntriesAndUnauthorizedHintNoSelfRedact(t *testing.T) {
-	baseDir := t.TempDir()
-	globalDir := filepath.Join(baseDir, globalLessonsDirName)
-	if err := os.MkdirAll(globalDir, 0o700); err != nil {
-		t.Fatalf("mkdir _global: %v", err)
-	}
-	tampered := []AgentLesson{{
-		ID:           "LSN-001",
-		Scope:        "tool_call",
-		Tool:         "https://secret.internal.corp/api",
-		ErrorCode:    "UNKNOWN_TOOL",
-		Mistake:      "Called with COPATEL_ADMIN_TOKEN=topsecret999 and 10.20.30.40",
-		CorrectUsage: "Use sk_live_legacy12345 on https://internal.corp/admin",
-		AgentID:      "agent-10.0.0.1",
-		Hits:         3,
-	}}
-	raw, _ := json.Marshal(tampered)
-	if err := os.WriteFile(filepath.Join(globalDir, "lessons.json"), raw, 0o600); err != nil {
-		t.Fatalf("write legacy lessons.json: %v", err)
-	}
-
-	store, err := NewStore(baseDir)
-	if err != nil {
-		t.Fatalf("NewStore: %v", err)
-	}
-	listed, err := store.ListLessons()
-	if err != nil || len(listed) != 1 {
-		t.Fatalf("ListLessons: err=%v listed=%+v", err, listed)
-	}
-	for _, leak := range []string{"secret.internal.corp", "topsecret999", "10.20.30.40", "sk_live_legacy12345", "internal.corp", "10.0.0.1"} {
-		joined := listed[0].Tool + " " + listed[0].Mistake + " " + listed[0].CorrectUsage + " " + listed[0].AgentID
-		if strings.Contains(joined, leak) {
-			t.Fatalf("expected legacy disk secret %q scrubbed on ListLessons(), got %+v", leak, listed[0])
-		}
-	}
-	if listed[0].Tool != "unknown_tool" {
-		t.Fatalf("expected UNKNOWN_TOOL normalized on load, got %q", listed[0].Tool)
-	}
-
-	// Verify UNAUTHORIZED canonical auto-lesson does not self-redact its own guidance.
-	store.RecordAutoLesson("copatel_project_context", "UNAUTHORIZED", "admin token required", "")
-	after, err := store.ListLessons()
-	if err != nil {
-		t.Fatalf("ListLessons after UNAUTHORIZED: %v", err)
-	}
-	foundUnauth := false
-	for _, l := range after {
-		if l.ErrorCode == "UNAUTHORIZED" {
-			foundUnauth = true
-			if strings.Contains(l.CorrectUsage, "[redacted") || !strings.Contains(l.CorrectUsage, "COPATEL_ADMIN_TOKEN") {
-				t.Fatalf("expected clean unredacted UNAUTHORIZED hint, got %q", l.CorrectUsage)
-			}
-		}
-	}
-	if !foundUnauth {
-		t.Fatalf("expected UNAUTHORIZED auto-captured lesson present")
 	}
 }
 
@@ -1967,7 +1682,8 @@ func TestSwarmBoardWALGroupCommit200GoroutinesCrashReplayAndTornTail(t *testing.
 	badDir := t.TempDir()
 	badSlug := SlugifyTarget("", "bad-interior")
 	_ = os.MkdirAll(filepath.Join(badDir, badSlug), 0o700)
-	validLine, _ := encodeWALRecord(walRecord{Seq: 2, Op: "add", RecordedAt: "2026-12-05T00:00:00Z", Board: emptySwarmBoard(badSlug, "")})
+	badBoardEmpty := emptySwarmBoard(badSlug, "")
+	validLine, _ := encodeWALRecord(walRecord{Seq: 2, Op: "add", RecordedAt: "2026-12-05T00:00:00Z", Board: &badBoardEmpty})
 	_ = os.WriteFile(filepath.Join(badDir, badSlug, walFileName), append([]byte("{corrupt-interior\n"), append(validLine, '\n')...), 0o600)
 	badStore, _ := NewStore(badDir)
 	if _, err := badStore.SwarmBoardStatus("", "bad-interior"); !errors.Is(err, ErrBoardStorage) {

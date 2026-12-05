@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -36,50 +37,58 @@ var ErrVaultStorage = errors.New("proof vault storage error")
 // ErrVaultFull indicates the vault reached its bounded per-project receipt capacity.
 var ErrVaultFull = errors.New("proof vault receipt capacity reached")
 
+// ErrReceiptNotFound indicates the requested receipt sequence number does not exist in the vault.
+var ErrReceiptNotFound = errors.New("proof receipt sequence not found")
+
 // Receipt represents one cryptographically signed, hash-chained verification receipt.
 type Receipt struct {
-	Version            string          `json:"version"`
-	Seq                uint64          `json:"seq"`
-	ProjectSlug        string          `json:"project_slug,omitempty"`
-	ExplorationID      string          `json:"exploration_id,omitempty"`
-	PrevReceiptHash    string          `json:"prev_receipt_hash"`
-	ReqHash            string          `json:"req_hash"`
-	RespDiffHash       string          `json:"resp_diff_hash"`
-	EvidenceMerkleRoot string          `json:"evidence_merkle_root"`
-	BaselineDiffHash   string          `json:"baseline_diff_hash"`
-	VerdictHash        string          `json:"verdict_hash"`
-	TimestampUnixNS    uint64          `json:"timestamp_unix_ns"`
-	TimestampUTC       string          `json:"timestamp_utc"`
-	RulesetVersion     string          `json:"ruleset_version"`
-	Verdict            VerdictInput    `json:"verdict"`
-	EvidenceChunks     []EvidenceChunk `json:"evidence_chunks"`
-	ReceiptHash        string          `json:"receipt_hash"`
-	ChainMerkleRoot    string          `json:"chain_merkle_root"`
-	SignerPubKey       string          `json:"signer_pubkey"`
-	Signature          string          `json:"signature"`
+	Version            string               `json:"version"`
+	Seq                uint64               `json:"seq"`
+	ProjectSlug        string               `json:"project_slug,omitempty"`
+	ExplorationID      string               `json:"exploration_id,omitempty"`
+	PrevReceiptHash    string               `json:"prev_receipt_hash"`
+	ReqHash            string               `json:"req_hash"`
+	RespDiffHash       string               `json:"resp_diff_hash"`
+	EvidenceMerkleRoot string               `json:"evidence_merkle_root"`
+	BaselineDiffHash   string               `json:"baseline_diff_hash"`
+	VerdictHash        string               `json:"verdict_hash"`
+	TimestampUnixNS    uint64               `json:"timestamp_unix_ns"`
+	TimestampUTC       string               `json:"timestamp_utc"`
+	RulesetVersion     string               `json:"ruleset_version"`
+	Verdict            VerdictInput         `json:"verdict"`
+	EvidenceChunks     []EvidenceChunk      `json:"evidence_chunks"`
+	WireWitness        *WireWitness         `json:"wire_witness,omitempty"`
+	WitnessSigs        []WitnessAttestation `json:"witness_sigs,omitempty"`
+	ReceiptHash        string               `json:"receipt_hash"`
+	ChainMerkleRoot    string               `json:"chain_merkle_root"`
+	SignerPubKey       string               `json:"signer_pubkey"`
+	Signature          string               `json:"signature"`
 }
 
 // Bundle packages a project's signed Receipt chain for offline verification.
 type Bundle struct {
-	SpecVersion     string    `json:"spec_version"`
-	ProjectSlug     string    `json:"project_slug"`
-	ExplorationID   string    `json:"exploration_id,omitempty"`
-	GenesisHash     string    `json:"genesis_hash"`
-	SignerPubKey    string    `json:"signer_pubkey"`
-	ChainMerkleRoot string    `json:"chain_merkle_root"`
-	Redacted        bool      `json:"redacted,omitempty"`
-	ExportedUnixNS  uint64    `json:"exported_unix_ns,omitempty"`
-	ExportedUTC     string    `json:"exported_utc"`
-	BundleSignature string    `json:"bundle_signature,omitempty"`
-	Receipts        []Receipt `json:"receipts"`
+	SpecVersion     string               `json:"spec_version"`
+	ProjectSlug     string               `json:"project_slug"`
+	ExplorationID   string               `json:"exploration_id,omitempty"`
+	GenesisHash     string               `json:"genesis_hash"`
+	SignerPubKey    string               `json:"signer_pubkey"`
+	ChainMerkleRoot string               `json:"chain_merkle_root"`
+	Redacted        bool                 `json:"redacted,omitempty"`
+	ExportedUnixNS  uint64               `json:"exported_unix_ns,omitempty"`
+	ExportedUTC     string               `json:"exported_utc"`
+	BundleSignature string               `json:"bundle_signature,omitempty"`
+	WitnessSigs     []WitnessAttestation `json:"witness_sigs,omitempty"`
+	Receipts        []Receipt            `json:"receipts"`
 }
 
 // AppendInput carries the evidence and deterministic validator verdict to bind into a new Receipt.
 type AppendInput struct {
-	Evidence       EvidenceInput `json:"evidence"`
-	Verdict        VerdictInput  `json:"verdict"`
-	RulesetVersion string        `json:"ruleset_version,omitempty"`
-	Timestamp      time.Time     `json:"-"`
+	Evidence       EvidenceInput        `json:"evidence"`
+	Verdict        VerdictInput         `json:"verdict"`
+	WireWitness    *WireWitness         `json:"wire_witness,omitempty"`
+	WitnessSigs    []WitnessAttestation `json:"witness_sigs,omitempty"`
+	RulesetVersion string               `json:"ruleset_version,omitempty"`
+	Timestamp      time.Time            `json:"-"`
 }
 
 // Vault manages a bounded, thread-safe Ed25519-signed Merkle receipt chain for one project.
@@ -203,7 +212,20 @@ func (v *Vault) Append(in AppendInput) (Receipt, error) {
 	}
 
 	seq := uint64(len(v.receipts) + 1)
-	receiptHash := computeReceiptHash(prevBytes, seq, reqHash, respDiffHash, baseHash, tsNS, verdictHash)
+	var (
+		normWire *WireWitness
+		wireHash *[32]byte
+	)
+	if in.WireWitness != nil {
+		nw := normalizeWireWitness(*in.WireWitness)
+		wh, werr := computeWireWitnessHash(nw)
+		if werr != nil {
+			return Receipt{}, werr
+		}
+		normWire = &nw
+		wireHash = &wh
+	}
+	receiptHash := computeReceiptHashWithWitness(prevBytes, seq, reqHash, respDiffHash, baseHash, tsNS, verdictHash, wireHash)
 
 	nextMerkle := v.chainMerkle.clone()
 	chainRoot := nextMerkle.push(MerkleLeafHash(receiptHash[:]))
@@ -213,34 +235,38 @@ func (v *Vault) Append(in AppendInput) (Receipt, error) {
 		return Receipt{}, err
 	}
 
-	sig := ed25519.Sign(privKey, buildSignPayload(receiptHash, chainRoot))
+	signPayload := buildSignPayloadArray(receiptHash, chainRoot)
+	sig := ed25519.Sign(privKey, signPayload[:])
+	var witnessSigs []WitnessAttestation
+	if len(in.WitnessSigs) > 0 {
+		witnessSigs = append([]WitnessAttestation(nil), in.WitnessSigs...)
+	}
 	rec := Receipt{
 		Version:            ReceiptVersion,
 		Seq:                seq,
 		ProjectSlug:        v.projectSlug,
 		ExplorationID:      v.explorationID,
 		PrevReceiptHash:    prevHex,
-		ReqHash:            hex.EncodeToString(reqHash[:]),
-		RespDiffHash:       hex.EncodeToString(respDiffHash[:]),
-		EvidenceMerkleRoot: hex.EncodeToString(evRoot[:]),
-		BaselineDiffHash:   hex.EncodeToString(baseHash[:]),
-		VerdictHash:        hex.EncodeToString(verdictHash[:]),
+		ReqHash:            encodeHash32(reqHash),
+		RespDiffHash:       encodeHash32(respDiffHash),
+		EvidenceMerkleRoot: encodeHash32(evRoot),
+		BaselineDiffHash:   encodeHash32(baseHash),
+		VerdictHash:        encodeHash32(verdictHash),
 		TimestampUnixNS:    tsNS,
 		TimestampUTC:       ts.Format(time.RFC3339Nano),
 		RulesetVersion:     ruleset,
 		Verdict:            normVerdict,
 		EvidenceChunks:     chunks,
-		ReceiptHash:        hex.EncodeToString(receiptHash[:]),
-		ChainMerkleRoot:    hex.EncodeToString(chainRoot[:]),
+		WireWitness:        normWire,
+		WitnessSigs:        witnessSigs,
+		ReceiptHash:        encodeHash32(receiptHash),
+		ChainMerkleRoot:    encodeHash32(chainRoot),
 		SignerPubKey:       hex.EncodeToString(pubKey),
 		Signature:          hex.EncodeToString(sig),
 	}
 
 	if v.projectDir != "" {
-		nextReceipts := make([]Receipt, len(v.receipts)+1)
-		copy(nextReceipts, v.receipts)
-		nextReceipts[len(v.receipts)] = rec
-		if err := v.persistAtomic(privKey, nextReceipts); err != nil {
+		if err := v.persistAppendReceipt(privKey, rec); err != nil {
 			return Receipt{}, err
 		}
 		v.keyPersisted = true
@@ -411,7 +437,7 @@ func (v *Vault) loadFromDiskReadOnly() error {
 	return nil
 }
 
-func (v *Vault) persistAtomic(priv ed25519.PrivateKey, receipts []Receipt) error {
+func (v *Vault) persistAppendReceipt(priv ed25519.PrivateKey, rec Receipt) error {
 	proofsDir := filepath.Join(v.projectDir, proofsSubdirName)
 	createdDir := false
 	if fi, err := os.Lstat(proofsDir); err != nil {
@@ -437,25 +463,87 @@ func (v *Vault) persistAtomic(priv ed25519.PrivateKey, receipts []Receipt) error
 			return fmt.Errorf("%w: write signing key failed", ErrVaultStorage)
 		}
 		wroteKey = true
+		_ = syncDirBestEffort(proofsDir)
 	}
 
-	var buf bytes.Buffer
-	for _, r := range receipts {
-		line, err := json.Marshal(r)
-		if err != nil {
-			rollbackPersist(proofsDir, keyPath, wroteKey, createdDir)
-			return fmt.Errorf("%w: encode receipt failed", ErrVaultStorage)
-		}
-		buf.Write(line)
-		buf.WriteByte('\n')
+	line, err := json.Marshal(rec)
+	if err != nil {
+		rollbackPersist(proofsDir, keyPath, wroteKey, createdDir)
+		return fmt.Errorf("%w: encode receipt failed", ErrVaultStorage)
 	}
+	line = append(line, '\n')
 
 	recPath := filepath.Join(proofsDir, receiptsFileName)
-	if err := writeFileAtomic(proofsDir, recPath, buf.Bytes(), 0o600); err != nil {
+	existedBefore := true
+	if fi, lerr := os.Lstat(recPath); lerr != nil {
+		if !errors.Is(lerr, os.ErrNotExist) {
+			rollbackPersist(proofsDir, keyPath, wroteKey, createdDir)
+			return fmt.Errorf("%w: stat receipts failed", ErrVaultStorage)
+		}
+		existedBefore = false
+	} else if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 		rollbackPersist(proofsDir, keyPath, wroteKey, createdDir)
-		return fmt.Errorf("%w: write receipts failed", ErrVaultStorage)
+		return fmt.Errorf("%w: invalid receipts file mode", ErrVaultStorage)
+	}
+
+	f, err := os.OpenFile(recPath, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	if err != nil {
+		rollbackPersist(proofsDir, keyPath, wroteKey, createdDir)
+		return fmt.Errorf("%w: open receipts failed", ErrVaultStorage)
+	}
+	fi, serr := f.Stat()
+	if serr != nil || !fi.Mode().IsRegular() {
+		_ = f.Close()
+		if !existedBefore {
+			_ = os.Remove(recPath)
+		}
+		rollbackPersist(proofsDir, keyPath, wroteKey, createdDir)
+		return fmt.Errorf("%w: stat opened receipts failed", ErrVaultStorage)
+	}
+	origSize := fi.Size()
+
+	cleanupAppend := func() {
+		_ = f.Truncate(origSize)
+		_ = f.Sync()
+		_ = f.Close()
+		if !existedBefore && origSize == 0 {
+			_ = os.Remove(recPath)
+		}
+		rollbackPersist(proofsDir, keyPath, wroteKey, createdDir)
+	}
+	if n, werr := f.Write(line); werr != nil || n != len(line) {
+		cleanupAppend()
+		return fmt.Errorf("%w: append receipt failed", ErrVaultStorage)
+	}
+	if syncErr := f.Sync(); syncErr != nil {
+		cleanupAppend()
+		return fmt.Errorf("%w: sync receipts failed", ErrVaultStorage)
+	}
+	if closeErr := f.Close(); closeErr != nil {
+		_ = os.Truncate(recPath, origSize)
+		if !existedBefore && origSize == 0 {
+			_ = os.Remove(recPath)
+		}
+		rollbackPersist(proofsDir, keyPath, wroteKey, createdDir)
+		return fmt.Errorf("%w: close receipts failed", ErrVaultStorage)
+	}
+	if !existedBefore {
+		_ = syncDirBestEffort(proofsDir)
 	}
 	return nil
+}
+
+func syncDirBestEffort(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil && !errors.Is(syncErr, syscall.EINVAL) && !errors.Is(syncErr, syscall.ENOTSUP) && !errors.Is(syncErr, syscall.EBADF) {
+		return syncErr
+	}
+	return closeErr
 }
 
 func rollbackPersist(proofsDir, keyPath string, wroteKey, createdDir bool) {
@@ -657,80 +745,17 @@ func formatCanonicalFloat(f float64) string {
 	return formatRFC8785Float(f)
 }
 
-func buildBundleSignPayload(b Bundle) ([]byte, error) {
-	genBytes, err := decodeHash32(b.GenesisHash)
-	if err != nil {
-		return nil, errors.New("invalid bundle genesis_hash")
-	}
-	rootBytes, err := decodeHash32(b.ChainMerkleRoot)
-	if err != nil {
-		return nil, errors.New("invalid bundle chain_merkle_root")
-	}
-	redByte := byte(0)
-	if b.Redacted {
-		redByte = 1
-	}
-	digest := sha256Tagged(
-		dstBundleSign,
-		[]byte(b.SpecVersion),
-		[]byte(b.ProjectSlug),
-		[]byte(b.ExplorationID),
-		genBytes[:],
-		rootBytes[:],
-		appendUint64BE(nil, uint64(len(b.Receipts))),
-		appendUint64BE(nil, b.ExportedUnixNS),
-		[]byte{redByte},
-	)
-	return digest[:], nil
-}
-
-func signBundleEnvelope(priv ed25519.PrivateKey, b Bundle) (string, error) {
-	payload, err := buildBundleSignPayload(b)
-	if err != nil {
-		return "", err
-	}
-	sig := ed25519.Sign(priv, payload)
-	return hex.EncodeToString(sig), nil
-}
-
-func computeReceiptHash(prev [32]byte, seq uint64, reqHash, respHash, baseHash [32]byte, tsNS uint64, verdictHash [32]byte) [32]byte {
-	buf := make([]byte, 0, len(dstReceipt)+32*5+16)
-	buf = append(buf, dstReceipt...)
-	buf = append(buf, prev[:]...)
-	buf = appendUint64BE(buf, seq)
-	buf = append(buf, reqHash[:]...)
-	buf = append(buf, respHash[:]...)
-	buf = append(buf, baseHash[:]...)
-	buf = appendUint64BE(buf, tsNS)
-	buf = append(buf, verdictHash[:]...)
-	return sha256.Sum256(buf)
-}
-
-func buildSignPayload(receiptHash, chainMerkleRoot [32]byte) []byte {
-	buf := make([]byte, 0, len(dstSign)+64)
-	buf = append(buf, dstSign...)
-	buf = append(buf, receiptHash[:]...)
-	buf = append(buf, chainMerkleRoot[:]...)
-	return buf
-}
-
-func decodeHash32(h string) ([32]byte, error) {
-	var out [32]byte
-	if len(h) != 64 {
-		return out, errors.New("invalid 32-byte hex digest length")
-	}
-	b, err := hex.DecodeString(h)
-	if err != nil || len(b) != 32 {
-		return out, errors.New("invalid hex digest")
-	}
-	copy(out[:], b)
-	return out, nil
-}
-
 func cloneReceipt(r Receipt, redact bool) Receipt {
 	out := r
 	if len(r.Verdict.SignalsMatched) > 0 {
 		out.Verdict.SignalsMatched = append([]string(nil), r.Verdict.SignalsMatched...)
+	}
+	if r.WireWitness != nil {
+		ww := *r.WireWitness
+		out.WireWitness = &ww
+	}
+	if len(r.WitnessSigs) > 0 {
+		out.WitnessSigs = append([]WitnessAttestation(nil), r.WitnessSigs...)
 	}
 	out.EvidenceChunks = make([]EvidenceChunk, len(r.EvidenceChunks))
 	for i, c := range r.EvidenceChunks {

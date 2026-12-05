@@ -146,6 +146,8 @@ type Hypergraph struct {
 	outEdgeIDs   map[string][]string
 	dirtyProp    bool
 	dirtyLayout  bool
+	dirtyDense   bool
+	cachedDense  *denseGraph
 	lastPropRes  PropagationResult
 	edgeSeqCount int
 }
@@ -155,7 +157,7 @@ func New() *Hypergraph {
 	return &Hypergraph{
 		nodes: make(map[string]*Node), edges: make(map[string]*Hyperedge),
 		inEdgeIDs: make(map[string][]string), outEdgeIDs: make(map[string][]string),
-		dirtyProp: true, dirtyLayout: true,
+		dirtyProp: true, dirtyLayout: true, dirtyDense: true,
 	}
 }
 
@@ -181,7 +183,7 @@ func (g *Hypergraph) AddNode(n Node) error {
 		sanitized.X, sanitized.Y = existing.X, existing.Y
 	}
 	g.nodes[cleanID] = &sanitized
-	g.dirtyProp, g.dirtyLayout = true, true
+	g.dirtyProp, g.dirtyLayout, g.dirtyDense = true, true, true
 	return nil
 }
 
@@ -288,7 +290,7 @@ func (g *Hypergraph) addHyperedgeLocked(e Hyperedge) error {
 		g.outEdgeIDs[tid] = append(g.outEdgeIDs[tid], edgeID)
 		sort.Strings(g.outEdgeIDs[tid])
 	}
-	g.dirtyProp, g.dirtyLayout = true, true
+	g.dirtyProp, g.dirtyLayout, g.dirtyDense = true, true, true
 	return nil
 }
 
@@ -340,6 +342,13 @@ func (g *Hypergraph) FuseObservation(nodeID string, deltaLogOdds float64, confir
 	n.Observed = true
 	n.Posterior = sigmoid(n.LogOdds)
 	appendUniqueRef(&n.EvidenceRefs, evidenceRef)
+	if g.cachedDense != nil && !g.dirtyDense {
+		if idx, exists := g.cachedDense.idxByID[cleanID]; exists {
+			g.cachedDense.logOdds[idx] = n.LogOdds
+			g.cachedDense.pInt[idx] = n.Posterior
+			g.cachedDense.observed[idx] = true
+		}
+	}
 	g.dirtyProp = true
 	return cloneNode(*n), nil
 }
@@ -393,7 +402,7 @@ func (g *Hypergraph) IngestLegacyFinding(surface, kind, layer, severity string, 
 	}
 
 	addedEdges = g.wireLegacyChainsLocked(svcKey, cleanLayer)
-	g.dirtyProp, g.dirtyLayout = true, true
+	g.dirtyProp, g.dirtyLayout, g.dirtyDense = true, true, true
 	return nodeID, addedEdges, nil
 }
 
@@ -573,7 +582,8 @@ func (g *Hypergraph) RestoreSnapshot(snap Snapshot) error {
 	defer g.mu.Unlock()
 	g.nodes, g.edges = tmp.nodes, tmp.edges
 	g.inEdgeIDs, g.outEdgeIDs = tmp.inEdgeIDs, tmp.outEdgeIDs
-	g.dirtyProp, g.dirtyLayout = false, false
+	g.dirtyProp, g.dirtyLayout, g.dirtyDense = false, false, false
+	g.cachedDense = tmp.cachedDense
 	g.lastPropRes, g.edgeSeqCount = tmp.lastPropRes, len(tmp.edges)
 	return nil
 }

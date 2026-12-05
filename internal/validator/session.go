@@ -1,6 +1,7 @@
 package validator
 
 import (
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -46,6 +47,7 @@ type Session struct {
 func NewSession(id string, plan planner.SwarmPlan) *Session {
 	plan.ActiveLayers = slices.Clone(plan.ActiveLayers)
 	plan.TopArms = slices.Clone(plan.TopArms)
+	plan.RoleModels = maps.Clone(plan.RoleModels)
 	mode := plan.PolicyMode
 	if mode == "" {
 		mode = bandit.PolicyStaticLegacy
@@ -162,13 +164,14 @@ func (s *Session) ensureBanditLocked() {
 }
 
 func (s *Session) resolveArmKeyLocked(layer, method, tier string) bandit.ArmKey {
-	l := strings.TrimSpace(layer)
+	l, _ := NormalizeLayer(layer)
 	if l == "" && len(s.Plan.ActiveLayers) > 0 {
 		l = s.Plan.ActiveLayers[0]
 	}
+	m, _ := NormalizeMethod(method)
 	return bandit.ArmKey{
 		Layer:     l,
-		Method:    method,
+		Method:    m,
 		AssetTier: tier,
 	}.Normalize()
 }
@@ -181,6 +184,7 @@ func (s *Session) RebalanceWaveCaps(pendingChains int) planner.SwarmPlan {
 	base := s.Plan
 	base.ActiveLayers = slices.Clone(s.Plan.ActiveLayers)
 	base.TopArms = slices.Clone(s.Plan.TopArms)
+	base.RoleModels = maps.Clone(s.Plan.RoleModels)
 	if s.initialWave1Cap > 0 {
 		base.Wave1CapUSD = s.initialWave1Cap
 		base.Wave1Share = s.initialWave1Share
@@ -201,6 +205,7 @@ func (s *Session) RebalanceWaveCaps(pendingChains int) planner.SwarmPlan {
 		out := s.Plan
 		out.ActiveLayers = slices.Clone(s.Plan.ActiveLayers)
 		out.TopArms = slices.Clone(s.Plan.TopArms)
+		out.RoleModels = maps.Clone(s.Plan.RoleModels)
 		return out
 	}
 
@@ -216,6 +221,7 @@ func (s *Session) RebalanceWaveCaps(pendingChains int) planner.SwarmPlan {
 	out := s.Plan
 	out.ActiveLayers = slices.Clone(s.Plan.ActiveLayers)
 	out.TopArms = slices.Clone(s.Plan.TopArms)
+	out.RoleModels = maps.Clone(s.Plan.RoleModels)
 	return out
 }
 
@@ -295,6 +301,7 @@ func (s *Session) ExportRestoreState() SessionRestoreState {
 	planCopy := s.Plan
 	planCopy.ActiveLayers = slices.Clone(s.Plan.ActiveLayers)
 	planCopy.TopArms = slices.Clone(s.Plan.TopArms)
+	planCopy.RoleModels = maps.Clone(s.Plan.RoleModels)
 	branches := make(map[string]BranchRestoreState, len(s.Branches))
 	for k, b := range s.Branches {
 		if b == nil {
@@ -467,6 +474,7 @@ func (s *Session) Snapshot() SessionSnapshot {
 	planCopy := s.Plan
 	planCopy.ActiveLayers = slices.Clone(s.Plan.ActiveLayers)
 	planCopy.TopArms = slices.Clone(s.Plan.TopArms)
+	planCopy.RoleModels = maps.Clone(s.Plan.RoleModels)
 	remTotal := roundMicro(math.Max(0, s.Plan.TotalBudgetUSD-(s.Wave1Spent+s.Wave2Spent)))
 	remW1 := roundMicro(math.Min(remTotal, math.Max(0, s.Plan.Wave1CapUSD-s.Wave1Spent)))
 

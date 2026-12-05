@@ -644,3 +644,128 @@ func TestObserveOutcomePreservesCostFloor(t *testing.T) {
 		t.Fatalf("ObserveOutcome did not update remaining budget: got %.4f want 9.75", afterSnap.RemainingBudgetUSD)
 	}
 }
+
+func TestEmpiricalBayesHierarchicalPoolingM1(t *testing.T) {
+	// Observing repeated hits on one L2_BACKEND arm must boost a cold (0-pull) sibling L2_BACKEND arm
+	// relative to a cold L1_WEB arm, with zero NaN/Inf and clean snapshot roundtrip.
+	eng := NewEngine(Config{Mode: PolicyUCBEV, TotalBudgetUSD: 50.0, Seed: 11})
+	hotL2 := ArmKey{Layer: LayerBackend, Method: MethodConfigEnum, AssetTier: TierMed}
+	coldL2 := ArmKey{Layer: LayerBackend, Method: MethodKnownSig, AssetTier: TierMed}
+	coldL1 := ArmKey{Layer: LayerWeb, Method: MethodKnownSig, AssetTier: TierMed}
+
+	beforeL2 := eng.ScoreProbe(coldL2, 1, 0, 0.05)
+	for i := range 20 {
+		eng.Observe(hotL2, true, 0.05, 49.0-float64(i)*0.05, 0)
+		eng.Observe(ArmKey{Layer: LayerWeb, Method: MethodConfigEnum, AssetTier: TierLow}, false, 0.05, 48.0-float64(i)*0.05, 0)
+	}
+	afterL2 := eng.ScoreProbe(coldL2, 1, 0, 0.05)
+	afterL1 := eng.ScoreProbe(coldL1, 1, 0, 0.05)
+
+	if math.IsNaN(afterL2.PosteriorHit) || math.IsInf(afterL2.PosteriorHit, 0) || math.IsNaN(afterL2.UCBIndex) {
+		t.Fatalf("M1 hierarchical pooling produced NaN/Inf: %+v", afterL2)
+	}
+	if afterL2.PosteriorHit <= beforeL2.PosteriorHit {
+		t.Fatalf("expected cold L2 sibling posterior to rise via M1 pooling: before=%.4f after=%.4f", beforeL2.PosteriorHit, afterL2.PosteriorHit)
+	}
+	if afterL2.PosteriorHit <= afterL1.PosteriorHit*1.5 {
+		t.Fatalf("expected cold L2 sibling (%.4f) to substantially exceed cold L1 arm (%.4f)", afterL2.PosteriorHit, afterL1.PosteriorHit)
+	}
+
+	// Verify HierarchicalPool survives ExportSnapshot -> RestoreSnapshot bit-for-bit.
+	snap := eng.ExportSnapshot()
+	if snap.HierarchicalPool == nil || snap.HierarchicalPool.TotalObs <= 0 {
+		t.Fatalf("expected non-empty HierarchicalPool in Snapshot, got %+v", snap.HierarchicalPool)
+	}
+	restored := NewEngine(Config{Mode: PolicyUCBEV, TotalBudgetUSD: 50.0, Seed: 11})
+	if err := restored.RestoreSnapshot(snap); err != nil {
+		t.Fatalf("RestoreSnapshot: %v", err)
+	}
+	rL2 := restored.ScoreProbe(coldL2, 1, 0, 0.05)
+	if math.Abs(rL2.PosteriorHit-afterL2.PosteriorHit) > 1e-12 || math.Abs(rL2.UCBIndex-afterL2.UCBIndex) > 1e-12 {
+		t.Fatalf("restored M1 pooling diverged: got %+v want %+v", rL2, afterL2)
+	}
+}
+
+func TestCUSUMChangepointSoftResetM4(t *testing.T) {
+	// Simulate hot arm (p~0.50 for 30 pulls) then abrupt WAF lockdown (p=0.0):
+	// CUSUM-LLR must trigger RegimeShifts >= 1 and drop posterior below 0.10 in <= 25 probes.
+	eng := NewEngine(Config{Mode: PolicyUCBEV, TotalBudgetUSD: 50.0, Seed: 21, ActiveLayers: []string{LayerBackend}})
+	key := ArmKey{Layer: LayerBackend, Method: MethodConfigEnum, AssetTier: TierMed}
+	for i := range 30 {
+		eng.Observe(key, i%2 == 0, 0.05, 48.0, 0)
+	}
+	dropProbes := 0
+	var shifts int64
+	for i := 1; i <= 35; i++ {
+		eng.Observe(key, false, 0.05, 45.0, 0)
+		snap := eng.ExportSnapshot()
+		for _, a := range snap.Arms {
+			if a.Key == key {
+				shifts = a.RegimeShifts
+				if dropProbes == 0 && a.PosteriorMean() < 0.10 {
+					dropProbes = i
+				}
+			}
+		}
+	}
+	if shifts < 1 {
+		t.Fatalf("expected CUSUM-LLR downward changepoint trigger on abrupt WAF drop, got RegimeShifts=%d", shifts)
+	}
+	if dropProbes == 0 || dropProbes > 25 {
+		t.Fatalf("expected rapid post-WAF decay (<0.10 within 25 probes), took %d probes", dropProbes)
+	}
+}
+
+func TestApplyAnchoredPriorIdempotentAndKLBoundedM5(t *testing.T) {
+	eng := NewEngine(Config{Mode: PolicyUCBEV, TotalBudgetUSD: 50.0, Seed: 31, ActiveLayers: []string{LayerBackend}})
+	key := ArmKey{Layer: LayerBackend, Method: MethodLogicChain, AssetTier: TierCritical}
+	eng.Observe(key, true, 0.75, 49.25, 0)
+	baseA, baseB, _ := DefaultArmPrior(key)
+
+	const maxKL = 0.50
+	if !eng.ApplyAnchoredPrior(key, 50.0, 0.5, maxKL) {
+		t.Fatalf("ApplyAnchoredPrior returned false")
+	}
+	findArm := func() ArmState {
+		for _, a := range eng.ExportSnapshot().Arms {
+			if a.Key == key {
+				return a
+			}
+		}
+		t.Fatalf("arm not found")
+		return ArmState{}
+	}
+	first := findArm()
+	kl := BetaKL(first.PriorAlpha, first.PriorBeta, baseA, baseB)
+	if kl > maxKL+1e-6 {
+		t.Fatalf("KL trust region violated: BetaKL=%.6f > maxKL=%.6f", kl, maxKL)
+	}
+	// Repeating 100 times must be strictly idempotent (zero additive stacking).
+	for range 100 {
+		eng.ApplyAnchoredPrior(key, 50.0, 0.5, maxKL)
+	}
+	hundredth := findArm()
+	if math.Abs(hundredth.PriorAlpha-first.PriorAlpha) > 1e-12 ||
+		math.Abs(hundredth.PriorBeta-first.PriorBeta) > 1e-12 ||
+		math.Abs(hundredth.Alpha-first.Alpha) > 1e-12 ||
+		math.Abs(hundredth.Beta-first.Beta) > 1e-12 {
+		t.Fatalf("ApplyAnchoredPrior not idempotent: first=%+v hundredth=%+v", first, hundredth)
+	}
+}
+
+func TestCostProportionalOMDDualStabilityM7(t *testing.T) {
+	// On a $12 budget, spending $0.75 Wave-2 probes on pace with remSteps=0 must NOT violently oscillate lambda.
+	eng := NewEngine(Config{Mode: PolicyUCBEV, TotalBudgetUSD: 12.0, Seed: 41, ActiveLayers: []string{LayerBackend}})
+	initLam := eng.ShadowPrice()
+	w2 := ArmKey{Layer: LayerBackend, Method: MethodLogicChain, AssetTier: TierCritical}
+	rem := 12.0
+	for range 6 {
+		rem -= 0.75
+		eng.Observe(w2, false, 0.75, rem, 0)
+	}
+	gotLam := eng.ShadowPrice()
+	ratio := gotLam / initLam
+	if ratio > 1.20 || ratio < 0.80 {
+		t.Fatalf("cost-proportional OMD dual drifted unexpectedly on on-pace $0.75 probes: init=%.2f got=%.2f (ratio=%.3f)", initLam, gotLam, ratio)
+	}
+}

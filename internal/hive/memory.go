@@ -108,18 +108,29 @@ type ConsensusDecision struct {
 
 // BarSession tracks a structured multi-agent brainstorm table ("10 agents in a bar") for a target project.
 type BarSession struct {
-	ID           string             `json:"id"`
-	Topic        string             `json:"topic"`
-	SharedTask   bool               `json:"shared_task"`
-	Participants int                `json:"participants"`
-	Round        int                `json:"round"`
-	CurrentSeat  int                `json:"current_seat"`
-	Status       string             `json:"status"` // open | converged
-	Seats        []RoleAssignment   `json:"seats"`
-	Proposals    []BarProposal      `json:"proposals"`
-	Consensus    *ConsensusDecision `json:"consensus,omitempty"`
-	CreatedUTC   string             `json:"created_utc"`
-	UpdatedUTC   string             `json:"updated_utc"`
+	ID             string             `json:"id"`
+	BarID          string             `json:"bar_id,omitempty"`
+	LastProposalID string             `json:"last_proposal_id,omitempty"`
+	Topic          string             `json:"topic"`
+	SharedTask     bool               `json:"shared_task"`
+	Participants   int                `json:"participants"`
+	Round          int                `json:"round"`
+	CurrentSeat    int                `json:"current_seat"`
+	Status         string             `json:"status"` // open | converged
+	Seats          []RoleAssignment   `json:"seats,omitempty"`
+	Proposals      []BarProposal      `json:"proposals"`
+	Consensus      *ConsensusDecision `json:"consensus,omitempty"`
+	CreatedUTC     string             `json:"created_utc"`
+	UpdatedUTC     string             `json:"updated_utc"`
+}
+
+// EnvProfile caches observed target environment traits so resumed agents skip cold reconnaissance.
+type EnvProfile struct {
+	WAFDetected   string   `json:"waf_detected,omitempty"`
+	RateLimitHint string   `json:"rate_limit_hint,omitempty"`
+	AuthScheme    string   `json:"auth_scheme,omitempty"`
+	Principals    []string `json:"principals,omitempty"`
+	StackHints    []string `json:"stack_hints,omitempty"`
 }
 
 // ProjectStats summarizes finding counts and unresolved investigative obligations for a target project.
@@ -163,25 +174,31 @@ type ProjectMemory struct {
 	Chains                []ChainCandidate   `json:"chain_candidates,omitempty"`
 	Brainstorms           []BarSession       `json:"brainstorms,omitempty"`
 	Telemetry             *HarnessTelemetry  `json:"telemetry,omitempty"`
+	EnvProfile            *EnvProfile        `json:"env_profile,omitempty"`
+	DeadEnds              []DeadEndProbe     `json:"dead_ends,omitempty"`
 	GraphEdgeCalibrations map[string]float64 `json:"graph_edge_calibrations,omitempty"`
 	Stats                 ProjectStats       `json:"stats"`
 }
 
 // RecordInput carries a new finding, discovered route, or lead/chain status resolution into project memory.
 type RecordInput struct {
-	Project    string `json:"project"`
-	TargetURL  string `json:"target_url"`
-	TaskMode   string `json:"task_mode,omitempty"`
-	SessionID  string `json:"session_id,omitempty"`
-	Endpoint   string `json:"endpoint"`
-	Severity   string `json:"severity"`
-	Category   string `json:"category"`
-	Layer      string `json:"layer"`
-	Summary    string `json:"summary"`
-	AgentID    string `json:"agent_id"`
-	Verified   bool   `json:"verified"`
-	ResolveID  string `json:"resolve_id"`
-	Resolution string `json:"resolution"` // verified | ruled_out
+	Project    string      `json:"project"`
+	TargetURL  string      `json:"target_url"`
+	TaskMode   string      `json:"task_mode,omitempty"`
+	SessionID  string      `json:"session_id,omitempty"`
+	Endpoint   string      `json:"endpoint"`
+	Method     string      `json:"method,omitempty"`
+	StatusCode int         `json:"status_code,omitempty"`
+	DeadEnd    bool        `json:"dead_end,omitempty"`
+	EnvProfile *EnvProfile `json:"env_profile,omitempty"`
+	Severity   string      `json:"severity"`
+	Category   string      `json:"category"`
+	Layer      string      `json:"layer"`
+	Summary    string      `json:"summary"`
+	AgentID    string      `json:"agent_id"`
+	Verified   bool        `json:"verified"`
+	ResolveID  string      `json:"resolve_id"`
+	Resolution string      `json:"resolution"` // verified | ruled_out
 }
 
 // UnmarshalJSON decodes RecordInput while accepting common agent field aliases (project_id, target/url, id, route/path, title).
@@ -425,6 +442,22 @@ func (s *Store) Record(in RecordInput) (RecordResult, error) {
 			res.ResolvedItemID = resID
 			res.ResolutionChanged = changed
 			dirty = true
+			if status == "ruled_out" && strings.HasPrefix(strings.ToUpper(resID), "LEAD-") {
+				for _, l := range pm.OpenLeads {
+					if strings.EqualFold(l.ID, resID) && l.SuggestedPath != "" {
+						recordProjectDeadEnd(pm, DeadEndProbe{Endpoint: l.SuggestedPath, Method: in.Method, Reason: fallbackStr(sanitizeSingleLine(in.Summary, 240), "lead_ruled_out"), StatusCode: in.StatusCode, ProbedAt: nowUTC})
+						break
+					}
+				}
+			}
+		}
+	}
+	if in.EnvProfile != nil && mergeEnvProfile(pm, in.EnvProfile) {
+		dirty = true
+	}
+	if in.DeadEnd && cleanEndpoint != "" {
+		if recordProjectDeadEnd(pm, DeadEndProbe{Endpoint: cleanEndpoint, Method: in.Method, Reason: fallbackStr(sanitizeSingleLine(in.Summary, 240), "dead_end"), StatusCode: in.StatusCode, ProbedAt: nowUTC}) {
+			dirty = true
 		}
 	}
 
@@ -590,7 +623,7 @@ func (s *Store) RecordProbeOutcome(targetURL, explicitProject, endpoint string, 
 		tel.ProbesDenied++
 	}
 	pm.UpdatedUTC = time.Now().UTC().Format(time.RFC3339)
-	if err := s.persistLocked(pm); err != nil {
+	if err := s.persistWithMaskLocked(pm, persistMem); err != nil {
 		*pm = backup
 		s.lastPersistErr = err
 	}
@@ -625,7 +658,7 @@ func (s *Store) RecordProofVerdict(targetURL string, accepted bool, reason strin
 			tel.ProofRejectReasons[bucket]++
 		}
 		pm.UpdatedUTC = nowUTC
-		if err := s.persistLocked(pm); err != nil {
+		if err := s.persistWithMaskLocked(pm, persistMem); err != nil {
 			*pm = backup
 			s.lastPersistErr = err
 			persistErrs = append(persistErrs, err)
@@ -653,26 +686,6 @@ func routeHasOpenWork(pm *ProjectMemory, ep string) bool {
 		}
 	}
 	return false
-}
-
-func classifyRejectBucket(reason string) string {
-	lower := strings.ToLower(strings.TrimSpace(reason))
-	switch {
-	case strings.Contains(lower, "graphql introspection"):
-		return "graphql_introspection_decoy"
-	case strings.Contains(lower, "banner-only"):
-		return "banner_noise"
-	case strings.Contains(lower, "error response"):
-		return "error_body"
-	case strings.Contains(lower, "status"):
-		return "non_2xx_status"
-	case strings.Contains(lower, "lacks verifiable"):
-		return "short_body"
-	case strings.Contains(lower, "missing target_url"):
-		return "incomplete_bundle"
-	default:
-		return "no_exploit_indicator"
-	}
 }
 
 // ProjectGraph returns a strictly read-only causal kill-chain Hypergraph snapshot and summary for projectSlug without disk side effects.

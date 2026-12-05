@@ -3,16 +3,280 @@ package hive
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"math"
-	"net/netip"
-	"regexp"
+	"os"
 	"slices"
-	"strconv"
+	"sort"
 	"strings"
-	"unicode"
-	"unicode/utf8"
+	"time"
+
+	"github.com/ProximaCA/artex-copatelonline/internal/graph"
+	"github.com/ProximaCA/artex-copatelonline/internal/hive/lessons"
+	"github.com/ProximaCA/artex-copatelonline/internal/hive/rpg"
+	"github.com/ProximaCA/artex-copatelonline/internal/planner"
 )
+
+const (
+	maxGlobalLessons     = lessons.MaxGlobalLessons
+	globalLessonsDirName = "_global"
+	maxLessonTextBytes   = lessons.MaxLessonTextBytes
+)
+
+// ChainVerifiedXP is the XP bonus awarded when a multi-hop vulnerability chain is verified.
+const ChainVerifiedXP = rpg.ChainVerifiedXP
+
+// ErrLessonStorage indicates a server-side global lessons storage read, parse, or persistence failure.
+var ErrLessonStorage = lessons.ErrLessonStorage
+
+// ErrProfileStorage indicates a server-side gamification and fleet telemetry storage failure.
+var ErrProfileStorage = rpg.ErrProfileStorage
+
+// AgentLesson stores a deduplicated, privacy-scrubbed cheat-sheet hint shared across all newly spawned agents.
+type AgentLesson = lessons.AgentLesson
+
+// LessonInput carries a new or recurring agent cheat-sheet lesson to record globally across projects.
+type LessonInput = lessons.LessonInput
+
+// AvatarSpec holds deterministic procedural pixel-art avatar attributes for an agent or operator.
+type AvatarSpec = rpg.AvatarSpec
+
+// Achievement represents one milestone node in the operator's RPG achievement skill-tree branch.
+type Achievement = rpg.Achievement
+
+// AgentProfile tracks RPG progression, live status, and business telemetry for a single swarm agent.
+type AgentProfile = rpg.AgentProfile
+
+// OperatorProfile aggregates the fleet-wide RPG character ("home operator"), achievement branch, and business KPIs.
+type OperatorProfile = rpg.OperatorProfile
+
+// AgentActivityInput reports an incremental execution event for an agent to update RPG XP and business analytics.
+type AgentActivityInput = rpg.ActivityInput
+
+// ProfileQueryResult wraps the operator sheet, optional agent profile, and sorted leaderboard for MCP/UI consumers.
+type ProfileQueryResult = rpg.ProfileQueryResult
+
+// ProjectOverviewSummary provides lightweight project metadata for the Swarm HQ command center selector.
+type ProjectOverviewSummary struct {
+	ProjectSlug string       `json:"project_slug"`
+	TargetURL   string       `json:"target_url,omitempty"`
+	TaskMode    string       `json:"task_mode,omitempty"`
+	Project     ProjectStats `json:"project_stats"`
+	Board       BoardStats   `json:"board_stats"`
+	UpdatedUTC  string       `json:"updated_utc,omitempty"`
+}
+
+// SwarmOverview combines Operator RPG state, agent leaderboard, active project 3-column Kanban board, and global cheat-sheets.
+type SwarmOverview struct {
+	Operator         OperatorProfile          `json:"operator"`
+	Agents           []AgentProfile           `json:"agents"`
+	Projects         []ProjectOverviewSummary `json:"projects"`
+	ActiveProject    string                   `json:"active_project,omitempty"`
+	ActiveBoard      SwarmBoard               `json:"active_board"`
+	GlobalCheatsheet []string                 `json:"global_cheatsheet"`
+	GeneratedUTC     string                   `json:"generated_utc"`
+}
+
+// BuildProceduralAvatar generates a deterministic pixel-art avatar specification for an agent or operator.
+func BuildProceduralAvatar(identity, role string, level int) AvatarSpec {
+	return rpg.BuildProceduralAvatar(identity, role, level)
+}
+
+// SanitizeAgentID normalizes an untrusted caller-supplied agent identifier for storage and lookups.
+func SanitizeAgentID(raw string) string {
+	return lessons.SanitizeIdentifier(raw, 64)
+}
+
+// FindingXP returns the XP delta awarded for recording a finding of the given severity.
+func FindingXP(severity string) int {
+	return rpg.FindingXP(severity)
+}
+
+// RecordLesson stores or increments a privacy-scrubbed global agent cheat-sheet lesson in RAM and <projects_dir>/_global/.
+func (s *Store) RecordLesson(in LessonInput) (AgentLesson, error) {
+	if s == nil {
+		return AgentLesson{}, errors.New("hive store is not configured")
+	}
+	saved, total, err := s.lessonsMgr.Record(in)
+	if err != nil {
+		s.mu.Lock()
+		s.lastPersistErr = err
+		s.mu.Unlock()
+		return AgentLesson{}, err
+	}
+	if total >= 3 && s.fleetMgr != nil {
+		s.fleetMgr.MarkAchievementUnlocked("wisdom_keeper", saved.UpdatedUTC)
+	}
+	return saved, nil
+}
+
+// RecordAutoLesson automatically records a sanitized cheat-sheet hint when an agent trips a recoverable tool or network error.
+func (s *Store) RecordAutoLesson(tool, errCode, message, hint string) {
+	if s == nil || s.lessonsMgr == nil {
+		return
+	}
+	total, err := s.lessonsMgr.RecordAuto(tool, errCode, message, hint)
+	if err == nil && total >= 3 && s.fleetMgr != nil {
+		s.fleetMgr.MarkAchievementUnlocked("wisdom_keeper", time.Now().UTC().Format(time.RFC3339))
+	}
+}
+
+// ListLessons returns a read-only, priority-sorted snapshot of global agent lessons without creating files or directories.
+func (s *Store) ListLessons() ([]AgentLesson, error) {
+	if s == nil || s.lessonsMgr == nil {
+		return []AgentLesson{}, nil
+	}
+	return s.lessonsMgr.List()
+}
+
+// TopCheatsheetLines returns up to limit concise, one-line cheat-sheet hints for newly spawned agents (strictly read-only).
+func (s *Store) TopCheatsheetLines(limit int) []string {
+	if s == nil || s.lessonsMgr == nil || limit <= 0 {
+		return []string{}
+	}
+	return s.lessonsMgr.TopCheatsheetLines(limit)
+}
+
+// RecordAgentActivity updates per-agent RPG stats, XP, levels, and operator achievements via the coalesced fleet manager.
+func (s *Store) RecordAgentActivity(in AgentActivityInput) error {
+	if s == nil || s.fleetMgr == nil {
+		return errors.New("hive store is not configured")
+	}
+	err := s.fleetMgr.RecordActivity(in, s.lessonsMgr.Count())
+	if err != nil {
+		s.mu.Lock()
+		s.lastPersistErr = err
+		s.mu.Unlock()
+	}
+	return err
+}
+
+// FlushFleet flushes any pending coalesced agent profile updates to disk.
+func (s *Store) FlushFleet() {
+	if s != nil && s.fleetMgr != nil {
+		s.fleetMgr.Flush()
+	}
+}
+
+// AgentProfileQuery returns the operator RPG profile, optional individual agent sheet, and sorted leaderboard (read-only).
+func (s *Store) AgentProfileQuery(agentID string) (ProfileQueryResult, error) {
+	if s == nil || s.fleetMgr == nil {
+		return ProfileQueryResult{}, errors.New("hive store is not configured")
+	}
+	return s.fleetMgr.Query(agentID, s.lessonsMgr.Count(), time.Now().UTC())
+}
+
+// SwarmOverview builds a strictly read-only snapshot of operator RPG state, agent leaderboard, project list, active Kanban board, and cheat-sheet.
+func (s *Store) SwarmOverview(requestedProject string) (SwarmOverview, error) {
+	if s == nil || s.fleetMgr == nil {
+		return SwarmOverview{}, errors.New("hive store is not configured")
+	}
+	now := time.Now().UTC()
+	lessonItems, _ := s.lessonsMgr.List()
+	op, agents, err := s.fleetMgr.SnapshotOverview(len(lessonItems), now)
+	if err != nil {
+		return SwarmOverview{}, err
+	}
+
+	s.mu.Lock()
+	projects := s.discoverProjectsReadOnlyLocked()
+	s.mu.Unlock()
+
+	activeSlug := ""
+	if cleanReq := strings.TrimSpace(requestedProject); cleanReq != "" {
+		activeSlug = SlugifyTarget("", cleanReq)
+		for _, p := range projects {
+			if strings.EqualFold(p.ProjectSlug, cleanReq) {
+				activeSlug = p.ProjectSlug
+				break
+			}
+		}
+	} else if len(projects) > 0 {
+		activeSlug = projects[0].ProjectSlug
+	}
+
+	var activeBoard SwarmBoard
+	if activeSlug != "" {
+		b, bErr := s.loadBoardSnapshotReadOnly(activeSlug)
+		if bErr != nil {
+			return SwarmOverview{}, bErr
+		}
+		if b != nil {
+			activeBoard = *b
+		} else {
+			activeBoard = emptySwarmBoard(activeSlug, "")
+		}
+	} else {
+		activeBoard = emptySwarmBoard("swarm-hq", "")
+	}
+
+	cheatsheet := make([]string, 0, min(6, len(lessonItems)))
+	for i, l := range lessonItems {
+		if i >= 6 {
+			break
+		}
+		cheatsheet = append(cheatsheet, fmt.Sprintf("[%s · %dx] %s", firstNonEmptyString(l.ErrorCode, l.Scope), l.Hits, sanitizeLessonText(l.CorrectUsage, maxLessonTextBytes)))
+	}
+
+	return SwarmOverview{
+		Operator:         op,
+		Agents:           agents,
+		Projects:         projects,
+		ActiveProject:    activeSlug,
+		ActiveBoard:      activeBoard,
+		GlobalCheatsheet: cheatsheet,
+		GeneratedUTC:     now.Format(time.RFC3339),
+	}, nil
+}
+
+func (s *Store) discoverProjectsReadOnlyLocked() []ProjectOverviewSummary {
+	slugSet := make(map[string]struct{})
+	for slug := range s.projects {
+		slugSet[slug] = struct{}{}
+	}
+	for _, slug := range s.boardSlugsReadOnly() {
+		slugSet[slug] = struct{}{}
+	}
+	if s.baseDir != "" {
+		if entries, err := os.ReadDir(s.baseDir); err == nil {
+			for _, entry := range entries {
+				if !entry.IsDir() || entry.Name() == globalLessonsDirName {
+					continue
+				}
+				slugSet[entry.Name()] = struct{}{}
+			}
+		}
+	}
+
+	out := make([]ProjectOverviewSummary, 0, len(slugSet))
+	for slug := range slugSet {
+		summary := ProjectOverviewSummary{ProjectSlug: slug}
+		if pm, err := s.loadExistingLocked("", slug); err == nil && pm != nil {
+			summary.TargetURL = sanitizeBoardTargetURL(pm.TargetURL)
+			summary.TaskMode = pm.TaskMode
+			summary.Project = pm.Stats
+			summary.UpdatedUTC = pm.UpdatedUTC
+		}
+		if b, err := s.loadBoardSnapshotReadOnly(slug); err == nil && b != nil {
+			summary.Board = b.Stats
+			if summary.TargetURL == "" {
+				summary.TargetURL = b.TargetURL
+			}
+			if b.UpdatedUTC > summary.UpdatedUTC {
+				summary.UpdatedUTC = b.UpdatedUTC
+			}
+		}
+		out = append(out, summary)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].UpdatedUTC != out[j].UpdatedUTC {
+			return out[i].UpdatedUTC > out[j].UpdatedUTC
+		}
+		return out[i].ProjectSlug < out[j].ProjectSlug
+	})
+	return out
+}
 
 // ExportRCIBundle builds a privacy-scrubbed, consent-gated upstream RCI² upgrade proposal from existing project memory without mutating state.
 func (s *Store) ExportRCIBundle(targetURL, explicitProject string) (RCIBundle, error) {
@@ -22,9 +286,9 @@ func (s *Store) ExportRCIBundle(targetURL, explicitProject string) (RCIBundle, e
 	}
 	bundle := FormatRCIBundle(pm)
 	if bundle.Eligible {
-		if lessons, lErr := s.ListLessons(); lErr == nil {
+		if items, lErr := s.ListLessons(); lErr == nil {
 			var recurring []AgentLesson
-			for _, l := range lessons {
+			for _, l := range items {
 				if l.Hits >= 2 && len(recurring) < 4 {
 					recurring = append(recurring, l)
 				}
@@ -56,7 +320,10 @@ func FormatRCIBundle(pm ProjectMemory) RCIBundle {
 		"test -z \"$(gofmt -l .)\"",
 		"go vet ./...",
 		"golangci-lint run (0 issues)",
+		"deslop-please --lang go (0 issues)",
 		"go test -race -count=2 ./...",
+		"copatel arena --compare --seed 42",
+		"copatel verify-bundle",
 		"zero external dependencies in go.mod",
 	}
 	mode := pm.EffectiveMode()
@@ -115,9 +382,9 @@ func FormatRCIBundle(pm ProjectMemory) RCIBundle {
 
 	headline := "Architectural & Ergonomics Self-Improvement"
 	if latestCon != nil && strings.TrimSpace(latestCon.SharedHypothesis) != "" {
-		headline = redactSensitiveText(latestCon.SharedHypothesis, 110)
+		headline = lessons.TruncateWordSafe(redactSensitiveText(latestCon.SharedHypothesis, 220), 110)
 	} else if len(engChains) > 0 {
-		headline = redactSensitiveText(engChains[0].Title, 110)
+		headline = lessons.TruncateWordSafe(redactSensitiveText(engChains[0].Title, 220), 110)
 	}
 	bundle.Eligible = true
 	bundle.Reason = "high_leverage_rci_upgrade_ready"
@@ -174,24 +441,6 @@ func FormatRCIBundle(pm ProjectMemory) RCIBundle {
 	return bundle
 }
 
-var (
-	reAnyURI       = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^\s)"'>\]]+`)
-	rePEMBlock     = regexp.MustCompile(`(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----`)
-	rePEMHeader    = regexp.MustCompile(`(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:\s+(?:(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):\s*[^\s]+|[A-Za-z0-9+/=]{2,}))*`)
-	reAuthHeader   = regexp.MustCompile(`(?i)['"]?\bauthorization\b['"]?\s*[:=]\s*['"]?(?:(?:bearer|basic|token|digest|apikey|negotiate)\s+)?['"]?[^\s,;"'\])}]+['"]?`)
-	reAuthScheme   = regexp.MustCompile(`(?i)\b(?:bearer\s+['"]?[^\s,;"'\])}]+['"]?|basic\s+['"]?[A-Za-z0-9+/=_-]{6,}['"]?)`)
-	reSecretKV     = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_])['"]?(?:[A-Za-z0-9_.-]*[_.-])?(?:x-api-key|api[_-]?key|auth[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|client[_-]?secret|vault[_-]?token|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?id|set-cookie|cookie|token|secret|password|passwd|pwd|apikey|credentials?)(?:[_.-][A-Za-z0-9_.-]*)?['"]?\s*[:=]\s*['"]?[^\s,;'")\]}]+['"]?`)
-	reTokenPrefix  = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{6,}|(?i:sk_live_|sk_test_|rk_live_|rk_test_)[^\s,;'")\]]+|gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|(?i:akia|asia)[0-9A-Za-z]{12,}|(?i:aiza)[0-9A-Za-z_-]{10,}|xox[baprs]-[A-Za-z0-9-]+|hvs\.[A-Za-z0-9_-]{4,}|eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}(?:\.[A-Za-z0-9_-]+)?|crt1\.[0-9]{1,12}\.[A-Fa-f0-9]{32}\b|cmn1\.[A-Za-z0-9_-]{1,64}\.[0-9]{1,12}\.[A-Fa-f0-9]{64}\b)`)
-	reEmail        = regexp.MustCompile(`(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}\b`)
-	reWindowsPath  = regexp.MustCompile(`(?i)\b[a-z]:[\\/][^\s,;'")\]}]+`)
-	reUNCPath      = regexp.MustCompile(`\\\\[^\s,;'")\]}]+`)
-	reEmbeddedUnix = regexp.MustCompile(`(?i)(^|[\s=:(,'"])(?:~/(?:[^\s,;'")\]}]+)|/(?:users|home|var|etc|tmp|private|opt|root|mnt|volumes)/[^\s,;'")\]}]+)`)
-	reIPv4         = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?(?:/\d{1,2})?\b`)
-	reIPv6         = regexp.MustCompile(`(?i)\[[0-9a-f:.]+(?:%[A-Za-z0-9_.-]+)?\](?::\d{1,5})?|(^|[^A-Za-z0-9_:])(?:::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,5}(?::(?:\d{1,3}\.){3}\d{1,3})?|(?:\d{1,3}\.){3}\d{1,3})\b|[0-9a-f]{1,4}(?::[0-9a-f]{0,4}){2,7}(?::(?:\d{1,3}\.){3}\d{1,3})?(?:\b|$)|[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6}::)(?:%[A-Za-z0-9_.-]+)?(?:/\d{1,3})?`)
-	reHostCand     = regexp.MustCompile(`\b[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+(?::\d{1,5})?\b`)
-	reSafeSeg      = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
-)
-
 func isEngineeringChainRule(rule, mode string) bool {
 	switch rule {
 	case "perf_architecture_upgrade", "cross_module_dx_upgrade", "compound_engineering_upgrade", "cross_module_signal_convergence":
@@ -229,282 +478,106 @@ func isCopatelRepoTarget(raw string) bool {
 		trimmed == "github.com/proximaca/artex-copatelonline"
 }
 
-func isAllowedCopatelRepoURI(u string) bool {
-	lower := strings.ToLower(strings.TrimSpace(u))
-	const repoBase = "https://github.com/proximaca/artex-copatelonline"
-	if lower == repoBase {
-		return true
-	}
-	if strings.HasPrefix(lower, repoBase+"/") && !strings.ContainsAny(u, "?#@") {
-		return true
-	}
-	return false
-}
-
-func sanitizeRCIEndpoint(raw string) (string, bool) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || strings.Contains(trimmed, "..") || strings.Contains(trimmed, "\\") {
-		return "", false
-	}
-	lowerRaw := strings.ToLower(trimmed)
-	for _, hostLocalPref := range []string{
-		"/users/", "/home/", "/var/", "/etc/", "/tmp/", "/private/", "/opt/", "/root/", "/mnt/", "/volumes/", "c:/",
-	} {
-		if strings.HasPrefix(lowerRaw, hostLocalPref) {
-			return "", false
-		}
-	}
-	if strings.Contains(lowerRaw, "://") {
-		return "", false
-	}
-	clean := normalizeEndpoint(trimmed, "")
-	if clean == "" || clean == "/" || strings.ContainsAny(clean, "?#") {
-		return "", false
-	}
-	segs := strings.Split(strings.TrimPrefix(clean, "/"), "/")
-	for _, seg := range segs {
-		if seg == "" || !reSafeSeg.MatchString(seg) {
-			return "", false
-		}
-	}
-	if len(segs) == 1 {
-		switch clean {
-		case "/Dockerfile", "/docker-compose.yml", "/README.md", "/AGENTS.md", "/.golangci.yml", "/.goreleaser.yaml":
-			return clean, true
-		}
-		if strings.HasSuffix(strings.ToLower(segs[0]), ".go") {
-			return clean, true
-		}
-		return "", false
-	}
-	allowedRoot := false
-	switch segs[0] {
-	case "internal", "cmd", "pkg", "src", "skills", "deploy", ".github":
-		allowedRoot = true
-	}
-	if !allowedRoot {
-		return "", false
-	}
-	lastLower := strings.ToLower(segs[len(segs)-1])
-	for _, ext := range []string{
-		".go", ".py", ".ts", ".tsx", ".rs", ".java", ".c", ".cpp", ".rb",
-		".md", ".yml", ".yaml", ".json", ".service", ".conf", ".html",
-	} {
-		if strings.HasSuffix(lastLower, ext) {
-			return clean, true
-		}
-	}
-	return "", false
-}
-
+func sanitizeRCIEndpoint(raw string) (string, bool) { return lessons.SanitizeRCIEndpoint(raw) }
 func redactSensitiveText(s string, maxBytes int) string {
-	return redactSensitiveTextWithOptions(s, maxBytes, false)
+	return lessons.RedactSensitiveText(s, maxBytes)
 }
-
+func sanitizeLessonIdentifier(raw string, maxBytes int) string {
+	return lessons.SanitizeIdentifier(raw, maxBytes)
+}
+func sanitizeLessonText(raw string, maxBytes int) string { return lessons.SanitizeText(raw, maxBytes) }
 func sanitizeBoardText(raw string, maxBytes int) string {
-	return sanitizeSingleLine(redactSensitiveTextWithOptions(raw, maxBytes, true), maxBytes)
+	return lessons.SanitizeBoardText(raw, maxBytes)
 }
+func safeStorageErr(sentinel error, op, logicalPath string, err error) error {
+	return lessons.SafeStorageErr(sentinel, op, logicalPath, err)
+}
+func sanitizeSingleLine(s string, maxBytes int) string {
+	return lessons.SanitizeSingleLine(s, maxBytes)
+}
+func sanitizeMarkdownCode(s string, maxBytes int) string {
+	return lessons.SanitizeMarkdownCode(s, maxBytes)
+}
+func sanitizeMarkdownInline(s string, maxBytes int) string {
+	return lessons.SanitizeMarkdownInline(s, maxBytes)
+}
+func truncateUTF8(s string, maxBytes int) string { return lessons.TruncateUTF8(s, maxBytes) }
 
-func isSafeRelativeBoardRoute(core string) bool {
-	if !strings.HasPrefix(core, "/") || len(core) <= 1 || strings.HasPrefix(core, "//") {
+func firstNonEmptyString(vals ...string) string { return rpg.FirstNonEmpty(vals...) }
+func xpForCompletedTask(priority string) int    { return rpg.XPForCompletedTask(priority) }
+
+var (
+	xpTaskClaimed   = rpg.ClaimXP()
+	xpSwarmHandoff  = rpg.HandoffXP()
+	xpChainVerified = rpg.ChainVerifiedXP
+)
+
+func addRouteIfMissing(pm *ProjectMemory, route string) bool {
+	if route == "" || len(pm.KnownRoutes) >= maxProjectRoutes || slices.Contains(pm.KnownRoutes, route) {
 		return false
 	}
-	if strings.Contains(core, "..") || strings.ContainsAny(core, "\\?#@") {
-		return false
-	}
-	lower := strings.ToLower(core)
-	for _, hostPref := range []string{
-		"/users/", "/home/", "/var/", "/etc/", "/tmp/", "/private/",
-		"/opt/", "/root/", "/mnt/", "/volumes/", "/proc/", "/sys/",
-		"/usr/", "/bin/", "/sbin/", "/lib/", "/dev/",
-	} {
-		if strings.HasPrefix(lower, hostPref) || lower == strings.TrimSuffix(hostPref, "/") {
-			return false
-		}
-	}
-	for _, seg := range strings.Split(strings.TrimPrefix(core, "/"), "/") {
-		if seg == "" {
-			continue
-		}
-		if isSensitiveHostname(seg) {
-			return false
-		}
-	}
+	pm.KnownRoutes = append(pm.KnownRoutes, route)
 	return true
 }
 
-func redactSensitiveTextWithOptions(s string, maxBytes int, allowRelativeRoutes bool) string {
-	clean := sanitizeSingleLine(s, max(4096, maxBytes*8))
-
-	clean = reAnyURI.ReplaceAllStringFunc(clean, func(m string) string {
-		trimmed := strings.TrimRight(m, ".,;:")
-		suffix := m[len(trimmed):]
-		if isAllowedCopatelRepoURI(trimmed) {
-			return m
-		}
-		return "[redacted-url]" + suffix
-	})
-	clean = rePEMBlock.ReplaceAllString(clean, "[redacted-secret]")
-	clean = rePEMHeader.ReplaceAllString(clean, "[redacted-secret]")
-	clean = reAuthHeader.ReplaceAllString(clean, "[redacted-secret]")
-	clean = reAuthScheme.ReplaceAllString(clean, "[redacted-secret]")
-	clean = reSecretKV.ReplaceAllString(clean, "${1}[redacted-secret]")
-	clean = reTokenPrefix.ReplaceAllString(clean, "[redacted-secret]")
-	clean = reEmail.ReplaceAllString(clean, "[redacted-email]")
-	clean = reUNCPath.ReplaceAllString(clean, "[redacted-endpoint]")
-	clean = reWindowsPath.ReplaceAllString(clean, "[redacted-endpoint]")
-	clean = reEmbeddedUnix.ReplaceAllString(clean, "${1}[redacted-endpoint]")
-
-	words := strings.Fields(clean)
-	for i, w := range words {
-		leadTrim := strings.TrimLeft(w, "([{'\"")
-		lead := w[:len(w)-len(leadTrim)]
-		core := strings.TrimRight(leadTrim, ".,;:)]}'\"")
-		trail := leadTrim[len(core):]
-		if strings.HasPrefix(core, "//") && len(core) > 2 {
-			words[i] = lead + "[redacted-endpoint]" + trail
-		} else if strings.HasPrefix(core, "/") && len(core) > 1 {
-			if safePath, ok := sanitizeRCIEndpoint(core); ok {
-				words[i] = lead + safePath + trail
-			} else if allowRelativeRoutes && isSafeRelativeBoardRoute(core) {
-				words[i] = lead + core + trail
-			} else {
-				words[i] = lead + "[redacted-endpoint]" + trail
-			}
-		}
-	}
-	clean = strings.Join(words, " ")
-
-	clean = reIPv6.ReplaceAllStringFunc(clean, func(m string) string {
-		prefix := ""
-		cand := m
-		if len(cand) > 0 && !isIPv6StartChar(cand[0]) {
-			prefix = cand[:1]
-			cand = cand[1:]
-		}
-		if isIPv6Literal(cand) {
-			return prefix + "[redacted-ip]"
-		}
-		return m
-	})
-	clean = reIPv4.ReplaceAllStringFunc(clean, func(m string) string {
-		hostPart := m
-		if idx := strings.IndexAny(hostPart, ":/"); idx >= 0 {
-			hostPart = hostPart[:idx]
-		}
-		octets := strings.Split(hostPart, ".")
-		if len(octets) != 4 {
-			return m
-		}
-		for _, oc := range octets {
-			n, err := strconv.Atoi(oc)
-			if err != nil || n < 0 || n > 255 {
-				return m
-			}
-		}
-		return "[redacted-ip]"
-	})
-	clean = reHostCand.ReplaceAllStringFunc(clean, func(m string) string {
-		if isSensitiveHostname(m) {
-			return "[redacted-host]"
-		}
-		return m
-	})
-
-	return truncateRedactedSafe(clean, maxBytes)
+// NormalizeRoute canonicalizes an HTTP route or file path using the same rules as ProjectMemory.KnownRoutes.
+func NormalizeRoute(endpoint string) string {
+	return lessons.NormalizeEndpoint(endpoint, "")
 }
 
-func isIPv6StartChar(b byte) bool {
-	return b == '[' || b == ':' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+func normalizeEndpoint(endpoint, targetURL string) string {
+	return lessons.NormalizeEndpoint(endpoint, targetURL)
 }
 
-func isIPv6Literal(s string) bool {
-	if strings.HasPrefix(s, "[") {
-		if ap, err := netip.ParseAddrPort(s); err == nil && ap.Addr().Is6() {
-			return true
-		}
-		if strings.HasSuffix(s, "]") {
-			if addr, err := netip.ParseAddr(s[1 : len(s)-1]); err == nil && addr.Is6() {
-				return true
-			}
-		}
-		return false
+func resourcePrefix(endpoint string) string { return lessons.ResourcePrefix(endpoint) }
+func normalizeSeverity(s string) string     { return lessons.NormalizeSeverity(s) }
+func normalizeResolution(s string) string   { return lessons.NormalizeResolution(s) }
+func inferCategory(explicit, summary, endpoint, mode string) string {
+	return lessons.InferCategory(explicit, summary, endpoint, mode)
+}
+func isEngineeringCategory(cat string) bool { return lessons.IsEngineeringCategory(cat) }
+func isBackendSourceFile(ep string) bool    { return lessons.IsBackendSourceFile(ep) }
+func isSourceCodePath(ep string) bool       { return lessons.IsSourceCodePath(ep) }
+func deriveTestSiblingPath(trimmed, lastSeg string) string {
+	return lessons.DeriveTestSiblingPath(trimmed, lastSeg)
+}
+func isLikelyOpaqueID(s string) bool { return lessons.LooksLikeObjectID(s) }
+
+func effectiveMode(pm *ProjectMemory) string {
+	if pm == nil {
+		return ModeSecurity
 	}
-	if strings.Contains(s, "/") {
-		if pfx, err := netip.ParsePrefix(s); err == nil && pfx.Addr().Is6() {
-			return true
-		}
-		return false
+	if pm.TaskMode == ModeImprove {
+		return ModeImprove
 	}
-	addr, err := netip.ParseAddr(s)
-	return err == nil && addr.Is6()
+	if pm.TaskMode == ModeSecurity {
+		return ModeSecurity
+	}
+	for _, f := range pm.Findings {
+		if isEngineeringCategory(f.Category) || isBackendSourceFile(f.Endpoint) {
+			return ModeImprove
+		}
+	}
+	return ModeSecurity
 }
 
-func isSensitiveHostname(cand string) bool {
-	host := cand
-	hasPort := false
-	if idx := strings.LastIndexByte(host, ':'); idx >= 0 {
-		hasPort = true
-		host = host[:idx]
+func normalizeLayer(explicit, endpoint, category string) string {
+	norm := strings.ToUpper(strings.TrimSpace(explicit))
+	switch norm {
+	case planner.LayerWeb, planner.LayerBackend, planner.LayerInfra, planner.LayerSupplyAccess:
+		return norm
 	}
-	lower := strings.ToLower(host)
-	if lower == "github.com" {
-		return false
+	lower := strings.ToLower(endpoint + " " + category)
+	switch {
+	case strings.Contains(lower, "token_leak") || strings.Contains(lower, "oauth") || strings.Contains(lower, "iam") || strings.Contains(lower, "vault"):
+		return planner.LayerSupplyAccess
+	case strings.Contains(lower, "ssrf") || strings.Contains(lower, "infra") || strings.Contains(lower, "internal"):
+		return planner.LayerInfra
+	case strings.Contains(lower, "/api") || strings.Contains(lower, "graphql") || strings.Contains(lower, "idor"):
+		return planner.LayerBackend
+	default:
+		return planner.LayerWeb
 	}
-	if !hasPort {
-		for _, ext := range []string{
-			".go", ".py", ".ts", ".tsx", ".js", ".jsx", ".rs", ".java", ".c", ".cpp", ".h", ".rb",
-			".md", ".json", ".jsonl", ".yml", ".yaml", ".toml", ".mod", ".sum", ".html", ".css",
-			".svg", ".txt", ".sql", ".proto", ".env", ".tmp", ".salt", ".service", ".conf",
-		} {
-			if strings.HasSuffix(lower, ext) {
-				return false
-			}
-		}
-	}
-	if hasPort {
-		return true
-	}
-	labels := strings.Split(lower, ".")
-	if len(labels) < 2 {
-		return false
-	}
-	allDigits := true
-	for _, lb := range labels {
-		for i := range len(lb) {
-			if lb[i] < '0' || lb[i] > '9' {
-				allDigits = false
-				break
-			}
-		}
-	}
-	if allDigits {
-		return false
-	}
-	tld := labels[len(labels)-1]
-	switch tld {
-	case "internal", "local", "lan", "corp", "intranet", "priv", "private", "home", "arpa",
-		"localhost", "svc", "cluster", "test", "example", "invalid", "onion",
-		"com", "org", "net", "io", "dev", "app", "ai", "co", "cloud", "tech", "xyz",
-		"me", "info", "biz", "edu", "gov", "mil", "eu", "uk", "de", "fr", "ru", "cn",
-		"jp", "br", "in", "au", "ca", "ch", "nl", "se", "no", "fi", "dk", "pl", "it",
-		"es", "kr", "sg", "hk", "tw", "il", "ae", "za", "us", "online", "site", "store", "pro", "gg":
-		return true
-	}
-	if host == lower && len(labels) >= 3 {
-		return true
-	}
-	return false
-}
-
-func truncateRedactedSafe(s string, maxBytes int) string {
-	out := truncateUTF8(s, maxBytes)
-	if openIdx := strings.LastIndex(out, "[redacted-"); openIdx >= 0 {
-		if !strings.Contains(out[openIdx:], "]") {
-			out = strings.TrimSpace(out[:openIdx])
-		}
-	}
-	return out
 }
 
 func deriveSiblingLeads(pm *ProjectMemory, endpoint, sourceFindingID, nowUTC string) []OpenLead {
@@ -519,13 +592,9 @@ func deriveSiblingLeads(pm *ProjectMemory, endpoint, sourceFindingID, nowUTC str
 	if len(segments) == 0 {
 		return nil
 	}
-
 	var added []OpenLead
 	addLead := func(kind, scope, suggested, rationale string, priority float64) {
-		if len(pm.OpenLeads) >= maxProjectLeads {
-			return
-		}
-		if slices.Contains(pm.KnownRoutes, suggested) {
+		if len(pm.OpenLeads) >= maxProjectLeads || slices.Contains(pm.KnownRoutes, suggested) {
 			return
 		}
 		for _, existing := range pm.OpenLeads {
@@ -534,21 +603,13 @@ func deriveSiblingLeads(pm *ProjectMemory, endpoint, sourceFindingID, nowUTC str
 			}
 		}
 		lead := OpenLead{
-			ID:            nextLeadID(pm),
-			Kind:          kind,
-			ResourceScope: scope,
-			SuggestedPath: suggested,
-			Rationale:     rationale,
-			SourceFinding: sourceFindingID,
-			PriorityScore: round3(priority),
-			Status:        "pending",
-			CreatedUTC:    nowUTC,
+			ID: nextLeadID(pm), Kind: kind, ResourceScope: scope, SuggestedPath: suggested,
+			Rationale: rationale, SourceFinding: sourceFindingID, PriorityScore: round3(priority),
+			Status: "pending", CreatedUTC: nowUTC,
 		}
 		pm.OpenLeads = append(pm.OpenLeads, lead)
 		added = append(added, lead)
 	}
-
-	// Source-code engineering sibling leads (e.g. /internal/hive/hive.go -> /internal/hive/hive_test.go + package boundary).
 	if effectiveMode(pm) == ModeImprove && isSourceCodePath(trimmed) {
 		pkgScope := "/"
 		if len(segments) >= 2 {
@@ -556,13 +617,7 @@ func deriveSiblingLeads(pm *ProjectMemory, endpoint, sourceFindingID, nowUTC str
 		}
 		lastSeg := segments[len(segments)-1]
 		if testCand := deriveTestSiblingPath(trimmed, lastSeg); testCand != "" {
-			addLead(
-				"test_sibling",
-				testCand,
-				testCand,
-				fmt.Sprintf("Source file %s flagged; verify unit, -race, and benchmark coverage in %s.", trimmed, testCand),
-				0.90,
-			)
+			addLead("test_sibling", testCand, testCand, fmt.Sprintf("Source file %s flagged; verify unit, -race, and benchmark coverage in %s.", trimmed, testCand), 0.90)
 		}
 		prefix := pkgScope
 		if prefix == "/" {
@@ -572,17 +627,9 @@ func deriveSiblingLeads(pm *ProjectMemory, endpoint, sourceFindingID, nowUTC str
 		if !strings.HasSuffix(strings.ToLower(lastSeg), ".go") {
 			modHint = prefix + "/*"
 		}
-		addLead(
-			"module_sibling",
-			pkgScope,
-			modHint,
-			fmt.Sprintf("File %s modified or flagged; inspect sibling declarations and callers across %s.", trimmed, pkgScope),
-			0.82,
-		)
+		addLead("module_sibling", pkgScope, modHint, fmt.Sprintf("File %s modified or flagged; inspect sibling declarations and callers across %s.", trimmed, pkgScope), 0.82)
 		return added
 	}
-
-	// 1. API version sibling (e.g. /api/v1/orders <-> /api/v2/orders, /api/v3/orders -> /api/v2/orders).
 	for i, seg := range segments {
 		switch strings.ToLower(seg) {
 		case "v1":
@@ -602,63 +649,17 @@ func deriveSiblingLeads(pm *ProjectMemory, endpoint, sourceFindingID, nowUTC str
 			addLead("version_sibling", cand, cand, fmt.Sprintf("Active v3 route %s responded; check legacy v2 handler %s for authorization drift.", trimmed, cand), 0.89)
 		}
 	}
-
-	// 2. Resource sibling action family & BOLA object-ID twin.
 	prefixSegs := segments
 	if len(segments) >= 2 {
 		prefixSegs = segments[:len(segments)-1]
 	}
 	scope := "/" + strings.Join(prefixSegs, "/")
-	if len(segments) >= 2 && looksLikeObjectID(segments[len(segments)-1]) {
+	if len(segments) >= 2 && isLikelyOpaqueID(segments[len(segments)-1]) {
 		bolaCand := scope + "/{cross_tenant_id}"
-		addLead(
-			"bola_object_twin",
-			scope,
-			bolaCand,
-			fmt.Sprintf("Object-ID route %s responded; verify cross-principal BOLA/IDOR isolation on %s with baseline comparison.", trimmed, bolaCand),
-			0.92,
-		)
+		addLead("bola_object_twin", scope, bolaCand, fmt.Sprintf("Object-ID route %s responded; verify cross-principal BOLA/IDOR isolation on %s with baseline comparison.", trimmed, bolaCand), 0.92)
 	}
-	siblingHint := scope + "/{settings|admin|export|status}"
-	addLead(
-		"sibling_surface",
-		scope,
-		siblingHint,
-		fmt.Sprintf("Endpoint %s yielded behavioral signal; inspect neighboring handlers under %s for consistent access controls.", trimmed, scope),
-		0.78,
-	)
-
+	addLead("sibling_surface", scope, scope+"/{settings|admin|export|status}", fmt.Sprintf("Endpoint %s yielded behavioral signal; inspect neighboring handlers under %s for consistent access controls.", trimmed, scope), 0.78)
 	return added
-}
-
-func looksLikeObjectID(seg string) bool {
-	s := strings.TrimSpace(seg)
-	if len(s) == 0 || len(s) > 64 {
-		return false
-	}
-	allDigits := true
-	for _, r := range s {
-		if r < '0' || r > '9' {
-			allDigits = false
-			break
-		}
-	}
-	if allDigits {
-		return true
-	}
-	// UUID v4 / hex object identifier check.
-	if len(s) == 36 && strings.Count(s, "-") == 4 {
-		hexCount := 0
-		for _, r := range strings.ToLower(s) {
-			if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') {
-				hexCount++
-			} else if r != '-' {
-				return false
-			}
-		}
-		return hexCount == 32
-	}
-	return false
 }
 
 func markMatchingLeadsVisited(pm *ProjectMemory, endpoint string) bool {
@@ -674,7 +675,6 @@ func markMatchingLeadsVisited(pm *ProjectMemory, endpoint string) bool {
 			continue
 		}
 		if (pm.OpenLeads[i].Kind == "sibling_surface" || pm.OpenLeads[i].Kind == "module_sibling" || pm.OpenLeads[i].Kind == "bola_object_twin") && inLeadResourceScope(endpoint, pm.OpenLeads[i].ResourceScope) {
-			// Visiting a second distinct route under the same resource scope satisfies sibling exploration!
 			countInScope := 0
 			for _, r := range pm.KnownRoutes {
 				if inLeadResourceScope(r, pm.OpenLeads[i].ResourceScope) {
@@ -744,45 +744,92 @@ func round3(v float64) float64 {
 	return math.Round(v*1000.0) / 1000.0
 }
 
-var markdownInlineReplacer = strings.NewReplacer(
-	"`", "'",
-	"\\", `\\`,
-	"<", "&lt;",
-	">", "&gt;",
-	"*", `\*`,
-	"_", `\_`,
-	"[", `\[`,
-	"]", `\]`,
-)
+func sanitizeRFC3339(raw string) string { return lessons.SanitizeRFC3339(raw) }
 
-func sanitizeSingleLine(s string, maxBytes int) string {
-	clean := strings.Map(func(r rune) rune {
-		if r == '\r' || r == '\n' || r == '\t' || r == '\u0085' || r == '\u2028' || r == '\u2029' {
-			return ' '
-		}
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || unicode.Is(unicode.Cf, r) {
-			return -1
-		}
-		return r
-	}, s)
-	return truncateUTF8(strings.Join(strings.Fields(clean), " "), maxBytes)
-}
-
-func sanitizeMarkdownCode(s string, maxBytes int) string {
-	return strings.ReplaceAll(sanitizeSingleLine(s, maxBytes), "`", "'")
-}
-
-func sanitizeMarkdownInline(s string, maxBytes int) string {
-	return markdownInlineReplacer.Replace(sanitizeSingleLine(s, maxBytes))
-}
-
-func truncateUTF8(s string, maxBytes int) string {
-	trimmed := strings.TrimSpace(s)
-	if len(trimmed) <= maxBytes {
-		return strings.Clone(trimmed)
+func clampPositive(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+		return 0
 	}
-	for maxBytes > 0 && !utf8.RuneStart(trimmed[maxBytes]) {
-		maxBytes--
+	return min(v, maxMetricFloat)
+}
+
+func roundMetric(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
 	}
-	return strings.Clone(strings.TrimSpace(trimmed[:maxBytes]))
+	v = max(-maxMetricFloat, min(v, maxMetricFloat))
+	scaled := math.Round(v * 1000)
+	if math.IsInf(scaled, 0) || math.IsNaN(scaled) {
+		return 0
+	}
+	return scaled / 1000
+}
+
+func clampNonNegInt(v int) int {
+	if v <= 0 {
+		return 0
+	}
+	return min(v, maxCounterInt)
+}
+
+func addClampedInt(cur, delta int) int {
+	c, d := clampNonNegInt(cur), clampNonNegInt(delta)
+	if d > maxCounterInt-c {
+		return maxCounterInt
+	}
+	return c + d
+}
+
+func extractEdgeWeightDeltas(prevSnap, nextSnap graph.Snapshot) map[string]float64 {
+	prevByID := make(map[string]float64, len(prevSnap.Edges))
+	for _, e := range prevSnap.Edges {
+		prevByID[e.ID] = e.Weight
+	}
+	deltas, changedTypes := make(map[string]float64), make(map[string]float64)
+	for _, e := range nextSnap.Edges {
+		if math.IsNaN(e.Weight) || math.IsInf(e.Weight, 0) || e.Weight <= 0 {
+			continue
+		}
+		if prevW, ok := prevByID[e.ID]; !ok || math.Abs(e.Weight-prevW) > 1e-9 {
+			deltas[e.ID] = e.Weight
+			if e.EdgeType != "" {
+				changedTypes[e.EdgeType] = e.Weight
+			}
+		}
+	}
+	for et, w := range changedTypes {
+		uniform := true
+		for _, e := range nextSnap.Edges {
+			if e.EdgeType == et && math.Abs(e.Weight-w) > 1e-9 {
+				uniform = false
+				break
+			}
+		}
+		if uniform {
+			deltas[et] = w
+		}
+	}
+	return deltas
+}
+
+func classifyRejectBucket(reason string) string {
+	lower := strings.ToLower(strings.TrimSpace(reason))
+	switch {
+	case strings.Contains(lower, "graphql introspection"):
+		return "graphql_introspection_decoy"
+	case strings.Contains(lower, "banner-only"):
+		return "banner_noise"
+	case strings.Contains(lower, "missing target_url"):
+		return "incomplete_bundle"
+	case strings.Contains(lower, "require_baseline_proof") || strings.Contains(lower, "controlsample") || strings.Contains(lower, "control_sample"):
+		return "missing_baseline_control_sample"
+	case strings.Contains(lower, "error response"):
+		return "error_body"
+	case strings.Contains(lower, "status"):
+		return "non_2xx_status"
+	case strings.Contains(lower, "lacks verifiable"):
+		return "short_body"
+	default:
+		return "no_exploit_indicator"
+	}
 }

@@ -35,15 +35,20 @@ const (
 	// ChunkBodyDiff labels the response body and differential baseline digest evidence chunk.
 	ChunkBodyDiff = "body_diff"
 
-	dstGenesis    = "cpr1:genesis:\x00"
-	dstReq        = "cpr1:req:\x00"
-	dstResp       = "cpr1:resp:\x00"
-	dstBase       = "cpr1:base:\x00"
-	dstVerdict    = "cpr1:verdict:\x00"
-	dstReceipt    = "cpr1:receipt:\x00"
-	dstWitness    = "cpr1:witness:\x00"
-	dstSign       = "cpr1:sig:\x00"
-	dstBundleSign = "cpr1:bundle-sig:\x00"
+	dstGenesis       = "cpr1:genesis:\x00"
+	dstReq           = "cpr1:req:\x00"
+	dstResp          = "cpr1:resp:\x00"
+	dstBase          = "cpr1:base:\x00"
+	dstVerdict       = "cpr1:verdict:\x00"
+	dstReceipt       = "cpr1:receipt:\x00"
+	dstWitness       = "cpr1:witness:\x00"
+	dstSign          = "cpr1:sig:\x00"
+	dstBundleSign    = "cpr1:bundle-sig:\x00"
+	dstWireWitness   = "cpr1:wire:\x00"
+	dstWitnessAttest = "cpr1:witness-attest:\x00"
+
+	// CaptureSourceProxyWire identifies an HTTP exchange captured directly off the TCP/TLS socket by a wire proxy.
+	CaptureSourceProxyWire = "proxy_wire"
 
 	merkleLeafPrefix = byte(0x00)
 	merkleNodePrefix = byte(0x01)
@@ -95,6 +100,27 @@ type EvidenceChunk struct {
 	MerklePath []string `json:"merkle_path,omitempty"`
 }
 
+// WireWitness binds TCP/TLS transport metadata captured by a wire proxy into a Receipt.
+type WireWitness struct {
+	CaptureSource     string `json:"capture_source"`
+	CaptureID         string `json:"capture_id,omitempty"`
+	BaselineCaptureID string `json:"baseline_capture_id,omitempty"`
+	TLSSNI            string `json:"tls_sni,omitempty"`
+	TLSPeerCertSHA256 string `json:"tls_peer_cert_sha256,omitempty"`
+	PeerIP            string `json:"peer_ip,omitempty"`
+	WireReqSHA256     string `json:"wire_req_sha256,omitempty"`
+	WireRespSHA256    string `json:"wire_resp_sha256,omitempty"`
+}
+
+// WitnessAttestation records an independent Ed25519 co-signature over a Receipt or Bundle Merkle root.
+type WitnessAttestation struct {
+	Kind         string `json:"kind"`
+	WitnessID    string `json:"witness_id"`
+	PubKeyHex    string `json:"pubkey_hex"`
+	SignatureHex string `json:"signature_hex"`
+	SignedAtUTC  string `json:"signed_at_utc"`
+}
+
 // canonicalChunkOrder defines the fixed 4-leaf semantic split order for every receipt.
 var canonicalChunkOrder = [4]string{
 	ChunkRequestLine,
@@ -103,17 +129,24 @@ var canonicalChunkOrder = [4]string{
 	ChunkBodyDiff,
 }
 
-// appendUint64BE appends an 8-byte big-endian unsigned integer.
-func appendUint64BE(dst []byte, v uint64) []byte {
-	var buf [8]byte
-	binary.BigEndian.PutUint64(buf[:], v)
-	return append(dst, buf[:]...)
-}
-
 // sha256Tagged hashes a null-terminated domain separation tag followed by injective length-prefixed parts.
 func sha256Tagged(dst string, parts ...[]byte) [32]byte {
+	total := len(dst)
+	for _, p := range parts {
+		total += 8 + len(p)
+	}
+	if total <= 512 {
+		var buf [512]byte
+		n := copy(buf[:], dst)
+		for _, p := range parts {
+			binary.BigEndian.PutUint64(buf[n:], uint64(len(p)))
+			n += 8
+			n += copy(buf[n:], p)
+		}
+		return sha256.Sum256(buf[:n])
+	}
 	h := sha256.New()
-	_, _ = h.Write([]byte(dst))
+	_, _ = io.WriteString(h, dst)
 	var lenBuf [8]byte
 	for _, p := range parts {
 		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(p)))
@@ -121,8 +154,85 @@ func sha256Tagged(dst string, parts ...[]byte) [32]byte {
 		_, _ = h.Write(p)
 	}
 	var out [32]byte
-	copy(out[:], h.Sum(nil))
+	h.Sum(out[:0])
 	return out
+}
+
+func hexEqual32(digest [32]byte, hexStr string) bool {
+	if len(hexStr) != 64 {
+		return false
+	}
+	var buf [64]byte
+	hex.Encode(buf[:], digest[:])
+	return string(buf[:]) == hexStr
+}
+
+func encodeHash32(digest [32]byte) string {
+	var buf [64]byte
+	hex.Encode(buf[:], digest[:])
+	return string(buf[:])
+}
+
+func normalizeWireWitness(w WireWitness) WireWitness {
+	return WireWitness{
+		CaptureSource:     strings.TrimSpace(w.CaptureSource),
+		CaptureID:         strings.TrimSpace(w.CaptureID),
+		BaselineCaptureID: strings.TrimSpace(w.BaselineCaptureID),
+		TLSSNI:            strings.TrimSpace(w.TLSSNI),
+		TLSPeerCertSHA256: strings.ToLower(strings.TrimSpace(w.TLSPeerCertSHA256)),
+		PeerIP:            strings.TrimSpace(w.PeerIP),
+		WireReqSHA256:     strings.ToLower(strings.TrimSpace(w.WireReqSHA256)),
+		WireRespSHA256:    strings.ToLower(strings.TrimSpace(w.WireRespSHA256)),
+	}
+}
+
+func computeWireWitnessHash(w WireWitness) ([32]byte, error) {
+	norm := normalizeWireWitness(w)
+	var buf bytes.Buffer
+	buf.Grow(256)
+	buf.WriteByte('{')
+	first := true
+	writeField := func(key, val string) error {
+		if val == "" {
+			return nil
+		}
+		if !first {
+			buf.WriteByte(',')
+		}
+		first = false
+		buf.WriteByte('"')
+		buf.WriteString(key)
+		buf.WriteString(`":`)
+		return writeCanonicalString(&buf, val)
+	}
+	// Exact RFC 8785 lexicographical key order.
+	for _, kv := range [][2]string{
+		{"baseline_capture_id", norm.BaselineCaptureID},
+		{"capture_id", norm.CaptureID},
+		{"capture_source", norm.CaptureSource},
+		{"peer_ip", norm.PeerIP},
+		{"tls_peer_cert_sha256", norm.TLSPeerCertSHA256},
+		{"tls_sni", norm.TLSSNI},
+		{"wire_req_sha256", norm.WireReqSHA256},
+		{"wire_resp_sha256", norm.WireRespSHA256},
+	} {
+		if kv[0] == "capture_source" {
+			if !first {
+				buf.WriteByte(',')
+			}
+			first = false
+			buf.WriteString(`"capture_source":`)
+			if err := writeCanonicalString(&buf, kv[1]); err != nil {
+				return [32]byte{}, err
+			}
+			continue
+		}
+		if err := writeField(kv[0], kv[1]); err != nil {
+			return [32]byte{}, err
+		}
+	}
+	buf.WriteByte('}')
+	return sha256Tagged(dstWireWitness, buf.Bytes()), nil
 }
 
 // GenesisHash computes the deterministic domain-separated chain genesis root for a project exploration.
@@ -290,23 +400,29 @@ func writeCanonicalString(buf *bytes.Buffer, s string) error {
 
 // MerkleLeafHash computes the RFC 6962 domain-separated leaf hash SHA256(0x00 || data).
 func MerkleLeafHash(data []byte) [32]byte {
+	if len(data) <= 255 {
+		var buf [256]byte
+		buf[0] = merkleLeafPrefix
+		n := 1 + copy(buf[1:], data)
+		return sha256.Sum256(buf[:n])
+	}
 	h := sha256.New()
-	_, _ = h.Write([]byte{merkleLeafPrefix})
+	var p [1]byte
+	p[0] = merkleLeafPrefix
+	_, _ = h.Write(p[:])
 	_, _ = h.Write(data)
 	var out [32]byte
-	copy(out[:], h.Sum(nil))
+	h.Sum(out[:0])
 	return out
 }
 
 // MerkleNodeHash computes the RFC 6962 domain-separated interior node hash SHA256(0x01 || left || right).
 func MerkleNodeHash(left, right [32]byte) [32]byte {
-	h := sha256.New()
-	_, _ = h.Write([]byte{merkleNodePrefix})
-	_, _ = h.Write(left[:])
-	_, _ = h.Write(right[:])
-	var out [32]byte
-	copy(out[:], h.Sum(nil))
-	return out
+	var buf [65]byte
+	buf[0] = merkleNodePrefix
+	copy(buf[1:33], left[:])
+	copy(buf[33:65], right[:])
+	return sha256.Sum256(buf[:])
 }
 
 // ComputeMerkleRoot computes the exact RFC 6962 binary Merkle tree hash over pre-hashed leaf digests.
@@ -474,7 +590,36 @@ func normalizeHeaders(in map[string]string) map[string]string {
 }
 
 func computeChunkLeafHash(label string, salt []byte, content string) [32]byte {
-	witness := sha256Tagged(dstWitness, []byte(label), salt, []byte(content))
+	total := len(dstWitness) + 8 + len(label) + 8 + len(salt) + 8 + len(content)
+	var witness [32]byte
+	if total <= 512 {
+		var buf [512]byte
+		n := copy(buf[:], dstWitness)
+		binary.BigEndian.PutUint64(buf[n:], uint64(len(label)))
+		n += 8
+		n += copy(buf[n:], label)
+		binary.BigEndian.PutUint64(buf[n:], uint64(len(salt)))
+		n += 8
+		n += copy(buf[n:], salt)
+		binary.BigEndian.PutUint64(buf[n:], uint64(len(content)))
+		n += 8
+		n += copy(buf[n:], content)
+		witness = sha256.Sum256(buf[:n])
+	} else {
+		h := sha256.New()
+		_, _ = io.WriteString(h, dstWitness)
+		var lenBuf [8]byte
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(label)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = io.WriteString(h, label)
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(salt)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write(salt)
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(content)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = io.WriteString(h, content)
+		h.Sum(witness[:0])
+	}
 	return MerkleLeafHash(witness[:])
 }
 

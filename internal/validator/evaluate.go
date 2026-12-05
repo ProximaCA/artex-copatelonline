@@ -53,18 +53,19 @@ type ControlSample struct {
 
 // EvidenceBundle carries raw HTTP request/response artifacts attached to a candidate finding.
 type EvidenceBundle struct {
-	TargetURL      string            `json:"target_url"`
-	Layer          string            `json:"layer"`
-	Method         string            `json:"method"`
-	AssetTier      string            `json:"asset_tier,omitempty"`
-	HTTPMethod     string            `json:"http_method"`
-	StatusCode     int               `json:"status_code"`
-	RequestRaw     string            `json:"request_raw"`
-	ResponseBody   string            `json:"response_body"`
-	ResponseHeader map[string]string `json:"response_headers,omitempty"`
-	Baseline       *ControlSample    `json:"baseline,omitempty"`
-	ClaimedLossUSD float64           `json:"claimed_loss_usd,omitempty"`
-	ChainDepth     int               `json:"chain_depth,omitempty"`
+	TargetURL         string            `json:"target_url"`
+	Layer             string            `json:"layer"`
+	Method            string            `json:"method"`
+	AssetTier         string            `json:"asset_tier,omitempty"`
+	HTTPMethod        string            `json:"http_method"`
+	StatusCode        int               `json:"status_code"`
+	RequestRaw        string            `json:"request_raw"`
+	ResponseBody      string            `json:"response_body"`
+	ResponseHeader    map[string]string `json:"response_headers,omitempty"`
+	Baseline          *ControlSample    `json:"baseline,omitempty"`
+	SecondControlBody string            `json:"second_control_body,omitempty"`
+	ClaimedLossUSD    float64           `json:"claimed_loss_usd,omitempty"`
+	ChainDepth        int               `json:"chain_depth,omitempty"`
 }
 
 // UnmarshalJSON decodes EvidenceBundle while accepting common agent field aliases (target/url, verb, status, request, response/body).
@@ -123,6 +124,7 @@ type Verdict struct {
 	ExpectedValueUSD      float64        `json:"expected_value_usd"`
 	GoodhartRatio         float64        `json:"goodhart_ratio"`
 	SignalsMatched        []string       `json:"signals_matched,omitempty"`
+	Warnings              []string       `json:"warnings,omitempty"`
 	Receipt               *proof.Receipt `json:"receipt,omitempty"`
 	ReceiptError          string         `json:"receipt_error,omitempty"`
 }
@@ -272,6 +274,24 @@ func sealVerdictIfConfigured(ev EvidenceBundle, v Verdict, opts EvalOptions) Ver
 }
 
 func evaluateCore(ev EvidenceBundle, opts EvalOptions) Verdict {
+	var warnings []string
+	if normLayer, w := NormalizeLayer(ev.Layer); normLayer != "" {
+		ev.Layer = normLayer
+		if w != "" {
+			warnings = append(warnings, w)
+		}
+	} else if w != "" {
+		warnings = append(warnings, w)
+	}
+	if normMethod, w := NormalizeMethod(ev.Method); normMethod != "" {
+		ev.Method = normMethod
+		if w != "" {
+			warnings = append(warnings, w)
+		}
+	} else if w != "" {
+		warnings = append(warnings, w)
+	}
+
 	tier, confidence := resolveCriticality(ev.TargetURL, ev.AssetTier)
 	targetClean := strings.TrimSpace(ev.TargetURL)
 	methodClean := strings.TrimSpace(ev.HTTPMethod)
@@ -285,6 +305,7 @@ func evaluateCore(ev EvidenceBundle, opts EvalOptions) Verdict {
 			Reason:                "missing target_url, http_method, raw HTTP request, or valid HTTP status code in evidence bundle",
 			ResolvedAssetTier:     tier,
 			CriticalityConfidence: confidence,
+			Warnings:              warnings,
 		}
 	}
 	if ev.StatusCode >= 300 {
@@ -293,6 +314,7 @@ func evaluateCore(ev EvidenceBundle, opts EvalOptions) Verdict {
 			Reason:                fmt.Sprintf("non-exploitable HTTP status %d without state-change proof", ev.StatusCode),
 			ResolvedAssetTier:     tier,
 			CriticalityConfidence: confidence,
+			Warnings:              warnings,
 		}
 	}
 	if isErrorOnlyJSON(bodyRaw) {
@@ -301,6 +323,7 @@ func evaluateCore(ev EvidenceBundle, opts EvalOptions) Verdict {
 			Reason:                "error response body lacks state-change or disclosure proof",
 			ResolvedAssetTier:     tier,
 			CriticalityConfidence: confidence,
+			Warnings:              warnings,
 		}
 	}
 
@@ -346,6 +369,7 @@ func evaluateCore(ev EvidenceBundle, opts EvalOptions) Verdict {
 			Reason:                "rci policy require_baseline_proof demands a differential baseline ControlSample for role, header, or CORS proofs",
 			ResolvedAssetTier:     tier,
 			CriticalityConfidence: confidence,
+			Warnings:              warnings,
 		}
 	}
 
@@ -356,6 +380,7 @@ func evaluateCore(ev EvidenceBundle, opts EvalOptions) Verdict {
 				Reason:                "graphql introspection-only response lacks data exposure proof",
 				ResolvedAssetTier:     tier,
 				CriticalityConfidence: confidence,
+				Warnings:              warnings,
 			}
 		}
 		for _, weak := range weakBannerOnlyMarkers {
@@ -365,6 +390,7 @@ func evaluateCore(ev EvidenceBundle, opts EvalOptions) Verdict {
 					Reason:                "banner-only or missing-header noise rejected (zero exploit proof)",
 					ResolvedAssetTier:     tier,
 					CriticalityConfidence: confidence,
+					Warnings:              warnings,
 				}
 			}
 		}
@@ -374,6 +400,7 @@ func evaluateCore(ev EvidenceBundle, opts EvalOptions) Verdict {
 				Reason:                "response body lacks verifiable impact indicators",
 				ResolvedAssetTier:     tier,
 				CriticalityConfidence: confidence,
+				Warnings:              warnings,
 			}
 		}
 		return Verdict{
@@ -381,6 +408,7 @@ func evaluateCore(ev EvidenceBundle, opts EvalOptions) Verdict {
 			Reason:                "no concrete exploitation indicator matched in HTTP response",
 			ResolvedAssetTier:     tier,
 			CriticalityConfidence: confidence,
+			Warnings:              warnings,
 		}
 	}
 
@@ -417,6 +445,70 @@ func evaluateCore(ev EvidenceBundle, opts EvalOptions) Verdict {
 		ExpectedValueUSD:      expectedVal,
 		GoodhartRatio:         gh,
 		SignalsMatched:        signals,
+		Warnings:              warnings,
+	}
+}
+
+// NormalizeLayer maps common LLM layer synonyms (e.g. "WEB", "API", "BACKEND", "INFRA", "SUPPLY")
+// to canonical stack layers while returning a non-blocking warning instead of failing closed.
+func NormalizeLayer(raw string) (canonical string, warning string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", ""
+	}
+	upper := strings.ToUpper(strings.ReplaceAll(trimmed, "-", "_"))
+	switch upper {
+	case planner.LayerWeb, planner.LayerBackend, planner.LayerInfra, planner.LayerSupplyAccess:
+		return upper, ""
+	case "WEB", "FRONTEND", "CLIENT", "UI", "L1":
+		return planner.LayerWeb, fmt.Sprintf("normalized layer %q -> %q", trimmed, planner.LayerWeb)
+	case "API", "BACKEND", "APP", "APPLICATION", "SERVICE", "GRAPHQL", "REST", "L2":
+		return planner.LayerBackend, fmt.Sprintf("normalized layer %q -> %q", trimmed, planner.LayerBackend)
+	case "INFRA", "INFRASTRUCTURE", "CLOUD", "NETWORK", "K8S", "KUBERNETES", "L3":
+		return planner.LayerInfra, fmt.Sprintf("normalized layer %q -> %q", trimmed, planner.LayerInfra)
+	case "SUPPLY", "SUPPLY_ACCESS", "SUPPLY_CHAIN", "IAM", "SECRETS", "AUTH", "STORAGE", "L4":
+		return planner.LayerSupplyAccess, fmt.Sprintf("normalized layer %q -> %q", trimmed, planner.LayerSupplyAccess)
+	default:
+		return trimmed, fmt.Sprintf("unrecognized layer %q; using default loss calibration", trimmed)
+	}
+}
+
+// NormalizeMethod maps common LLM method/vulnerability synonyms (e.g. "IDOR"/"BOLA"->"authz",
+// "SQLI"->"injection", "SSRF"->"ssrf") to canonical categories with non-blocking warnings.
+func NormalizeMethod(raw string) (canonical string, warning string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", ""
+	}
+	upper := strings.ToUpper(strings.ReplaceAll(trimmed, "-", "_"))
+	switch upper {
+	case MethodKnownSig, MethodConfigEnum, MethodLogicChain:
+		return upper, ""
+	case "KNOWN_SIG", "KNOWN_CVE", "CVE", "M1":
+		return MethodKnownSig, fmt.Sprintf("normalized method %q -> %q", trimmed, MethodKnownSig)
+	case "CONFIG_ENUM", "CONFIG", "ENUM", "M2":
+		return MethodConfigEnum, fmt.Sprintf("normalized method %q -> %q", trimmed, MethodConfigEnum)
+	case "LOGIC_CHAIN", "CHAIN", "LOGIC", "M3":
+		return MethodLogicChain, fmt.Sprintf("normalized method %q -> %q", trimmed, MethodLogicChain)
+	}
+	lower := strings.ToLower(strings.ReplaceAll(trimmed, "-", "_"))
+	switch lower {
+	case "authz", "injection", "ssrf", "authn", "cors", "race":
+		return lower, ""
+	case "idor", "bola", "bfla", "auth_bypass", "broken_access", "access_control":
+		return "authz", fmt.Sprintf("normalized method %q -> %q", trimmed, "authz")
+	case "sqli", "sql_injection", "nosqli", "cmdi", "rce", "ssti", "xss":
+		return "injection", fmt.Sprintf("normalized method %q -> %q", trimmed, "injection")
+	case "oob", "callback", "metadata":
+		return "ssrf", fmt.Sprintf("normalized method %q -> %q", trimmed, "ssrf")
+	case "jwt", "oauth", "session", "auth":
+		return "authn", fmt.Sprintf("normalized method %q -> %q", trimmed, "authn")
+	case "csrf", "open_redirect":
+		return "cors", fmt.Sprintf("normalized method %q -> %q", trimmed, "cors")
+	case "toctou", "race_condition", "double_spend":
+		return "race", fmt.Sprintf("normalized method %q -> %q", trimmed, "race")
+	default:
+		return trimmed, fmt.Sprintf("unrecognized method %q; using default prior", trimmed)
 	}
 }
 
@@ -527,10 +619,14 @@ func methodPrior(method string) float64 {
 	switch strings.ToUpper(strings.TrimSpace(method)) {
 	case MethodKnownSig:
 		return 0.85
-	case MethodConfigEnum:
+	case MethodConfigEnum, "AUTHZ", "CORS":
 		return 0.65
 	case MethodLogicChain:
 		return 0.45
+	case "INJECTION", "AUTHN":
+		return 0.70
+	case "SSRF", "RACE":
+		return 0.55
 	default:
 		return 0.60
 	}

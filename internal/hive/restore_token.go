@@ -117,6 +117,51 @@ func (r *RestoreInput) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// TaskResumeResult delivers a single Kanban task's persisted ResumeBody alongside project WarmContext (read-only).
+type TaskResumeResult struct {
+	ProjectSlug string          `json:"project_slug"`
+	Task        SwarmTask       `json:"task"`
+	ResumeBody  *TaskResumeBody `json:"resume_body,omitempty"`
+	WarmContext WarmContext     `json:"warm_context"`
+}
+
+// RestoreTaskContext loads a Kanban task's structured ResumeBody and project WarmContext strictly read-only.
+func (s *Store) RestoreTaskContext(projectSlug, taskID string) (TaskResumeResult, error) {
+	if s == nil {
+		return TaskResumeResult{}, errors.New("hive store is not configured")
+	}
+	slug := SlugifyTarget("", projectSlug)
+	cleanTaskID := sanitizeLessonIdentifier(taskID, 32)
+	if cleanTaskID == "" {
+		return TaskResumeResult{}, ErrTaskNotFound
+	}
+	board, err := s.loadBoardSnapshotReadOnly(slug)
+	if err != nil {
+		return TaskResumeResult{}, err
+	}
+	if board == nil {
+		return TaskResumeResult{}, ErrTaskNotFound
+	}
+	idx := findTaskIndex(board.Tasks, cleanTaskID)
+	if idx < 0 {
+		return TaskResumeResult{}, ErrTaskNotFound
+	}
+	task := cloneSwarmTask(board.Tasks[idx])
+	s.mu.Lock()
+	warm, _, _ := s.buildWarmContextReadOnlyLocked(&ExplorationCheckpoint{
+		ExplorationID: DefaultExplorationID(slug),
+		ProjectSlug:   slug,
+		TargetURL:     board.TargetURL,
+	}, 8, time.Now().UTC())
+	s.mu.Unlock()
+	return TaskResumeResult{
+		ProjectSlug: slug,
+		Task:        task,
+		ResumeBody:  cloneTaskResumeBody(task.ResumeBody),
+		WarmContext: warm,
+	}, nil
+}
+
 // RestoreResult packages the validated checkpoint, refreshed RestoreHook, hydrated WarmContext, and estimated token savings.
 type RestoreResult struct {
 	Restored             bool                   `json:"restored"`

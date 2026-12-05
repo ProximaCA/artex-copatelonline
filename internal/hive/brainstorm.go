@@ -6,6 +6,7 @@ import (
 	"math"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -132,13 +133,18 @@ func (s *Store) Brainstorm(in BrainstormInput) (BarSession, error) {
 
 	nowUTC := time.Now().UTC().Format(time.RFC3339)
 	action := strings.ToLower(strings.TrimSpace(in.Action))
-	if action == "" {
+	switch action {
+	case "":
 		action = "status"
+	case "start":
+		action = "open"
+	case "consensus":
+		action = "converge"
 	}
 	switch action {
 	case "open", "propose", "vote", "support", "endorse", "challenge", "converge", "status":
 	default:
-		return BarSession{}, fmt.Errorf("invalid brainstorm action %q (expected open, propose, vote, converge, or status)", in.Action)
+		return BarSession{}, fmt.Errorf("invalid brainstorm action %q (expected open/start, propose, vote, converge/consensus, or status)", in.Action)
 	}
 
 	var (
@@ -273,6 +279,7 @@ func (s *Store) Brainstorm(in BrainstormInput) (BarSession, error) {
 		}
 		prop.PheromoneScore = computePheromone(prop, pm)
 		bar.Proposals = append(bar.Proposals, prop)
+		bar.LastProposalID = prop.ID
 
 		// Advance speaking turn round-robin to the next unspoken seat without interrupting remaining seats.
 		advanceSpeakingSeat(bar)
@@ -286,7 +293,9 @@ func (s *Store) Brainstorm(in BrainstormInput) (BarSession, error) {
 			rollback()
 			return BarSession{}, err
 		}
-		return cloneBarSession(bar), nil
+		out := cloneBarSession(bar)
+		out.Seats = nil
+		return out, nil
 
 	case "vote", "support", "endorse", "challenge":
 		bar, err := findBarMutable(pm, in.BarID)
@@ -347,7 +356,9 @@ func (s *Store) Brainstorm(in BrainstormInput) (BarSession, error) {
 			rollback()
 			return BarSession{}, err
 		}
-		return cloneBarSession(bar), nil
+		out := cloneBarSession(bar)
+		out.Seats = nil
+		return out, nil
 
 	case "converge":
 		bar, err := findBarMutable(pm, in.BarID)
@@ -355,7 +366,9 @@ func (s *Store) Brainstorm(in BrainstormInput) (BarSession, error) {
 			return BarSession{}, err
 		}
 		if bar.Status == "converged" && bar.Consensus != nil {
-			return cloneBarSession(bar), nil
+			out := cloneBarSession(bar)
+			out.Seats = nil
+			return out, nil
 		}
 		sortProposalsByPheromone(bar.Proposals)
 		bar.Consensus = buildConsensus(bar, pm, nowUTC)
@@ -370,7 +383,9 @@ func (s *Store) Brainstorm(in BrainstormInput) (BarSession, error) {
 			rollback()
 			return BarSession{}, err
 		}
-		return cloneBarSession(bar), nil
+		out := cloneBarSession(bar)
+		out.Seats = nil
+		return out, nil
 
 	default: // "status"
 		bar, err := findBarMutable(pm, in.BarID)
@@ -644,6 +659,9 @@ func normalizeRole(s string) string {
 
 func cloneBarSession(b *BarSession) BarSession {
 	out := *b
+	if out.BarID == "" {
+		out.BarID = out.ID
+	}
 	out.Seats = slices.Clone(b.Seats)
 	out.Proposals = make([]BarProposal, len(b.Proposals))
 	for i, p := range b.Proposals {
@@ -726,46 +744,36 @@ func resolveItemWithChange(pm *ProjectMemory, id, status string) (bool, bool) {
 }
 
 func parseIDNumber(id, prefix string) int {
-	if !strings.HasPrefix(id, prefix) {
+	suffix, ok := strings.CutPrefix(id, prefix)
+	if !ok || suffix == "" {
 		return 0
 	}
-	suffix := id[len(prefix):]
-	if suffix == "" {
-		return 0
+	if n, err := strconv.Atoi(suffix); err == nil && n > 0 {
+		return n
 	}
-	n := 0
-	for i := range len(suffix) {
-		c := suffix[i]
-		if c < '0' || c > '9' {
-			return 0
-		}
-		n = n*10 + int(c-'0')
-	}
-	return n
+	return 0
 }
 
 func nextFindingID(pm *ProjectMemory) string {
-	maxNum := 0
+	n := 0
 	for _, f := range pm.Findings {
-		maxNum = max(maxNum, parseIDNumber(f.ID, "F-"))
+		n = max(n, parseIDNumber(f.ID, "F-"))
 	}
-	return fmt.Sprintf("F-%03d", maxNum+1)
+	return fmt.Sprintf("F-%03d", n+1)
 }
-
 func nextLeadID(pm *ProjectMemory) string {
-	maxNum := 0
+	n := 0
 	for _, l := range pm.OpenLeads {
-		maxNum = max(maxNum, parseIDNumber(l.ID, "LEAD-"))
+		n = max(n, parseIDNumber(l.ID, "LEAD-"))
 	}
-	return fmt.Sprintf("LEAD-%03d", maxNum+1)
+	return fmt.Sprintf("LEAD-%03d", n+1)
 }
-
 func nextChainID(pm *ProjectMemory) string {
-	maxNum := 0
+	n := 0
 	for _, c := range pm.Chains {
-		maxNum = max(maxNum, parseIDNumber(c.ID, "CHAIN-"))
+		n = max(n, parseIDNumber(c.ID, "CHAIN-"))
 	}
-	return fmt.Sprintf("CHAIN-%03d", maxNum+1)
+	return fmt.Sprintf("CHAIN-%03d", n+1)
 }
 
 func evictOldestFinding(pm *ProjectMemory) {
@@ -786,4 +794,56 @@ func evictOldestFinding(pm *ProjectMemory) {
 			pm.OpenLeads[i].SourceFinding = ""
 		}
 	}
+}
+
+func recordProjectDeadEnd(pm *ProjectMemory, probe DeadEndProbe) bool {
+	cleaned := sanitizeDeadEndProbes([]DeadEndProbe{probe}, 1)
+	if len(cleaned) == 0 {
+		return false
+	}
+	d := cleaned[0]
+	for i := range pm.DeadEnds {
+		if pm.DeadEnds[i].Endpoint == d.Endpoint && pm.DeadEnds[i].Method == d.Method {
+			pm.DeadEnds[i] = d
+			return true
+		}
+	}
+	if len(pm.DeadEnds) >= 128 {
+		pm.DeadEnds = pm.DeadEnds[1:]
+	}
+	pm.DeadEnds = append(pm.DeadEnds, d)
+	return true
+}
+
+func mergeEnvProfile(pm *ProjectMemory, in *EnvProfile) bool {
+	if pm == nil || in == nil {
+		return false
+	}
+	var cur EnvProfile
+	if pm.EnvProfile != nil {
+		cur = *pm.EnvProfile
+		cur.Principals, cur.StackHints = slices.Clone(pm.EnvProfile.Principals), slices.Clone(pm.EnvProfile.StackHints)
+	}
+	changed := false
+	set := func(dst *string, raw string) {
+		if v := sanitizeSingleLine(raw, 80); v != "" && v != *dst {
+			*dst, changed = v, true
+		}
+	}
+	addSlice := func(dst *[]string, items []string) {
+		for _, item := range items {
+			if v := sanitizeSingleLine(item, 64); v != "" && len(*dst) < 16 && !slices.Contains(*dst, v) {
+				*dst, changed = append(*dst, v), true
+			}
+		}
+	}
+	set(&cur.WAFDetected, in.WAFDetected)
+	set(&cur.RateLimitHint, in.RateLimitHint)
+	set(&cur.AuthScheme, in.AuthScheme)
+	addSlice(&cur.Principals, in.Principals)
+	addSlice(&cur.StackHints, in.StackHints)
+	if changed {
+		pm.EnvProfile = &cur
+	}
+	return changed
 }

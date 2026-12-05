@@ -67,17 +67,30 @@ func (b *nodeBitset) orWith(o nodeBitset) {
 	}
 }
 
+type nodeCutsetPlan struct {
+	subNodes []int
+	cutset   []int
+	boundary nodeBitset
+	overflow bool
+}
+
 type denseGraph struct {
-	n        int
-	ids      []string
-	idxByID  map[string]int
-	pInt     []float64
-	logOdds  []float64
-	observed []bool
-	impact   []float64
-	inEdges  [][]denseEdge
-	allEdges []denseEdge
-	anc      []nodeBitset
+	n          int
+	ids        []string
+	idxByID    map[string]int
+	pInt       []float64
+	logOdds    []float64
+	observed   []bool
+	impact     []float64
+	inEdges    [][]denseEdge
+	allEdges   []denseEdge
+	anc        []nodeBitset
+	plans      []nodeCutsetPlan
+	pFast      []float64
+	pFinal     []float64
+	pScratch   []float64
+	cutMaskPos []int
+	subScratch []int
 }
 
 // Propagate runs Harris-FKG Noisy-OR propagation with exact O(2^|C||H|) cutset conditioning (|C| <= 6).
@@ -87,8 +100,18 @@ func (g *Hypergraph) Propagate() PropagationResult {
 	return g.propagateLocked()
 }
 
-func (g *Hypergraph) propagateLocked() PropagationResult {
+func (g *Hypergraph) ensureDenseLocked() *denseGraph {
+	if !g.dirtyDense && g.cachedDense != nil {
+		return g.cachedDense
+	}
 	dg := g.buildDenseLocked()
+	g.cachedDense = dg
+	g.dirtyDense = false
+	return dg
+}
+
+func (g *Hypergraph) propagateLocked() PropagationResult {
+	dg := g.ensureDenseLocked()
 	res := PropagationResult{
 		Posteriors:    make(map[string]float64, dg.n),
 		EdgeFireProbs: make(map[string]float64, len(dg.allEdges)),
@@ -98,8 +121,9 @@ func (g *Hypergraph) propagateLocked() PropagationResult {
 		return res
 	}
 
-	pFast, pFinal, pScratch := make([]float64, dg.n), make([]float64, dg.n), make([]float64, dg.n)
-	cutMaskPos, subNodes := make([]int, dg.n), make([]int, 0, dg.n)
+	pFast, pFinal, pScratch := dg.pFast, dg.pFinal, dg.pScratch
+	cutMaskPos := dg.cutMaskPos
+	var activeCutBuf [MaxCutsetSize]int
 
 	for v := range dg.n {
 		pFast[v] = dg.evalNode(v, pFast)
@@ -107,17 +131,22 @@ func (g *Hypergraph) propagateLocked() PropagationResult {
 			pFinal[v] = pFast[v]
 			continue
 		}
-		cutset, overflow := dg.localCutset(v, -1, pFast)
-		if overflow {
+		plan := dg.plans[v]
+		if plan.overflow {
 			res.ApproxLowerBound = true
 		}
-		res.MaxCutsetUsed = max(res.MaxCutsetUsed, len(cutset))
-		if len(cutset) == 0 {
-			pFinal[v] = pFast[v]
+		activeCut := activeCutBuf[:0]
+		for _, c := range plan.cutset {
+			if pFinal[c] > 1e-12 && pFinal[c] < 1.0-1e-12 {
+				activeCut = append(activeCut, c)
+			}
+		}
+		res.MaxCutsetUsed = max(res.MaxCutsetUsed, len(activeCut))
+		if len(activeCut) == 0 {
+			pFinal[v] = dg.evalNode(v, pFinal)
 			continue
 		}
-		subNodes = dg.ancestorSubNodes(v, subNodes[:0])
-		pFinal[v] = dg.evalCutsetMarginal(v, subNodes, cutset, pScratch, cutMaskPos)
+		pFinal[v] = dg.evalCutsetMarginalBounded(v, plan.subNodes, activeCut, plan.boundary, pFinal, pScratch, cutMaskPos)
 	}
 
 	for v, id := range dg.ids {
@@ -125,7 +154,7 @@ func (g *Hypergraph) propagateLocked() PropagationResult {
 		res.Posteriors[id], g.nodes[id].Posterior = prob, prob
 	}
 	for _, edge := range dg.allEdges {
-		res.EdgeFireProbs[edge.id] = clampRange(dg.evalEdgeFireProb(edge, pFinal, pFast, pScratch, cutMaskPos, &subNodes), 0, 1)
+		res.EdgeFireProbs[edge.id] = clampRange(dg.evalEdgeFireProb(edge, pFinal, pScratch, cutMaskPos), 0, 1)
 	}
 
 	g.dirtyProp, g.lastPropRes = false, res
@@ -241,7 +270,7 @@ func (g *Hypergraph) ExtractLineage(nodeID string, maxHops int) []LineagePath {
 	return results
 }
 
-// RankProbes scores candidate probes via dimensionally exact 2-outcome VoI using bandit.ClosedFormVoI.
+// RankProbes scores candidate probes via dimensionally exact 2-outcome VoI, portfolio target VoI, and conjunctive lookahead.
 func (g *Hypergraph) RankProbes(candidates []ProbeCandidate, shadowPrice float64) []ProbeScore {
 	if len(candidates) == 0 {
 		return nil
@@ -251,14 +280,12 @@ func (g *Hypergraph) RankProbes(candidates []ProbeCandidate, shadowPrice float64
 	if g.dirtyProp {
 		g.propagateLocked()
 	}
-	dg := g.buildDenseLocked()
+	dg := g.ensureDenseLocked()
 	lam := clampRange(sanitizePositiveNum(shadowPrice, bandit.BaseShadowPrice), bandit.MinShadowPrice, bandit.MaxShadowPrice)
 
-	pFast, pScratch := make([]float64, dg.n), make([]float64, dg.n)
-	for v := range dg.n {
-		pFast[v] = dg.evalNode(v, pFast)
-	}
-	cutMaskPos, subNodes := make([]int, dg.n), make([]int, 0, dg.n)
+	pScratch := dg.pScratch
+	cutMaskPos := dg.cutMaskPos
+	subNodes := dg.subScratch[:0]
 
 	scores := make([]ProbeScore, 0, len(candidates))
 	for _, cand := range candidates {
@@ -267,13 +294,6 @@ func (g *Hypergraph) RankProbes(candidates []ProbeCandidate, shadowPrice float64
 		if !ok {
 			continue
 		}
-		tID := sanitizeText(cand.TargetNodeID, 128)
-		tIdx, hasTarget := dg.idxByID[tID]
-		if !hasTarget {
-			tIdx = dg.bestReachableImpactTarget(uIdx)
-			tID = dg.ids[tIdx]
-		}
-
 		sens := sanitizeEdgeProb(cand.Sensitivity, DefaultProbeSensitivity)
 		fpr := clampRange(sanitizeFiniteNum(cand.FalsePosRate, DefaultProbeFPR), 0.0, 0.99)
 		if cand.FalsePosRate <= 0 && cand.Sensitivity <= 0 {
@@ -285,28 +305,30 @@ func (g *Hypergraph) RankProbes(candidates []ProbeCandidate, shadowPrice float64
 		cProbe := clampRange(sanitizePositiveNum(cand.ProbeCostUSD, bandit.DefaultRoutineCostUSD), bandit.MinProbeCostUSD, bandit.MaxProbeCostUSD)
 		cVer := clampRange(sanitizePositiveNum(cand.VerifyCostUSD, bandit.DefaultFlagshipCost), bandit.MinProbeCostUSD, bandit.MaxProbeCostUSD)
 
-		pU, pGivenU1, pGivenU0, pi0 := dg.conditionalTargetGivenNode(tIdx, uIdx, pFast, pScratch, cutMaskPos, &subNodes)
-		rhoPos := clampRange(pU*sens+(1.0-pU)*fpr, 0, 1)
-		pUPos, pUNeg := pU, pU
-		if rhoPos > 1e-15 {
-			pUPos = clampRange((pU*sens)/rhoPos, 0, 1)
-		}
-		if 1.0-rhoPos > 1e-15 {
-			pUNeg = clampRange((pU*(1.0-sens))/(1.0-rhoPos), 0, 1)
-		}
-		piPos := clampRange(pUPos*pGivenU1+(1.0-pUPos)*pGivenU0, 0, 1)
-		piNeg := clampRange(pUNeg*pGivenU1+(1.0-pUNeg)*pGivenU0, 0, 1)
-		if piPos < piNeg {
-			piPos, piNeg, rhoPos = piNeg, piPos, 1.0-rhoPos
+		tID := sanitizeText(cand.TargetNodeID, 128)
+		tIdx, hasTarget := dg.idxByID[tID]
+		var bestScore ProbeScore
+		if hasTarget {
+			bestScore = dg.scoreSingleTargetProbe(uIdx, tIdx, sens, fpr, cProbe, cVer, lam, pScratch, cutMaskPos, &subNodes)
+		} else {
+			bestScore = dg.scorePortfolioProbe(uIdx, sens, fpr, cProbe, cVer, lam, pScratch, cutMaskPos, &subNodes)
 		}
 
-		deltaEV, voiRisk, voiSpend := bandit.ClosedFormVoI(pi0, rhoPos, piPos, piNeg, dg.impact[tIdx], cVer, cProbe, lam)
-		scores = append(scores, ProbeScore{
-			NodeID: uID, TargetNodeID: tID, PriorCritProb: pi0,
-			PostPosCritProb: piPos, PostNegCritProb: piNeg, PredictPosProb: rhoPos,
-			DeltaEVRiskUSD: deltaEV, VoIRiskUSD: voiRisk, VoISpendUSD: voiSpend, ShouldProbe: voiRisk > 0,
-		})
+		// M2: break myopic 1-step blind spot when u is the optimal screening step of a positive-VoI conjunctive chain.
+		if bestScore.DeltaEVRiskUSD <= 0 {
+			if bestPlan, found := dg.bestLookaheadForProbe(uIdx, lam, cProbe, cVer); found && bestPlan.ExpectedNetRiskUSD > bestScore.VoIRiskUSD {
+				bestScore.VoIRiskUSD = bestPlan.ExpectedNetRiskUSD
+				bestScore.VoISpendUSD = bestPlan.ExpectedNetSpendUSD
+				bestScore.DeltaEVRiskUSD = math.Max(bestScore.DeltaEVRiskUSD, bestPlan.ExpectedNetRiskUSD+lam*cProbe)
+				if !hasTarget {
+					bestScore.TargetNodeID = bestPlan.TargetNodeID
+				}
+				bestScore.ShouldProbe = bestScore.VoIRiskUSD > 0
+			}
+		}
+		scores = append(scores, bestScore)
 	}
+	dg.subScratch = subNodes
 	g.mu.Unlock()
 
 	sort.Slice(scores, func(i, j int) bool {
@@ -321,7 +343,7 @@ func (g *Hypergraph) RankProbes(candidates []ProbeCandidate, shadowPrice float64
 	return scores
 }
 
-// CanStop returns true iff no candidate probe has positive VoI and no unverified impact target beats shadowPrice.
+// CanStop returns true iff no candidate probe, multi-step conjunctive chain, or unverified impact target beats shadowPrice.
 func (g *Hypergraph) CanStop(candidates []ProbeCandidate, shadowPrice, defaultVerifyCostUSD float64) bool {
 	for _, s := range g.RankProbes(candidates, shadowPrice) {
 		if s.ShouldProbe {
@@ -339,6 +361,14 @@ func (g *Hypergraph) CanStop(candidates []ProbeCandidate, shadowPrice, defaultVe
 	for _, n := range g.nodes {
 		if !n.Observed && n.ImpactUSD > 0 && n.Posterior*n.ImpactUSD-lam*cVer > 0 {
 			return false
+		}
+	}
+	if len(candidates) == 0 {
+		dg := g.ensureDenseLocked()
+		for _, plan := range dg.lookaheadPlans(lam, bandit.DefaultRoutineCostUSD, cVer) {
+			if plan.ShouldProbe {
+				return false
+			}
 		}
 	}
 	return true
@@ -398,6 +428,9 @@ func (g *Hypergraph) buildDenseLocked() *denseGraph {
 		pInt: make([]float64, n), logOdds: make([]float64, n), observed: make([]bool, n),
 		impact: make([]float64, n), inEdges: make([][]denseEdge, n),
 		allEdges: make([]denseEdge, 0, len(g.edges)), anc: make([]nodeBitset, n),
+		plans: make([]nodeCutsetPlan, n),
+		pFast: make([]float64, n), pFinal: make([]float64, n), pScratch: make([]float64, n),
+		cutMaskPos: make([]int, n), subScratch: make([]int, 0, n),
 	}
 	for i, id := range topo {
 		dg.idxByID[id] = i
@@ -436,6 +469,12 @@ func (g *Hypergraph) buildDenseLocked() *denseGraph {
 		}
 		dg.anc[v] = bs
 	}
+	for v := range n {
+		if len(dg.inEdges[v]) == 0 {
+			continue
+		}
+		dg.plans[v] = dg.buildNodeCutsetPlan(v)
+	}
 	return dg
 }
 
@@ -471,26 +510,56 @@ func (dg *denseGraph) evalNode(v int, p []float64) float64 {
 	return clampRange(pStruct, 0, 1)
 }
 
-func (dg *denseGraph) localCutset(target, forceInclude int, pRef []float64) ([]int, bool) {
-	scope := dg.anc[target]
-	scope.set(target)
+func (dg *denseGraph) buildNodeCutsetPlan(target int) nodeCutsetPlan {
+	localScope, boundary := dg.tarjanPrunedScope(target, -1)
+	cutset, overflow := dg.localCutsetInScope(target, -1, localScope, boundary, nil)
+	if len(cutset) == 0 {
+		return nodeCutsetPlan{boundary: boundary, overflow: overflow}
+	}
+	sub := dg.bitsetToSortedNodes(localScope, target, nil)
+	return nodeCutsetPlan{subNodes: sub, cutset: cutset, boundary: boundary, overflow: overflow}
+}
 
-	var outInc [MaxNodes]int
-	for w := range target + 1 {
-		if !scope.has(w) {
-			continue
+func (dg *denseGraph) bitsetToSortedNodes(bs nodeBitset, target int, dst []int) []int {
+	for w := range 8 {
+		for word := bs[w]; word != 0; word &= word - 1 {
+			if idx := (w << 6) + bits.TrailingZeros64(word); idx < target {
+				dst = append(dst, idx)
+			}
 		}
-		for _, edge := range dg.inEdges[w] {
-			for _, u := range edge.tails {
-				outInc[u]++
+	}
+	return append(dst, target)
+}
+
+func (dg *denseGraph) localCutsetInScope(target, forceInclude int, scope, boundary nodeBitset, pRef []float64) ([]int, bool) {
+	var outInc [MaxNodes]int
+	for w := range 8 {
+		for word := scope[w]; word != 0; word &= word - 1 {
+			nodeIdx := (w << 6) + bits.TrailingZeros64(word)
+			if nodeIdx > target || (nodeIdx != target && boundary.has(nodeIdx)) {
+				continue
+			}
+			for _, edge := range dg.inEdges[nodeIdx] {
+				for _, u := range edge.tails {
+					if scope.has(u) {
+						outInc[u]++
+					}
+				}
 			}
 		}
 	}
 
 	type cand struct{ idx, count int }
 	var cands []cand
-	for u := range target {
-		if scope.has(u) && u != forceInclude && outInc[u] >= 2 && pRef[u] > 1e-12 && pRef[u] < 1.0-1e-12 {
+	for w := range 8 {
+		for word := scope[w]; word != 0; word &= word - 1 {
+			u := (w << 6) + bits.TrailingZeros64(word)
+			if u >= target || u == forceInclude || outInc[u] < 2 {
+				continue
+			}
+			if pRef != nil && (pRef[u] <= 1e-12 || pRef[u] >= 1.0-1e-12) {
+				continue
+			}
 			cands = append(cands, cand{idx: u, count: outInc[u]})
 		}
 	}
@@ -523,19 +592,7 @@ func (dg *denseGraph) localCutset(target, forceInclude int, pRef []float64) ([]i
 	return cutset, overflow
 }
 
-func (dg *denseGraph) ancestorSubNodes(target int, dst []int) []int {
-	bs := dg.anc[target]
-	for w := range 8 {
-		for word := bs[w]; word != 0; word &= word - 1 {
-			if idx := (w << 6) + bits.TrailingZeros64(word); idx < target {
-				dst = append(dst, idx)
-			}
-		}
-	}
-	return append(dst, target)
-}
-
-func (dg *denseGraph) runCutsetAssignments(subNodes, cutset []int, stopBefore int, pCond []float64, cutMaskPos []int, onAssign func(mask int, weight float64)) {
+func (dg *denseGraph) runCutsetAssignments(subNodes, cutset []int, stopBefore int, boundary nodeBitset, pBoundary, pCond []float64, cutMaskPos []int, onAssign func(mask int, weight float64)) {
 	for _, w := range subNodes {
 		cutMaskPos[w] = -1
 	}
@@ -548,7 +605,12 @@ func (dg *denseGraph) runCutsetAssignments(subNodes, cutset []int, stopBefore in
 			if w == stopBefore {
 				break
 			}
-			pw := dg.evalNode(w, pCond)
+			var pw float64
+			if pBoundary != nil && boundary.has(w) {
+				pw = pBoundary[w]
+			} else {
+				pw = dg.evalNode(w, pCond)
+			}
 			if pos := cutMaskPos[w]; pos >= 0 {
 				if (mask>>uint(pos))&1 == 1 {
 					weight *= pw
@@ -570,15 +632,15 @@ func (dg *denseGraph) runCutsetAssignments(subNodes, cutset []int, stopBefore in
 	}
 }
 
-func (dg *denseGraph) evalCutsetMarginal(target int, subNodes, cutset []int, pCond []float64, cutMaskPos []int) float64 {
+func (dg *denseGraph) evalCutsetMarginalBounded(target int, subNodes, cutset []int, boundary nodeBitset, pBoundary, pCond []float64, cutMaskPos []int) float64 {
 	total := 0.0
-	dg.runCutsetAssignments(subNodes, cutset, -1, pCond, cutMaskPos, func(_ int, weight float64) {
+	dg.runCutsetAssignments(subNodes, cutset, -1, boundary, pBoundary, pCond, cutMaskPos, func(_ int, weight float64) {
 		total += weight * pCond[target]
 	})
 	return clampRange(total, 0, 1)
 }
 
-func (dg *denseGraph) evalEdgeFireProb(edge denseEdge, pFinal, pFast, pCond []float64, cutMaskPos []int, subNodes *[]int) float64 {
+func (dg *denseGraph) evalEdgeFireProb(edge denseEdge, pFinal, pCond []float64, cutMaskPos []int) float64 {
 	if len(edge.tails) == 1 {
 		return edge.q * pFinal[edge.tails[0]]
 	}
@@ -594,20 +656,30 @@ func (dg *denseGraph) evalEdgeFireProb(edge denseEdge, pFinal, pFast, pCond []fl
 			unionAnc[w] |= cur[w]
 		}
 	}
-	cutset := []int(nil)
-	if hasShared {
-		cutset, _ = dg.localCutset(edge.head, -1, pFast)
-	}
-	if len(cutset) == 0 {
+	if !hasShared {
 		prod := edge.q
 		for _, u := range edge.tails {
 			prod *= pFinal[u]
 		}
 		return prod
 	}
-	*subNodes = dg.ancestorSubNodes(edge.head, (*subNodes)[:0])
+	plan := dg.plans[edge.head]
+	var activeCutBuf [MaxCutsetSize]int
+	activeCut := activeCutBuf[:0]
+	for _, c := range plan.cutset {
+		if pFinal[c] > 1e-12 && pFinal[c] < 1.0-1e-12 {
+			activeCut = append(activeCut, c)
+		}
+	}
+	if len(activeCut) == 0 {
+		prod := edge.q
+		for _, u := range edge.tails {
+			prod *= pFinal[u]
+		}
+		return prod
+	}
 	jointTail := 0.0
-	dg.runCutsetAssignments(*subNodes, cutset, edge.head, pCond, cutMaskPos, func(_ int, weight float64) {
+	dg.runCutsetAssignments(plan.subNodes, activeCut, edge.head, plan.boundary, pFinal, pCond, cutMaskPos, func(_ int, weight float64) {
 		tp := 1.0
 		for _, u := range edge.tails {
 			tp *= pCond[u]
@@ -617,32 +689,22 @@ func (dg *denseGraph) evalEdgeFireProb(edge denseEdge, pFinal, pFast, pCond []fl
 	return edge.q * clampRange(jointTail, 0, 1)
 }
 
-func (dg *denseGraph) conditionalTargetGivenNode(target, probe int, pFast, pCond []float64, cutMaskPos []int, subNodes *[]int) (pU, pGivenU1, pGivenU0, pi0 float64) {
+func (dg *denseGraph) conditionalTargetGivenNode(target, probe int, pCond []float64, cutMaskPos []int, subNodes *[]int) (pU, pGivenU1, pGivenU0, pi0 float64) {
 	if target == probe {
-		pU = pFast[probe]
-		if len(dg.inEdges[probe]) > 0 {
-			if cutset, _ := dg.localCutset(probe, -1, pFast); len(cutset) > 0 {
-				*subNodes = dg.ancestorSubNodes(probe, (*subNodes)[:0])
-				pU = dg.evalCutsetMarginal(probe, *subNodes, cutset, pCond, cutMaskPos)
-			}
-		}
+		pU = dg.pFinal[probe]
 		return pU, 1.0, 0.0, pU
 	}
 	if !dg.anc[target].has(probe) {
-		pi0 = pFast[target]
-		if cutset, _ := dg.localCutset(target, -1, pFast); len(cutset) > 0 {
-			*subNodes = dg.ancestorSubNodes(target, (*subNodes)[:0])
-			pi0 = dg.evalCutsetMarginal(target, *subNodes, cutset, pCond, cutMaskPos)
-		}
-		return pFast[probe], pi0, pi0, pi0
+		return dg.pFinal[probe], dg.pFinal[target], dg.pFinal[target], dg.pFinal[target]
 	}
 
-	cutset, _ := dg.localCutset(target, probe, pFast)
+	localScope, boundary := dg.tarjanPrunedScope(target, probe)
+	cutset, _ := dg.localCutsetInScope(target, probe, localScope, boundary, dg.pFinal)
 	probePos := slices.Index(cutset, probe)
-	*subNodes = dg.ancestorSubNodes(target, (*subNodes)[:0])
+	*subNodes = dg.bitsetToSortedNodes(localScope, target, (*subNodes)[:0])
 
 	var num1, den1, num0, den0 float64
-	dg.runCutsetAssignments(*subNodes, cutset, -1, pCond, cutMaskPos, func(mask int, weight float64) {
+	dg.runCutsetAssignments(*subNodes, cutset, -1, boundary, dg.pFinal, pCond, cutMaskPos, func(mask int, weight float64) {
 		if (mask>>uint(probePos))&1 == 1 {
 			den1 += weight
 			num1 += weight * pCond[target]

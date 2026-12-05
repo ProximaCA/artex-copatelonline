@@ -548,3 +548,88 @@ func TestRCIV3ConcurrentRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestV4RCIImproveModeAutoRollbackDeadEndsAndDurability(t *testing.T) {
+	// 1. ModeImprove Diagnose + evolvePolicy emit engineering-native remediations without pentest BOLA jargon.
+	impPM := hive.ProjectMemory{
+		ProjectSlug: "copatel-improve",
+		TaskMode:    hive.ModeImprove,
+		Findings: []hive.FindingSignal{
+			{ID: "F-001", Severity: "medium", Category: "perf_bottleneck", Endpoint: "/internal/hive/wal.go", Verified: false},
+			{ID: "F-002", Severity: "medium", Category: "domain_coupling", Endpoint: "/internal/hive/store.go", Verified: false},
+		},
+		OpenLeads: []hive.OpenLead{
+			{ID: "LEAD-001", SuggestedPath: "/internal/hive/wal_test.go", Status: "pending"},
+			{ID: "LEAD-002", SuggestedPath: "/internal/hive/store_test.go", Status: "pending"},
+			{ID: "LEAD-003", SuggestedPath: "/internal/rci/evolve_test.go", Status: "pending"},
+		},
+		Chains: []hive.ChainCandidate{
+			{ID: "CHAIN-001", Rule: "perf_architecture_upgrade", Status: "pending", SourceFindings: []string{"F-001", "F-002"}},
+			{ID: "CHAIN-002", Rule: "cross_module_dx_upgrade", Status: "pending", SourceFindings: []string{"F-002"}},
+		},
+		Telemetry: &hive.HarnessTelemetry{DuplicateProbes: 3, ProofRejected: 3},
+		Stats:     hive.ProjectStats{PendingLeads: 3, UnexpandedMediums: 2, PendingChains: 2},
+	}
+	dir := t.TempDir()
+	eng := NewEngine(dir)
+	repImp, err := eng.Cycle(CycleInput{Memory: impPM})
+	if err != nil {
+		t.Fatalf("ModeImprove Cycle: %v", err)
+	}
+	for _, b := range repImp.Bottlenecks {
+		if strings.Contains(strings.ToUpper(b.Remediation), "BOLA") {
+			t.Fatalf("expected ModeImprove remediation without pentest BOLA jargon, got %q", b.Remediation)
+		}
+	}
+	for role, directive := range repImp.Policy.CasteDirectives {
+		if strings.Contains(strings.ToUpper(directive), "BOLA") {
+			t.Fatalf("expected ModeImprove caste directive %q without BOLA jargon, got %q", role, directive)
+		}
+	}
+
+	// 2. Auto-rollback triggers on ScoreDelta <= -10 with zero new verified findings/chains & persists BestPolicy across reload.
+	rbDir := t.TempDir()
+	rbEng := NewEngine(rbDir)
+	healthyPM := hive.ProjectMemory{
+		ProjectSlug: "rollback-proj",
+		Findings:    []hive.FindingSignal{{ID: "F-001", Severity: "high", Endpoint: "/api/a", Verified: true}},
+		Stats:       hive.ProjectStats{HighCriticalCount: 1},
+	}
+	c1, err := rbEng.Cycle(CycleInput{Memory: healthyPM})
+	if err != nil || c1.RolledBack || c1.HarnessScore < 95 {
+		t.Fatalf("healthy cycle 1 mismatch: err=%v rep=%+v", err, c1)
+	}
+	regressedPM := hive.ProjectMemory{
+		ProjectSlug: "rollback-proj",
+		Findings:    []hive.FindingSignal{{ID: "F-001", Severity: "high", Endpoint: "/api/a", Verified: true}},
+		OpenLeads:   []hive.OpenLead{{ID: "L1", Status: "pending"}, {ID: "L2", Status: "pending"}, {ID: "L3", Status: "pending"}},
+		Chains:      []hive.ChainCandidate{{ID: "C1", Status: "pending"}, {ID: "C2", Status: "pending"}},
+		Telemetry:   &hive.HarnessTelemetry{DuplicateProbes: 5, ProofRejected: 4},
+		Stats:       hive.ProjectStats{HighCriticalCount: 1, PendingLeads: 3, UnexpandedMediums: 2, PendingChains: 2},
+	}
+	c2, err := rbEng.Cycle(CycleInput{Memory: regressedPM})
+	if err != nil || !c2.RolledBack || c2.Delta.ScoreDelta > -10 || !strings.Contains(strings.ToLower(c2.Hypothesis), "rollback") {
+		t.Fatalf("expected auto-rollback on regression: err=%v rolledBack=%v delta=%+v hyp=%q", err, c2.RolledBack, c2.Delta, c2.Hypothesis)
+	}
+	reloaded := NewEngine(rbDir)
+	st, err := reloaded.Status("rollback-proj")
+	if err != nil || st.BestScore != c1.HarnessScore || st.TotalCycles != 2 {
+		t.Fatalf("persisted rollback state mismatch after cold reload: err=%v st=%+v", err, st)
+	}
+
+	// 3. DeadEnds in ProjectMemory block Wave-1 probes via CooldownBlocked while allowing active Wave-2 CHAIN-* probes.
+	deadPM := hive.ProjectMemory{
+		ProjectSlug: "deadend-proj",
+		Findings:    []hive.FindingSignal{{ID: "F-10", Endpoint: "/api/v1/legacy", Severity: "medium"}},
+		Chains:      []hive.ChainCandidate{{ID: "CHAIN-010", Status: "pending", SourceFindings: []string{"F-10"}}},
+		DeadEnds:    []hive.DeadEndProbe{{Endpoint: "/api/v1/legacy", Reason: "404_not_found", StatusCode: 404}},
+	}
+	w1Ctx := BuildProbeContext(&deadPM, nil, 1, validator.MethodConfigEnum, "branch-1", "/api/v1/legacy")
+	if !w1Ctx.CooldownBlocked {
+		t.Fatalf("expected Wave-1 probe on confirmed DeadEnd endpoint to set CooldownBlocked=true")
+	}
+	w2Ctx := BuildProbeContext(&deadPM, nil, 2, validator.MethodLogicChain, "branch-CHAIN-010", "/api/v1/legacy")
+	if w2Ctx.CooldownBlocked || w2Ctx.MatchedItemID != "CHAIN-010" {
+		t.Fatalf("expected active Wave-2 CHAIN-010 to bypass dead-end cooldown, got %+v", w2Ctx)
+	}
+}

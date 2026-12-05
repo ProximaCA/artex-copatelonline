@@ -58,6 +58,9 @@ const (
 	MaxChainDeltaEVUSD    = 100_000_000.0
 	ChainHopDiscount      = 0.85
 	MaxChainDiscountDepth = 10
+	DefaultCUSUMThreshold = 4.6
+	MinCUSUMArmPulls      = 6
+	DefaultMaxPriorKL     = 0.50
 )
 
 var (
@@ -100,6 +103,21 @@ func (k ArmKey) less(other ArmKey) bool {
 	return k.AssetTier < other.AssetTier
 }
 
+// BetaStats holds discounted empirical Beta accumulator counts for hierarchical Empirical-Bayes pooling.
+type BetaStats struct {
+	Alpha float64 `json:"alpha"`
+	Beta  float64 `json:"beta"`
+}
+
+// HierarchicalPool persists discounted marginal (Global, Layer, Method, Tier) Empirical-Bayes statistics.
+type HierarchicalPool struct {
+	Global   BetaStats            `json:"global"`
+	Layer    map[string]BetaStats `json:"layer,omitempty"`
+	Method   map[string]BetaStats `json:"method,omitempty"`
+	Tier     map[string]BetaStats `json:"tier,omitempty"`
+	TotalObs float64              `json:"total_obs,omitempty"`
+}
+
 // ArmState stores the O(1) Discounted Beta-Bernoulli posterior and online cost mean for one arm.
 type ArmState struct {
 	Key              ArmKey  `json:"key"`
@@ -114,6 +132,9 @@ type ArmState struct {
 	Pulls            int64   `json:"pulls"`
 	Hits             int64   `json:"hits"`
 	ChainDeltaEV     float64 `json:"chain_delta_ev_usd,omitempty"`
+	CUSUMDown        float64 `json:"cusum_down,omitempty"`
+	CUSUMUp          float64 `json:"cusum_up,omitempty"`
+	RegimeShifts     int64   `json:"regime_shifts,omitempty"`
 }
 
 // PosteriorMean returns the current Beta posterior yield expectation E[theta_k].
@@ -179,6 +200,9 @@ func sanitizeArmState(k ArmKey, raw ArmState) *ArmState {
 		Pulls:            pulls,
 		Hits:             hits,
 		ChainDeltaEV:     clampFloat(sanitizeFinite(raw.ChainDeltaEV, 0), 0, MaxChainDeltaEVUSD),
+		CUSUMDown:        clampFloat(sanitizeFinite(raw.CUSUMDown, 0), 0, 50.0),
+		CUSUMUp:          clampFloat(sanitizeFinite(raw.CUSUMUp, 0), 0, 50.0),
+		RegimeShifts:     max(int64(0), raw.RegimeShifts),
 	}
 }
 
@@ -426,4 +450,149 @@ func clampFloat(v, lo, hi float64) float64 {
 		return hi
 	}
 	return v
+}
+
+// Digamma evaluates the digamma function psi(x) = d/dx ln Gamma(x) for x > 0 to <1e-12 accuracy.
+func Digamma(x float64) float64 {
+	v := clampFloat(sanitizeFinite(x, 1.0), 1e-6, MaxBetaParam)
+	res := 0.0
+	for v < 8.0 {
+		res -= 1.0 / v
+		v += 1.0
+	}
+	inv := 1.0 / v
+	inv2 := inv * inv
+	res += math.Log(v) - 0.5*inv - inv2*(1.0/12.0-inv2*(1.0/120.0-inv2/252.0))
+	return res
+}
+
+// BetaKL computes the exact KL divergence D_KL(Beta(a1, b1) || Beta(a0, b0)) >= 0 in nats.
+func BetaKL(a1, b1, a0, b0 float64) float64 {
+	p1 := clampFloat(sanitizeFinite(a1, MinBetaParam), MinBetaParam, MaxBetaParam)
+	q1 := clampFloat(sanitizeFinite(b1, MinBetaParam), MinBetaParam, MaxBetaParam)
+	p0 := clampFloat(sanitizeFinite(a0, MinBetaParam), MinBetaParam, MaxBetaParam)
+	q0 := clampFloat(sanitizeFinite(b0, MinBetaParam), MinBetaParam, MaxBetaParam)
+
+	lgA0, _ := math.Lgamma(p0)
+	lgB0, _ := math.Lgamma(q0)
+	lgAB0, _ := math.Lgamma(p0 + q0)
+	lgA1, _ := math.Lgamma(p1)
+	lgB1, _ := math.Lgamma(q1)
+	lgAB1, _ := math.Lgamma(p1 + q1)
+
+	logBetaRatio := (lgA0 + lgB0 - lgAB0) - (lgA1 + lgB1 - lgAB1)
+	kl := logBetaRatio + (p1-p0)*Digamma(p1) + (q1-q0)*Digamma(q1) + (p0-p1+q0-q1)*Digamma(p1+q1)
+	if math.IsNaN(kl) || kl < 0 {
+		return 0
+	}
+	if math.IsInf(kl, 1) {
+		return 1e6
+	}
+	return kl
+}
+
+// ProjectBetaKL projects (targetA, targetB) onto the KL trust-region ball of radius maxKL around (baseA, baseB).
+func ProjectBetaKL(targetA, targetB, baseA, baseB, maxKL float64) (projA, projB float64) {
+	bA := clampFloat(sanitizeFinite(baseA, MinBetaParam), MinBetaParam, MaxBetaParam)
+	bB := clampFloat(sanitizeFinite(baseB, MinBetaParam), MinBetaParam, MaxBetaParam)
+	tA := clampFloat(sanitizeFinite(targetA, bA), MinBetaParam, MaxBetaParam)
+	tB := clampFloat(sanitizeFinite(targetB, bB), MinBetaParam, MaxBetaParam)
+	limit := sanitizePositive(maxKL, DefaultMaxPriorKL, 25.0)
+
+	if BetaKL(tA, tB, bA, bB) <= limit {
+		return tA, tB
+	}
+	lo, hi := 0.0, 1.0
+	for range 24 {
+		mid := 0.5 * (lo + hi)
+		mA := bA + mid*(tA-bA)
+		mB := bB + mid*(tB-bB)
+		if BetaKL(mA, mB, bA, bB) <= limit {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	return clampFloat(bA+lo*(tA-bA), MinBetaParam, MaxBetaParam),
+		clampFloat(bB+lo*(tB-bB), MinBetaParam, MaxBetaParam)
+}
+
+func logitProb(p float64) float64 {
+	c := clampFloat(sanitizeFinite(p, DefaultBaseYield), 1e-4, 1.0-1e-4)
+	return math.Log(c / (1.0 - c))
+}
+
+func sigmoidLogit(x float64) float64 {
+	c := clampFloat(sanitizeFinite(x, 0), -12.0, 12.0)
+	return 1.0 / (1.0 + math.Exp(-c))
+}
+
+func newDefaultBetaStats() BetaStats {
+	a0 := DefaultPriorStrength * DefaultBaseYield
+	return BetaStats{Alpha: a0, Beta: DefaultPriorStrength - a0}
+}
+
+func newHierarchicalPool() HierarchicalPool {
+	return HierarchicalPool{
+		Global: newDefaultBetaStats(),
+		Layer:  make(map[string]BetaStats, 4),
+		Method: make(map[string]BetaStats, 3),
+		Tier:   make(map[string]BetaStats, 3),
+	}
+}
+
+func (p HierarchicalPool) clone() *HierarchicalPool {
+	if p.TotalObs <= 0 {
+		return nil
+	}
+	cp := HierarchicalPool{
+		Global:   p.Global,
+		Layer:    make(map[string]BetaStats, len(p.Layer)),
+		Method:   make(map[string]BetaStats, len(p.Method)),
+		Tier:     make(map[string]BetaStats, len(p.Tier)),
+		TotalObs: p.TotalObs,
+	}
+	for k, v := range p.Layer {
+		cp.Layer[k] = v
+	}
+	for k, v := range p.Method {
+		cp.Method[k] = v
+	}
+	for k, v := range p.Tier {
+		cp.Tier[k] = v
+	}
+	return &cp
+}
+
+func sanitizeBetaStats(raw BetaStats) BetaStats {
+	def := newDefaultBetaStats()
+	return BetaStats{
+		Alpha: clampFloat(sanitizePositive(raw.Alpha, def.Alpha, MaxBetaParam), MinBetaParam, MaxBetaParam),
+		Beta:  clampFloat(sanitizePositive(raw.Beta, def.Beta, MaxBetaParam), MinBetaParam, MaxBetaParam),
+	}
+}
+
+func sanitizeHierarchicalPool(raw *HierarchicalPool) HierarchicalPool {
+	out := newHierarchicalPool()
+	if raw == nil || raw.TotalObs <= 0 || math.IsNaN(raw.TotalObs) || math.IsInf(raw.TotalObs, 0) {
+		return out
+	}
+	out.Global = sanitizeBetaStats(raw.Global)
+	out.TotalObs = clampFloat(raw.TotalObs, 0, MaxBetaParam)
+	for k, v := range raw.Layer {
+		if nk := strings.ToUpper(strings.TrimSpace(k)); nk != "" && len(out.Layer) < 16 {
+			out.Layer[nk] = sanitizeBetaStats(v)
+		}
+	}
+	for k, v := range raw.Method {
+		if nk := strings.ToUpper(strings.TrimSpace(k)); nk != "" && len(out.Method) < 16 {
+			out.Method[nk] = sanitizeBetaStats(v)
+		}
+	}
+	for k, v := range raw.Tier {
+		if nk := strings.ToUpper(strings.TrimSpace(k)); nk != "" && len(out.Tier) < 16 {
+			out.Tier[nk] = sanitizeBetaStats(v)
+		}
+	}
+	return out
 }

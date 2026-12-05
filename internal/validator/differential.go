@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net"
 	"net/url"
 	"regexp"
@@ -19,7 +20,29 @@ func hasMeaningfulBaseline(ev EvidenceBundle, bodyRaw string) bool {
 		return true
 	}
 	baseBody := strings.TrimSpace(ev.Baseline.ResponseBody)
-	return sc >= 200 && sc < 300 && baseBody != "" && baseBody != bodyRaw
+	if sc < 200 || sc >= 300 || baseBody == "" || baseBody == bodyRaw {
+		return false
+	}
+	// M6-Lite: when SecondControlBody is provided, auto-mask volatile fields so rotating timestamps/nonces
+	// cannot create a false baseline diff.
+	if secondBody := strings.TrimSpace(ev.SecondControlBody); secondBody != "" {
+		if volatile, flat1, ok := detectVolatileJSONKeys(baseBody, secondBody); ok {
+			var probeObj map[string]any
+			if json.Unmarshal([]byte(bodyRaw), &probeObj) == nil {
+				flatProbe := flattenJSONScalars(probeObj)
+				for k, pv := range flatProbe {
+					if volatile[k] {
+						continue
+					}
+					if bv, exists := flat1[k]; !exists || bv != pv {
+						return true
+					}
+				}
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func isErrorOnlyJSON(body string) bool {
@@ -140,7 +163,7 @@ func verifyStructuredProofs(ev EvidenceBundle, targetClean, methodClean, reqClea
 				out = append(out, "differential_authz_bypass")
 			}
 		} else if baseStatus == 200 && ev.StatusCode == 200 && strings.TrimSpace(ev.Baseline.PrincipalID) != "" {
-			if hasCrossTenantDifferentialLeak(bodyRaw, strings.TrimSpace(ev.Baseline.ResponseBody), reqLower) {
+			if hasCrossTenantDifferentialLeak(bodyRaw, strings.TrimSpace(ev.Baseline.ResponseBody), strings.TrimSpace(ev.SecondControlBody), reqLower) {
 				out = append(out, "differential_bola_disclosure")
 			}
 		}
@@ -503,7 +526,7 @@ func isSubstantiveResourceJSON(bodyRaw string) bool {
 	return false
 }
 
-func hasCrossTenantDifferentialLeak(bodyRaw, baseRaw, reqLower string) bool {
+func hasCrossTenantDifferentialLeak(bodyRaw, baseRaw, secondBaseRaw, reqLower string) bool {
 	if !isSubstantiveResourceJSON(bodyRaw) || !isValidNonErrorJSONObject(baseRaw) || bodyRaw == baseRaw {
 		return false
 	}
@@ -513,19 +536,100 @@ func hasCrossTenantDifferentialLeak(bodyRaw, baseRaw, reqLower string) bool {
 	}
 	probeFlat := flattenJSONScalars(probeObj)
 	baseFlat := flattenJSONScalars(baseObj)
+
+	var volatile map[string]bool
+	hasTwoControlSamples := false
+	if secondBaseRaw != "" {
+		if vKeys, _, ok := detectVolatileJSONKeys(baseRaw, secondBaseRaw); ok {
+			volatile = vKeys
+			hasTwoControlSamples = true
+		}
+	}
+
 	diffSensitive := 0
+	stableChanged := 0
+	stableEntropyBits := 0.0
 	for k, pv := range probeFlat {
-		if pv == "" || strings.Contains(reqLower, strings.ToLower(pv)) {
+		if volatile[k] || pv == "" || strings.Contains(reqLower, strings.ToLower(pv)) {
 			continue
 		}
-		if bv, ok := baseFlat[k]; ok && bv == pv {
+		bv, existsInBase := baseFlat[k]
+		if existsInBase && bv == pv {
 			continue
 		}
 		if isSensitiveJSONKey(k) {
 			diffSensitive++
 		}
+		if hasTwoControlSamples && existsInBase && !isBenignMetadataPath(k) {
+			stableChanged++
+			stableEntropyBits += scalarShannonBits(pv)
+		}
 	}
-	return diffSensitive > 0
+	if diffSensitive > 0 {
+		return true
+	}
+	return hasTwoControlSamples && stableChanged >= 2 && stableEntropyBits >= 48.0
+}
+
+func detectVolatileJSONKeys(body1, body2 string) (volatile map[string]bool, flat1 map[string]string, ok bool) {
+	if !isValidNonErrorJSONObject(body1) || !isValidNonErrorJSONObject(body2) {
+		return nil, nil, false
+	}
+	var obj1, obj2 map[string]any
+	if json.Unmarshal([]byte(body1), &obj1) != nil || json.Unmarshal([]byte(body2), &obj2) != nil {
+		return nil, nil, false
+	}
+	flat1 = flattenJSONScalars(obj1)
+	flat2 := flattenJSONScalars(obj2)
+	volatile = make(map[string]bool)
+	for k, v1 := range flat1 {
+		if v2, exists := flat2[k]; !exists || v1 != v2 {
+			volatile[k] = true
+		}
+	}
+	for k := range flat2 {
+		if _, exists := flat1[k]; !exists {
+			volatile[k] = true
+		}
+	}
+	return volatile, flat1, true
+}
+
+func isBenignMetadataPath(flatPath string) bool {
+	leaf := flatPath
+	if idx := strings.LastIndexByte(leaf, '.'); idx >= 0 {
+		leaf = leaf[idx+1:]
+	}
+	if idx := strings.IndexByte(leaf, '['); idx >= 0 {
+		leaf = leaf[:idx]
+	}
+	switch normalizeSnakeKey(leaf) {
+	case "", "status", "ok", "healthy", "health", "version", "timestamp", "created_at", "updated_at",
+		"request_id", "trace_id", "correlation_id", "etag", "nonce", "page", "per_page", "limit",
+		"offset", "total", "count", "has_more", "next_cursor", "next_page_token", "csrf_token":
+		return true
+	default:
+		return false
+	}
+}
+
+func scalarShannonBits(s string) float64 {
+	if len(s) == 0 {
+		return 0
+	}
+	var freq [256]int
+	for i := range len(s) {
+		freq[s[i]]++
+	}
+	n := float64(len(s))
+	h := 0.0
+	for _, c := range freq {
+		if c > 0 {
+			p := float64(c) / n
+			h -= p * math.Log2(p)
+		}
+	}
+	return h * n
 }
 
 func isSensitiveJSONKey(flatPath string) bool {
@@ -602,9 +706,11 @@ func normalizeSnakeKey(raw string) string {
 
 func flattenJSONScalars(obj map[string]any) map[string]string {
 	out := make(map[string]string)
+	const maxDepth = 12
+	const maxLeaves = 256
 	var walk func(prefix string, v any, depth int)
 	walk = func(prefix string, v any, depth int) {
-		if depth > 4 || v == nil {
+		if depth > maxDepth || v == nil || len(out) >= maxLeaves {
 			return
 		}
 		switch typed := v.(type) {
@@ -616,6 +722,9 @@ func flattenJSONScalars(obj map[string]any) map[string]string {
 			out[prefix] = fmt.Sprintf("%v", typed)
 		case map[string]any:
 			for mk, mv := range typed {
+				if len(out) >= maxLeaves {
+					return
+				}
 				next := mk
 				if prefix != "" {
 					next = prefix + "." + mk
@@ -624,7 +733,7 @@ func flattenJSONScalars(obj map[string]any) map[string]string {
 			}
 		case []any:
 			for idx, elem := range typed {
-				if idx >= 8 {
+				if idx >= 16 || len(out) >= maxLeaves {
 					break
 				}
 				walk(fmt.Sprintf("%s[%d]", prefix, idx), elem, depth+1)

@@ -147,6 +147,7 @@ type CycleReport struct {
 	RebalancedPlan    *planner.SwarmPlan `json:"rebalanced_plan,omitempty"`
 	BrainstormID      string             `json:"brainstorm_id,omitempty"`
 	UpstreamRCI2      *hive.RCIBundle    `json:"upstream_rci2,omitempty"`
+	RolledBack        bool               `json:"rolled_back,omitempty"`
 	CreatedUTC        string             `json:"created_utc"`
 }
 
@@ -158,6 +159,8 @@ type ProjectState struct {
 	LastVerifiedFind int           `json:"last_verified_findings"`
 	LastVerifiedChn  int           `json:"last_verified_chains"`
 	LastResolvedLead int           `json:"last_resolved_leads"`
+	BestScore        int           `json:"best_score,omitempty"`
+	BestPolicy       HarnessPolicy `json:"best_policy,omitempty"`
 	ActivePolicy     HarnessPolicy `json:"active_policy"`
 	Cycles           []CycleReport `json:"cycles,omitempty"`
 	UpdatedUTC       string        `json:"updated_utc"`
@@ -172,6 +175,27 @@ type CycleInput struct {
 
 // DefaultPolicy returns the baseline Generation-0 vulnerability-harness policy before any RCI mutations.
 func DefaultPolicy() HarnessPolicy {
+	return DefaultPolicyForMode(hive.ModeSecurity)
+}
+
+// DefaultPolicyForMode returns the baseline Generation-0 HarnessPolicy tailored to security or engineering improvement mode.
+func DefaultPolicyForMode(taskMode string) HarnessPolicy {
+	directives := map[string]string{
+		hive.RoleScout:     "Map high-tier endpoints and record structured low/medium signals with exact routes.",
+		hive.RoleForager:   "Expand sibling API versions and BOLA object-ID twins before moving to cold surfaces.",
+		hive.RoleAlchemist: "Correlate multi-hop disclosure + auth + mutation signals into Wave-2 M3 chains.",
+		hive.RoleCritic:    "Challenge unverified rumors and reject GraphQL introspection-only or banner decoys.",
+		hive.RoleGuard:     "Attach differential Baseline ControlSample on BOLA/authz checks and enforce finish gate.",
+	}
+	if hive.InferTaskMode(taskMode, "") == hive.ModeImprove {
+		directives = map[string]string{
+			hive.RoleScout:     "Map hot paths, package boundaries, and structural bottlenecks with exact relative source paths.",
+			hive.RoleForager:   "Inspect sibling *_test.go files and adjacent callers across package boundaries before cold files.",
+			hive.RoleAlchemist: "Synthesize accumulated perf/DX/coupling signals into unified high-leverage engineering upgrades.",
+			hive.RoleCritic:    "Challenge over-engineered changes, YAGNI bloat, external deps, and public API regressions.",
+			hive.RoleGuard:     "Verify every engineering change with go test -race, benchmarks, golangci-lint, and finish gate.",
+		}
+	}
 	return HarnessPolicy{
 		Generation:            0,
 		ChainEVMultiplier:     1.35,
@@ -182,13 +206,7 @@ func DefaultPolicy() HarnessPolicy {
 		ElasticM3Turns:        2,
 		ElasticM3Tokens:       16000,
 		RequireBaselineProof:  false,
-		CasteDirectives: map[string]string{
-			hive.RoleScout:     "Map high-tier endpoints and record structured low/medium signals with exact routes.",
-			hive.RoleForager:   "Expand sibling API versions and BOLA object-ID twins before moving to cold surfaces.",
-			hive.RoleAlchemist: "Correlate multi-hop disclosure + auth + mutation signals into Wave-2 M3 chains.",
-			hive.RoleCritic:    "Challenge unverified rumors and reject GraphQL introspection-only or banner decoys.",
-			hive.RoleGuard:     "Attach differential Baseline ControlSample on BOLA/authz checks and enforce finish gate.",
-		},
+		CasteDirectives:       directives,
 	}
 }
 
@@ -226,6 +244,7 @@ func Diagnose(pm hive.ProjectMemory, snap *validator.SessionSnapshot) Diagnostic
 	}
 
 	var bottlenecks []Bottleneck
+	isImprove := pm.EffectiveMode() == hive.ModeImprove
 
 	// 1. Wave-1 noise saturation.
 	w1Ratio := 0.0
@@ -249,12 +268,16 @@ func Diagnose(pm hive.ProjectMemory, snap *validator.SessionSnapshot) Diagnostic
 			pen = 24
 			sev = "high"
 		}
+		rem := "Tighten Wave-1 per-item cost gate, place exhausted clean routes on cooldown, and redirect budget to open leads/chains."
+		if isImprove {
+			rem = "Tighten Wave-1 analysis gate, place already-audited source files on cooldown, and focus on pending engineering leads/chains."
+		}
 		bottlenecks = append(bottlenecks, Bottleneck{
 			Code:        BottleneckWave1Noise,
 			Severity:    sev,
 			Penalty:     pen,
 			Evidence:    fmt.Sprintf("wave1_burn=%.0f%% duplicate_probes=%d denied=%d high_critical=%d", w1Ratio*100, dupProbes, deniedProbes, pm.Stats.HighCriticalCount),
-			Remediation: "Tighten Wave-1 per-item cost gate, place exhausted clean routes on cooldown, and redirect budget to open leads/chains.",
+			Remediation: rem,
 		})
 	}
 
@@ -271,12 +294,16 @@ func Diagnose(pm hive.ProjectMemory, snap *validator.SessionSnapshot) Diagnostic
 		if snap != nil {
 			w2Spent = snap.Wave2SpentUSD
 		}
+		rem := "Boost CHAIN-* EV multiplier, sweep unspent Wave-1 budget into Wave-2 reserve, and promote shallow probes to Wave-2 M3_LOGIC_CHAIN."
+		if isImprove {
+			rem = "Boost engineering CHAIN-* priority, reallocate budget to Wave-2 synthesis, and verify architectural upgrade hypotheses with tests/benchmarks."
+		}
 		bottlenecks = append(bottlenecks, Bottleneck{
 			Code:        BottleneckChainBacklog,
 			Severity:    sev,
 			Penalty:     pen,
 			Evidence:    fmt.Sprintf("pending_chains=%d verified_chains=%d wave2_spent_usd=%.2f", pendingChains, verifiedChains, w2Spent),
-			Remediation: "Boost CHAIN-* EV multiplier, sweep unspent Wave-1 budget into Wave-2 reserve, and promote shallow probes to Wave-2 M3_LOGIC_CHAIN.",
+			Remediation: rem,
 		})
 	}
 
@@ -288,12 +315,16 @@ func Diagnose(pm hive.ProjectMemory, snap *validator.SessionSnapshot) Diagnostic
 			pen = 20
 			sev = "high"
 		}
+		rem := "Exempt pending LEAD-* and medium-expansion probes from Scarcity EV floor and prioritize BOLA/version twins."
+		if isImprove {
+			rem = "Exempt pending *_test.go and module_sibling leads from scarcity floor and close unexpanded engineering findings."
+		}
 		bottlenecks = append(bottlenecks, Bottleneck{
 			Code:        BottleneckLeadStarvation,
 			Severity:    sev,
 			Penalty:     pen,
 			Evidence:    fmt.Sprintf("pending_leads=%d unexpanded_mediums=%d", pendingLeads, pm.Stats.UnexpandedMediums),
-			Remediation: "Exempt pending LEAD-* and medium-expansion probes from Scarcity EV floor and prioritize BOLA/version twins.",
+			Remediation: rem,
 		})
 	}
 
@@ -306,12 +337,16 @@ func Diagnose(pm hive.ProjectMemory, snap *validator.SessionSnapshot) Diagnostic
 	}
 	totalFindings := verifiedFindings + unverifiedFindings
 	if (proofRej >= 2 && proofRej > proofAcc) || (totalFindings >= 2 && unverifiedFindings*100/totalFindings >= 50) {
+		rem := "Require differential Baseline ControlSample (401/403 or cross-principal 200) on BOLA/state-mutation checks and filter introspection decoys."
+		if isImprove {
+			rem = "Attach concrete go test -race, benchmark delta, or lint verification outputs to every engineering finding before marking verified."
+		}
 		bottlenecks = append(bottlenecks, Bottleneck{
 			Code:        BottleneckProofFidelity,
 			Severity:    "medium",
 			Penalty:     15,
 			Evidence:    fmt.Sprintf("verified_findings=%d/%d proof_accepted=%d proof_rejected=%d", verifiedFindings, totalFindings, proofAcc, proofRej),
-			Remediation: "Require differential Baseline ControlSample (401/403 or cross-principal 200) on BOLA/state-mutation checks and filter introspection decoys.",
+			Remediation: rem,
 		})
 	}
 
@@ -338,12 +373,16 @@ func Diagnose(pm hive.ProjectMemory, snap *validator.SessionSnapshot) Diagnostic
 		}
 	}
 	if openRichBar || (pendingChains >= 2 && !hasConsensus) {
+		rem := "Converge colony brainstorm proposals to align Scout/Forager/Alchemist/Guard slices on the top-priority chain."
+		if isImprove {
+			rem = "Converge colony brainstorm proposals to align engineering slices on the highest-leverage refactoring or performance upgrade."
+		}
 		bottlenecks = append(bottlenecks, Bottleneck{
 			Code:        BottleneckConsensusDrift,
 			Severity:    "low",
 			Penalty:     10,
 			Evidence:    fmt.Sprintf("pending_chains=%d open_unconverged_bar=%v has_consensus=%v", pendingChains, openRichBar, hasConsensus),
-			Remediation: "Converge colony brainstorm proposals to align Scout/Forager/Alchemist/Guard slices on the top-priority chain.",
+			Remediation: rem,
 		})
 	}
 
@@ -404,8 +443,12 @@ func BuildProbeContext(pm *hive.ProjectMemory, policy *HarnessPolicy, wave int, 
 	cleanBranch := strings.TrimSpace(branchKey)
 	cleanEP := normalizeRoutePath(endpoint)
 
-	// 1. Check cooldown on saturated clean routes.
+	// 1. Check cooldown on saturated clean routes and confirmed dead-end endpoints (unless an active Wave-2 chain targets them).
 	if cleanEP != "" && slices.Contains(pol.CooldownRoutes, cleanEP) && !endpointMatchesOpenWork(pm, cleanEP) {
+		pctx.CooldownBlocked = true
+		return pctx
+	}
+	if cleanEP != "" && endpointIsDeadEnd(pm, cleanEP, method) && !matchesAnyPendingWave2Chain(pm, cleanBranch, cleanEP, wave, method) {
 		pctx.CooldownBlocked = true
 		return pctx
 	}
@@ -606,6 +649,28 @@ func matchesChain(pm *hive.ProjectMemory, ch hive.ChainCandidate, branchKey, cle
 					return true
 				}
 			}
+		}
+	}
+	return false
+}
+
+func endpointIsDeadEnd(pm *hive.ProjectMemory, cleanEP, method string) bool {
+	m := strings.TrimSpace(method)
+	for _, d := range pm.DeadEnds {
+		if normalizeRoutePath(d.Endpoint) != cleanEP {
+			continue
+		}
+		if d.Method == "" || m == "" || strings.EqualFold(d.Method, m) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesAnyPendingWave2Chain(pm *hive.ProjectMemory, branchKey, cleanEP string, wave int, method string) bool {
+	for _, ch := range pm.Chains {
+		if ch.Status == "pending" && matchesChain(pm, ch, branchKey, cleanEP, wave, method) {
+			return true
 		}
 	}
 	return false

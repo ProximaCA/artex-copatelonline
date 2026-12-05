@@ -78,10 +78,30 @@ func (e *Engine) Cycle(in CycleInput) (CycleReport, error) {
 		ResolvedLeadsDelta:    diag.ResolvedLeads - st.LastResolvedLead,
 	}
 
-	nextPolicy := evolvePolicy(st.ActivePolicy, diag, in.Memory, in.Session, nowUTC)
+	if st.TotalCycles == 0 || diag.HarnessScore >= st.BestScore {
+		st.BestScore = diag.HarnessScore
+		st.BestPolicy = clonePolicy(st.ActivePolicy)
+	}
+
+	rolledBack := false
+	var nextPolicy HarnessPolicy
+	if st.TotalCycles >= 1 && delta.ScoreDelta <= -10 && delta.VerifiedFindingsDelta <= 0 && delta.VerifiedChainsDelta <= 0 {
+		rolledBack = true
+		nextPolicy = clonePolicy(st.BestPolicy)
+		if nextPolicy.ChainEVMultiplier <= 0 {
+			nextPolicy = DefaultPolicyForMode(in.Memory.EffectiveMode())
+		}
+		nextPolicy.Generation = st.ActivePolicy.Generation + 1
+		nextPolicy.UpdatedUTC = nowUTC
+	} else {
+		nextPolicy = evolvePolicy(st.ActivePolicy, diag, in.Memory, in.Session, nowUTC)
+	}
 	cycleNum := st.TotalCycles + 1
 	cycleID := fmt.Sprintf("RCI-%03d", cycleNum)
 	hyp := synthesizeHypothesis(cycleID, diag, nextPolicy, delta)
+	if rolledBack {
+		hyp = sanitizeLine(fmt.Sprintf("%s (Gen-%d, rollback to best_score=%d after score_delta=%+d): reverted harness policy to best known configuration.", cycleID, nextPolicy.Generation, st.BestScore, delta.ScoreDelta), maxNoteBytes)
+	}
 
 	report := CycleReport{
 		CycleID:           cycleID,
@@ -93,6 +113,7 @@ func (e *Engine) Cycle(in CycleInput) (CycleReport, error) {
 		Delta:             delta,
 		RecommendedProbes: slices.Clone(diag.RecommendedProbes),
 		RebalancedPlan:    diag.RebalancedPlan,
+		RolledBack:        rolledBack,
 		CreatedUTC:        nowUTC,
 	}
 	if in.ExportRCI2 {
@@ -236,6 +257,8 @@ func (e *Engine) Reset(slug string) (ProjectState, error) {
 	base := DefaultPolicy()
 	base.UpdatedUTC = nowUTC
 	st.ActivePolicy = base
+	st.BestPolicy = clonePolicy(base)
+	st.BestScore = 0
 	st.UpdatedUTC = nowUTC
 	if err := e.persistLocked(st); err != nil {
 		*st = backup
@@ -245,7 +268,8 @@ func (e *Engine) Reset(slug string) (ProjectState, error) {
 }
 
 func evolvePolicy(prev HarnessPolicy, diag Diagnostic, pm hive.ProjectMemory, snap *validator.SessionSnapshot, nowUTC string) HarnessPolicy {
-	base := DefaultPolicy()
+	isImprove := pm.EffectiveMode() == hive.ModeImprove
+	base := DefaultPolicyForMode(pm.EffectiveMode())
 	next := base
 	if prev.Generation > 0 {
 		next.Generation = prev.Generation
@@ -265,25 +289,25 @@ func evolvePolicy(prev HarnessPolicy, diag Diagnostic, pm hive.ProjectMemory, sn
 	if codes[BottleneckChainBacklog] {
 		next.ChainEVMultiplier = round2(math.Min(2.25, math.Max(1.50, next.ChainEVMultiplier+0.20)))
 		next.BypassFloorOnOpenWork = true
-		if pm.Stats.PendingChains >= 2 || pm.Stats.PendingLeads == 0 {
-			next.ForceWave2Promote = true
+		next.ForceWave2Promote = pm.Stats.PendingChains >= 2 || pm.Stats.PendingLeads == 0
+		if isImprove {
+			next.CasteDirectives[hive.RoleAlchemist] = fmt.Sprintf("Priority #1: verify %d pending engineering upgrade chain(s) with benchmarks and -race tests before new surface scans.", pm.Stats.PendingChains)
 		} else {
-			next.ForceWave2Promote = false
+			next.CasteDirectives[hive.RoleAlchemist] = fmt.Sprintf("Priority #1: execute Wave-2 M3_LOGIC_CHAIN verification on %d pending chain(s) before any new surface recon.", pm.Stats.PendingChains)
 		}
-		next.CasteDirectives[hive.RoleAlchemist] = fmt.Sprintf("Priority #1: execute Wave-2 M3_LOGIC_CHAIN verification on %d pending chain(s) before any new surface recon.", pm.Stats.PendingChains)
 	} else {
 		next.ForceWave2Promote = false
-		if next.ChainEVMultiplier > base.ChainEVMultiplier {
-			next.ChainEVMultiplier = round2(math.Max(base.ChainEVMultiplier, next.ChainEVMultiplier-0.20))
-		} else {
-			next.ChainEVMultiplier = base.ChainEVMultiplier
-		}
+		next.ChainEVMultiplier = round2(math.Max(base.ChainEVMultiplier, next.ChainEVMultiplier-0.20))
 	}
 
 	if codes[BottleneckWave1Noise] {
 		next.Wave1ItemGateScale = round2(math.Max(0.55, next.Wave1ItemGateScale*0.80))
 		next.CooldownRoutes = collectSaturatedCleanRoutes(pm)
-		next.CasteDirectives[hive.RoleScout] = "Halt cold Wave-1 route brute-forcing; restrict probes to high-tier auth/kms/billing boundaries and unvisited twin paths."
+		if isImprove {
+			next.CasteDirectives[hive.RoleScout] = "Halt repetitive cold file scans; restrict analysis to high-churn hot paths and unvisited sibling packages."
+		} else {
+			next.CasteDirectives[hive.RoleScout] = "Halt cold Wave-1 route brute-forcing; restrict probes to high-tier auth/kms/billing boundaries and unvisited twin paths."
+		}
 	} else {
 		next.Wave1ItemGateScale = base.Wave1ItemGateScale
 		next.CooldownRoutes = nil
@@ -292,18 +316,22 @@ func evolvePolicy(prev HarnessPolicy, diag Diagnostic, pm hive.ProjectMemory, sn
 	if codes[BottleneckLeadStarvation] {
 		next.LeadEVMultiplier = round2(math.Min(1.75, math.Max(1.35, next.LeadEVMultiplier+0.15)))
 		next.BypassFloorOnOpenWork = true
-		next.CasteDirectives[hive.RoleForager] = fmt.Sprintf("Drain %d pending sibling/BOLA lead(s) and %d unexpanded medium finding(s) with floor-exempt targeted probes.", pm.Stats.PendingLeads, pm.Stats.UnexpandedMediums)
-	} else {
-		if next.LeadEVMultiplier > base.LeadEVMultiplier {
-			next.LeadEVMultiplier = round2(math.Max(base.LeadEVMultiplier, next.LeadEVMultiplier-0.15))
+		if isImprove {
+			next.CasteDirectives[hive.RoleForager] = fmt.Sprintf("Drain %d pending test/module sibling lead(s) and %d unexpanded engineering finding(s) before new scans.", pm.Stats.PendingLeads, pm.Stats.UnexpandedMediums)
 		} else {
-			next.LeadEVMultiplier = base.LeadEVMultiplier
+			next.CasteDirectives[hive.RoleForager] = fmt.Sprintf("Drain %d pending sibling/BOLA lead(s) and %d unexpanded medium finding(s) with floor-exempt targeted probes.", pm.Stats.PendingLeads, pm.Stats.UnexpandedMediums)
 		}
+	} else {
+		next.LeadEVMultiplier = round2(math.Max(base.LeadEVMultiplier, next.LeadEVMultiplier-0.15))
 	}
 
 	if codes[BottleneckProofFidelity] {
 		next.RequireBaselineProof = true
-		next.CasteDirectives[hive.RoleGuard] = "Attach Baseline ControlSample (401/403 or cross-tenant 200) to every BOLA/state-mutation bundle and drop __schema-only decoys."
+		if isImprove {
+			next.CasteDirectives[hive.RoleGuard] = "Require concrete go test -race, benchmark output, or lint evidence for every engineering finding."
+		} else {
+			next.CasteDirectives[hive.RoleGuard] = "Attach Baseline ControlSample (401/403 or cross-tenant 200) to every BOLA/state-mutation bundle and drop __schema-only decoys."
+		}
 	} else {
 		next.RequireBaselineProof = false
 	}
@@ -317,7 +345,11 @@ func evolvePolicy(prev HarnessPolicy, diag Diagnostic, pm hive.ProjectMemory, sn
 	}
 
 	if codes[BottleneckConsensusDrift] {
-		next.CasteDirectives[hive.RoleCritic] = "Challenge low-evidence hypotheses and converge the open colony brainstorm so role slices lock onto one critical chain."
+		if isImprove {
+			next.CasteDirectives[hive.RoleCritic] = "Challenge low-leverage proposals and converge the open brainstorm so engineering slices lock onto one concrete upgrade."
+		} else {
+			next.CasteDirectives[hive.RoleCritic] = "Challenge low-evidence hypotheses and converge the open colony brainstorm so role slices lock onto one critical chain."
+		}
 	}
 
 	next.BanditPriorNudges = buildBanditPriorNudges(codes, pm, snap)
@@ -667,6 +699,11 @@ func (e *Engine) persistLocked(st *ProjectState) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpName)
 		return err
@@ -674,6 +711,10 @@ func (e *Engine) persistLocked(st *ProjectState) error {
 	if err := os.Rename(tmpName, targetPath); err != nil {
 		_ = os.Remove(tmpName)
 		return err
+	}
+	if d, dErr := os.Open(st.ProjectDir); dErr == nil {
+		_ = d.Sync()
+		_ = d.Close()
 	}
 	return nil
 }
@@ -707,6 +748,7 @@ func cloneReport(r CycleReport) CycleReport {
 
 func cloneState(st *ProjectState) ProjectState {
 	out := *st
+	out.BestPolicy = clonePolicy(st.BestPolicy)
 	out.ActivePolicy = clonePolicy(st.ActivePolicy)
 	out.Cycles = make([]CycleReport, len(st.Cycles))
 	for i, c := range st.Cycles {

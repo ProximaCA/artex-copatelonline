@@ -899,3 +899,94 @@ func TestSessionEvaluateWithOptionsPreservesBanditCostFloorWR03(t *testing.T) {
 		t.Fatalf("expected Beta update on rejected verdict: %+v", routineArm)
 	}
 }
+
+func TestNormalizeLayerAndMethodSynonymsNonBlocking(t *testing.T) {
+	layerCases := [][2]string{
+		{"WEB", planner.LayerWeb},
+		{"api", planner.LayerBackend},
+		{"BACKEND", planner.LayerBackend},
+		{"infra", planner.LayerInfra},
+		{"supply", planner.LayerSupplyAccess},
+	}
+	for _, tc := range layerCases {
+		got, warn := NormalizeLayer(tc[0])
+		if got != tc[1] || warn == "" {
+			t.Fatalf("NormalizeLayer(%q) = (%q, %q), want (%q, non-empty warning)", tc[0], got, warn, tc[1])
+		}
+	}
+	if got, warn := NormalizeLayer(planner.LayerBackend); got != planner.LayerBackend || warn != "" {
+		t.Fatalf("canonical LayerBackend produced unexpected warning: (%q, %q)", got, warn)
+	}
+
+	methodCases := [][2]string{
+		{"IDOR", "authz"},
+		{"BOLA", "authz"},
+		{"SQLI", "injection"},
+		{"SSRF", "ssrf"},
+		{"toctou", "race"},
+		{"CHAIN", MethodLogicChain},
+	}
+	for _, tc := range methodCases {
+		got, warn := NormalizeMethod(tc[0])
+		if got != tc[1] {
+			t.Fatalf("NormalizeMethod(%q) = %q, want %q", tc[0], got, tc[1])
+		}
+		if tc[0] != "SSRF" && warn == "" {
+			t.Fatalf("NormalizeMethod(%q) expected non-blocking warning", tc[0])
+		}
+	}
+
+	// Evaluate must accept valid proof with LLM synonym layer/method without stalling, emitting Warnings.
+	v := Evaluate(EvidenceBundle{
+		TargetURL:    "https://api.example.com/proxy?url=http://169.254.169.254/latest/meta-data/iam",
+		Layer:        "API",
+		Method:       "IDOR",
+		HTTPMethod:   "GET",
+		StatusCode:   200,
+		RequestRaw:   "GET /proxy HTTP/1.1",
+		ResponseBody: `{"AccessKeyId":"ASIAIOSFODNN7EXAMPLE","SecretAccessKey":"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"}`,
+	})
+	if !v.Accepted || len(v.Warnings) != 2 || v.CalibratedLossUSD != 800_000 {
+		t.Fatalf("expected non-blocking synonym normalization with L2_BACKEND calibrated loss, got %+v", v)
+	}
+}
+
+func TestTwoSampleAutoVolatileMaskingM6Lite(t *testing.T) {
+	// Two identical-principal control samples prove request_id and generated_at are volatile.
+	base1 := `{"request_id":"req-aaa-1111","generated_at":"2026-12-05T10:00:01Z","patient":{"record":{"diagnosis":"healthy_baseline","insurance_policy":"POL-100001-A"}}}`
+	base2 := `{"request_id":"req-bbb-2222","generated_at":"2026-12-05T10:00:02Z","patient":{"record":{"diagnosis":"healthy_baseline","insurance_policy":"POL-100001-A"}}}`
+
+	// 1. Same principal probe differing ONLY in volatile fields must be REJECTED (0.0% FP!).
+	benignProbe := `{"request_id":"req-ccc-3333","generated_at":"2026-12-05T10:00:03Z","patient":{"record":{"diagnosis":"healthy_baseline","insurance_policy":"POL-100001-A"}}}`
+	vBenign := Evaluate(EvidenceBundle{
+		TargetURL:         "https://health.example.com/api/v1/patients/101",
+		Layer:             planner.LayerBackend,
+		Method:            MethodConfigEnum,
+		HTTPMethod:        "GET",
+		StatusCode:        200,
+		RequestRaw:        "GET /api/v1/patients/101 HTTP/1.1\r\nAuthorization: Bearer tok_101",
+		ResponseBody:      benignProbe,
+		Baseline:          &ControlSample{StatusCode: 200, ResponseBody: base1, PrincipalID: "user-101"},
+		SecondControlBody: base2,
+	})
+	if vBenign.Accepted {
+		t.Fatalf("M6-Lite FP: volatile-only response was falsely accepted: %+v", vBenign)
+	}
+
+	// 2. Cross-tenant probe leaking non-allowlisted domain fields (diagnosis + insurance_policy) must be ACCEPTED.
+	bolaProbe := `{"request_id":"req-ddd-4444","generated_at":"2026-12-05T10:00:04Z","patient":{"record":{"diagnosis":"Stage-II Cardiac Arrhythmia","insurance_policy":"POL-994821-Z"}}}`
+	vBOLA := Evaluate(EvidenceBundle{
+		TargetURL:         "https://health.example.com/api/v1/patients/202",
+		Layer:             planner.LayerBackend,
+		Method:            MethodConfigEnum,
+		HTTPMethod:        "GET",
+		StatusCode:        200,
+		RequestRaw:        "GET /api/v1/patients/202 HTTP/1.1\r\nAuthorization: Bearer tok_101",
+		ResponseBody:      bolaProbe,
+		Baseline:          &ControlSample{StatusCode: 200, ResponseBody: base1, PrincipalID: "user-101"},
+		SecondControlBody: base2,
+	})
+	if !vBOLA.Accepted {
+		t.Fatalf("M6-Lite FN: cross-tenant novel-schema BOLA was rejected: %+v", vBOLA)
+	}
+}

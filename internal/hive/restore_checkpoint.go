@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/bandit"
+	"github.com/ProximaCA/artex-copatelonline/internal/graph"
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
 )
 
@@ -37,6 +38,8 @@ type SavedSessionState struct {
 	Wave2SpentUSD      float64                     `json:"wave2_spent_usd,omitempty"`
 	Branches           map[string]SavedBranchState `json:"branches,omitempty"`
 	BanditSnapshot     *bandit.Snapshot            `json:"bandit_snapshot,omitempty"`
+	DispatchedToARTEX  bool                        `json:"dispatched_to_artex,omitempty"`
+	ARTEXTaskID        string                      `json:"artex_task_id,omitempty"`
 }
 
 // ExplorationCheckpoint stores persisted lineage and resumption metadata for one exploration_id.
@@ -56,21 +59,49 @@ type ExplorationCheckpoint struct {
 	BanditSnapshot  *bandit.Snapshot   `json:"bandit_snapshot,omitempty"`
 }
 
-// WarmContext delivers all accumulated facts, routes, open leads, chain hypotheses, Kanban tasks, and cheat-sheets on restore.
+// MarshalJSON encodes ExplorationCheckpoint while omitting the redundant top-level bandit_snapshot when session_state already carries it.
+func (cp ExplorationCheckpoint) MarshalJSON() ([]byte, error) {
+	type alias ExplorationCheckpoint
+	wire := alias(cp)
+	if wire.SessionState != nil && wire.SessionState.BanditSnapshot != nil {
+		wire.BanditSnapshot = nil
+	}
+	return json.Marshal(wire)
+}
+
+// UnmarshalJSON decodes ExplorationCheckpoint and mirrors session_state.bandit_snapshot onto BanditSnapshot for backward-compatible callers.
+func (cp *ExplorationCheckpoint) UnmarshalJSON(data []byte) error {
+	type alias ExplorationCheckpoint
+	if err := json.Unmarshal(data, (*alias)(cp)); err != nil {
+		return err
+	}
+	if cp.BanditSnapshot == nil && cp.SessionState != nil && cp.SessionState.BanditSnapshot != nil {
+		cp.BanditSnapshot = cloneBanditSnapshot(cp.SessionState.BanditSnapshot)
+	}
+	return nil
+}
+
+// WarmContext delivers all accumulated facts, routes, open leads, chain hypotheses, Kanban tasks, dead-ends, environment traits, and cheat-sheets on restore.
 type WarmContext struct {
-	ProjectSlug      string           `json:"project_slug"`
-	TargetURL        string           `json:"target_url,omitempty"`
-	TaskMode         string           `json:"task_mode,omitempty"`
-	Stats            ProjectStats     `json:"stats"`
-	KnownRoutes      []string         `json:"known_routes"`
-	Findings         []FindingSignal  `json:"findings"`
-	OpenLeads        []OpenLead       `json:"open_leads"`
-	ChainCandidates  []ChainCandidate `json:"chain_candidates"`
-	KanbanTasks      []SwarmTask      `json:"kanban_tasks"`
-	RecentMessages   []SwarmMessage   `json:"recent_messages"`
-	LatestConsensus  string           `json:"latest_consensus,omitempty"`
-	NextDirectives   []string         `json:"next_directives"`
-	GlobalCheatsheet []string         `json:"global_cheatsheet"`
+	ProjectSlug        string           `json:"project_slug"`
+	TargetURL          string           `json:"target_url,omitempty"`
+	TaskMode           string           `json:"task_mode,omitempty"`
+	Stats              ProjectStats     `json:"stats"`
+	KnownRoutes        []string         `json:"known_routes"`
+	Findings           []FindingSignal  `json:"findings"`
+	OpenLeads          []OpenLead       `json:"open_leads"`
+	ChainCandidates    []ChainCandidate `json:"chain_candidates"`
+	KanbanTasks        []SwarmTask      `json:"kanban_tasks"`
+	RecentMessages     []SwarmMessage   `json:"recent_messages"`
+	LatestConsensus    string           `json:"latest_consensus,omitempty"`
+	NextDirectives     []string         `json:"next_directives"`
+	GlobalCheatsheet   []string         `json:"global_cheatsheet"`
+	GraphSummary       *graph.Summary   `json:"graph_summary,omitempty"`
+	DeadEnds           []DeadEndProbe   `json:"dead_ends,omitempty"`
+	EnvProfile         *EnvProfile      `json:"env_profile,omitempty"`
+	SealedEndpoints    []string         `json:"sealed_endpoints,omitempty"`
+	ProofRejectReasons map[string]int   `json:"proof_reject_reasons,omitempty"`
+	Scratchpad         []string         `json:"scratchpad,omitempty"`
 }
 
 // ContextSavingsEstimate quantifies cold context re-engineering skipped by resuming a warm checkpoint.
@@ -294,17 +325,7 @@ func (s *Store) buildWarmContextReadOnlyLocked(cp *ExplorationCheckpoint, worker
 	}
 	pm, pmErr := s.loadExistingLocked(cp.TargetURL, cp.ProjectSlug)
 	board, _ := s.loadBoardSnapshotReadOnly(cp.ProjectSlug)
-	_ = s.loadLessonsReadOnlyLocked()
-
-	cheatsheet := make([]string, 0, min(8, len(s.lessons)))
-	sortedLessons := slices.Clone(s.lessons)
-	sortLessonsByPriority(sortedLessons)
-	for i, l := range sortedLessons {
-		if i >= 8 {
-			break
-		}
-		cheatsheet = append(cheatsheet, fmt.Sprintf("[%s · %dx] %s", firstNonEmptyString(l.ErrorCode, l.Scope), l.Hits, sanitizeLessonText(l.CorrectUsage, maxLessonTextBytes)))
-	}
+	cheatsheet := s.TopCheatsheetLines(8)
 
 	resolvedMode := cp.TaskMode
 	if pmErr == nil && pm != nil && resolvedMode == "" {
@@ -329,12 +350,18 @@ func (s *Store) buildWarmContextReadOnlyLocked(cp *ExplorationCheckpoint, worker
 	}
 
 	brief := ProjectBrief{
-		ProjectSlug:      cp.ProjectSlug,
-		TaskMode:         resolvedMode,
-		GlobalCheatsheet: cheatsheet,
-		ColonyRoster:     SummarizeRoles(AssignColonyRolesForMode(workers, resolvedMode)),
+		ProjectSlug:  cp.ProjectSlug,
+		TaskMode:     resolvedMode,
+		ColonyRoster: SummarizeRoles(AssignColonyRolesForMode(workers, resolvedMode)),
 	}
 
+	var deadEnds []DeadEndProbe
+	var sealed []string
+	addSealed := func(ep string) {
+		if norm := normalizeEndpoint(ep, ""); norm != "" && !slices.Contains(sealed, norm) {
+			sealed = append(sealed, norm)
+		}
+	}
 	if pmErr == nil && pm != nil {
 		if warm.TargetURL == "" {
 			warm.TargetURL = sanitizeBoardTargetURL(pm.TargetURL)
@@ -345,6 +372,11 @@ func (s *Store) buildWarmContextReadOnlyLocked(cp *ExplorationCheckpoint, worker
 		}
 		if len(pm.Findings) > 0 {
 			warm.Findings = slices.Clone(pm.Findings)
+			for _, f := range pm.Findings {
+				if f.Verified {
+					addSealed(f.Endpoint)
+				}
+			}
 		}
 		if len(pm.OpenLeads) > 0 {
 			warm.OpenLeads = slices.Clone(pm.OpenLeads)
@@ -354,6 +386,21 @@ func (s *Store) buildWarmContextReadOnlyLocked(cp *ExplorationCheckpoint, worker
 			for i, c := range pm.Chains {
 				c.SourceFindings = slices.Clone(c.SourceFindings)
 				warm.ChainCandidates[i] = c
+			}
+		}
+		if pm.EnvProfile != nil {
+			ep := *pm.EnvProfile
+			ep.Principals = slices.Clone(pm.EnvProfile.Principals)
+			ep.StackHints = slices.Clone(pm.EnvProfile.StackHints)
+			warm.EnvProfile = &ep
+		}
+		if len(pm.DeadEnds) > 0 {
+			deadEnds = append(deadEnds, pm.DeadEnds...)
+		}
+		if pm.Telemetry != nil && len(pm.Telemetry.ProofRejectReasons) > 0 {
+			warm.ProofRejectReasons = make(map[string]int, len(pm.Telemetry.ProofRejectReasons))
+			for k, v := range pm.Telemetry.ProofRejectReasons {
+				warm.ProofRejectReasons[k] = v
 			}
 		}
 		for i := len(pm.Brainstorms) - 1; i >= 0; i-- {
@@ -372,11 +419,6 @@ func (s *Store) buildWarmContextReadOnlyLocked(cp *ExplorationCheckpoint, worker
 		}
 
 		brief.Stats = pm.Stats
-		routes := pm.KnownRoutes
-		if len(routes) > 64 {
-			routes = routes[len(routes)-64:]
-		}
-		brief.KnownRoutes = slices.Clone(routes)
 		for _, c := range sortedPendingChains(pm.Chains) {
 			if len(brief.TopPendingChains) < 3 {
 				brief.TopPendingChains = append(brief.TopPendingChains, fmt.Sprintf("%s: %s (%s)", c.ID, c.Title, strings.Join(c.SourceFindings, "+")))
@@ -388,13 +430,32 @@ func (s *Store) buildWarmContextReadOnlyLocked(cp *ExplorationCheckpoint, worker
 			}
 		}
 		brief.LatestConsensus = warm.LatestConsensus
-		brief.RecommendedActions = slices.Clone(warm.NextDirectives)
+	}
+	if g := s.graphs[cp.ProjectSlug]; g != nil {
+		sum := g.Summary()
+		warm.GraphSummary = &sum
+	} else if s.baseDir != "" {
+		if loadedG, ok, _ := loadGraphFileReadOnly(filepath.Join(s.baseDir, cp.ProjectSlug, "graph.json"), cp.ProjectSlug); ok && loadedG != nil {
+			sum := loadedG.Summary()
+			warm.GraphSummary = &sum
+		}
 	}
 
 	if board != nil {
 		bCopy := cloneSwarmBoard(board)
 		recomputeBoardStats(&bCopy)
 		warm.KanbanTasks = bCopy.Tasks
+		for _, t := range bCopy.Tasks {
+			if t.ResumeBody == nil {
+				continue
+			}
+			deadEnds = append(deadEnds, t.ResumeBody.DeadEnds...)
+			for _, note := range t.ResumeBody.Scratchpad {
+				if len(warm.Scratchpad) < 24 && !slices.Contains(warm.Scratchpad, note) {
+					warm.Scratchpad = append(warm.Scratchpad, note)
+				}
+			}
+		}
 		if len(bCopy.Messages) > 16 {
 			warm.RecentMessages = slices.Clone(bCopy.Messages[len(bCopy.Messages)-16:])
 		} else {
@@ -409,6 +470,8 @@ func (s *Store) buildWarmContextReadOnlyLocked(cp *ExplorationCheckpoint, worker
 			brief.TopUnclaimedTasks = append(brief.TopUnclaimedTasks, fmt.Sprintf("%s [%s/%s]: %s", t.ID, t.Priority, t.Role, t.Title))
 		}
 	}
+	warm.DeadEnds = sanitizeDeadEndProbes(deadEnds, 128)
+	warm.SealedEndpoints = sealed
 
 	branches := 0
 	budgetTokens := int64(0)
@@ -546,44 +609,32 @@ func (s *Store) persistCheckpointLocked(cp *ExplorationCheckpoint) error {
 		return nil
 	}
 	projDir := filepath.Join(s.baseDir, cp.ProjectSlug)
-	projExisted := false
-	if info, err := os.Stat(projDir); err == nil && info.IsDir() {
-		projExisted = true
-	}
+	projExisted := isExistingDir(projDir)
 	if err := s.ensureProjectDirLocked(projDir); err != nil {
 		return safeStorageErr(ErrCheckpointStorage, "mkdir", cp.ProjectSlug, err)
 	}
 	cpDir := filepath.Join(projDir, checkpointsDirName)
-	cpDirExisted := false
-	if info, err := os.Stat(cpDir); err == nil && info.IsDir() {
-		cpDirExisted = true
+	cpDirExisted := isExistingDir(cpDir)
+	cleanup := func() {
+		if !cpDirExisted {
+			_ = os.Remove(cpDir)
+		}
+		if !projExisted {
+			_ = os.Remove(projDir)
+		}
 	}
 	if err := os.MkdirAll(cpDir, 0o700); err != nil {
-		if !projExisted {
-			_ = os.Remove(projDir)
-		}
+		cleanup()
 		return safeStorageErr(ErrCheckpointStorage, "mkdir", cp.ProjectSlug+"/"+checkpointsDirName, err)
 	}
-
 	fileName := checkpointFileName(cp.ExplorationID)
-	path := filepath.Join(cpDir, fileName)
 	raw, err := json.MarshalIndent(cp, "", "  ")
 	if err != nil {
-		if !cpDirExisted {
-			_ = os.Remove(cpDir)
-		}
-		if !projExisted {
-			_ = os.Remove(projDir)
-		}
+		cleanup()
 		return safeStorageErr(ErrCheckpointStorage, "marshal", cp.ProjectSlug+"/"+checkpointsDirName+"/"+fileName, err)
 	}
-	if err := writeFileAtomic(path, append(raw, '\n')); err != nil {
-		if !cpDirExisted {
-			_ = os.Remove(cpDir)
-		}
-		if !projExisted {
-			_ = os.Remove(projDir)
-		}
+	if err := writeFileAtomic(filepath.Join(cpDir, fileName), append(raw, '\n')); err != nil {
+		cleanup()
 		return safeStorageErr(ErrCheckpointStorage, "write", cp.ProjectSlug+"/"+checkpointsDirName+"/"+fileName, err)
 	}
 	s.pruneProjectCheckpointsLocked(cp.ProjectSlug, cpDir, fileName)
@@ -744,6 +795,7 @@ func sanitizeLoadedCheckpoint(cp ExplorationCheckpoint, slug, expID string) Expl
 func sanitizeSavedSessionState(src SavedSessionState) SavedSessionState {
 	st := cloneSavedSessionState(src)
 	st.SessionID = sanitizeLessonIdentifier(st.SessionID, 64)
+	st.ARTEXTaskID = sanitizeLessonIdentifier(st.ARTEXTaskID, 64)
 	st.Wave1SpentUSD = roundMicroUSD(clampFiniteRange(st.Wave1SpentUSD, 0, maxSavedBudgetUSD))
 	st.Wave2SpentUSD = roundMicroUSD(clampFiniteRange(st.Wave2SpentUSD, 0, maxSavedBudgetUSD))
 	st.Plan = sanitizeSavedPlan(st.Plan)
@@ -768,23 +820,17 @@ func sanitizeSavedSessionState(src SavedSessionState) SavedSessionState {
 				continue
 			}
 			b := st.Branches[k]
-			b.Turns = clampNonNegInt(b.Turns)
-			b.Tokens = clampInt64Range(b.Tokens, 0, maxSavedTokenBudget)
-			b.Stalled = clampNonNegInt(b.Stalled)
+			b.Turns, b.Tokens, b.Stalled = clampNonNegInt(b.Turns), clampInt64Range(b.Tokens, 0, maxSavedTokenBudget), clampNonNegInt(b.Stalled)
 			if len(b.Hypotheses) > maxSavedBranchHyps {
 				b.Hypotheses = b.Hypotheses[len(b.Hypotheses)-maxSavedBranchHyps:]
 			}
-			cleanHyps := make([]string, 0, len(b.Hypotheses))
+			var cleanHyps []string
 			for _, h := range b.Hypotheses {
 				if ch := sanitizeBoardText(h, 200); ch != "" {
 					cleanHyps = append(cleanHyps, ch)
 				}
 			}
-			if len(cleanHyps) == 0 {
-				b.Hypotheses = nil
-			} else {
-				b.Hypotheses = cleanHyps
-			}
+			b.Hypotheses = cleanHyps
 			cleanBranches[cleanKey] = b
 		}
 		if len(cleanBranches) == 0 {

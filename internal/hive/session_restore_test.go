@@ -203,3 +203,30 @@ func TestSessionRestoreSecurityAndExpiration(t *testing.T) {
 		t.Fatalf("read-only VerifyAndRestoreCheckpoint must not create _global directory")
 	}
 }
+
+func TestTokenPrefixRedactionPunctuationAndRestoreTokens(t *testing.T) {
+	cases := []struct {
+		name  string
+		token string
+	}{
+		{"openai_trailing_dash", "sk-12345-"},
+		{"vault_trailing_dash", "hvs.abc-"},
+		{"google_trailing_dash", "AIza123456789-"},
+		{"slack_trailing_dash", "xoxb-1234-"},
+		{"jwt_trailing_dash", "eyJaaaaa.bbbbb-"},
+		{"stripe_trailing_punct", "sk_live_secret!"},
+		{"restore_token_crt1", "crt1.1796472000.0123456789abcdef0123456789abcdef"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := "leaked " + tc.token + " value"
+			got := redactSensitiveText(in, 256)
+			if strings.Contains(got, tc.token) || !strings.Contains(got, "[redacted-secret]") {
+				t.Fatalf("token %q was not fully redacted: got %q", tc.token, got)
+			}
+			if tc.name == "stripe_trailing_punct" && strings.Contains(got, "!") {
+				t.Fatalf("trailing punctuation leaked from %q: got %q", tc.token, got)
+			}
+		})
+	}
+}

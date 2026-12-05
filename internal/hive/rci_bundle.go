@@ -4,10 +4,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"math"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // ExportRCIBundle builds a privacy-scrubbed, consent-gated upstream RCI² upgrade proposal from existing project memory without mutating state.
@@ -501,4 +505,284 @@ func truncateRedactedSafe(s string, maxBytes int) string {
 		}
 	}
 	return out
+}
+
+func deriveSiblingLeads(pm *ProjectMemory, endpoint, sourceFindingID, nowUTC string) []OpenLead {
+	if len(pm.OpenLeads) >= maxProjectLeads {
+		return nil
+	}
+	trimmed := strings.TrimSpace(endpoint)
+	if trimmed == "" || trimmed == "/" {
+		return nil
+	}
+	segments := strings.Split(strings.Trim(trimmed, "/"), "/")
+	if len(segments) == 0 {
+		return nil
+	}
+
+	var added []OpenLead
+	addLead := func(kind, scope, suggested, rationale string, priority float64) {
+		if len(pm.OpenLeads) >= maxProjectLeads {
+			return
+		}
+		if slices.Contains(pm.KnownRoutes, suggested) {
+			return
+		}
+		for _, existing := range pm.OpenLeads {
+			if existing.SuggestedPath == suggested || (existing.Kind == kind && existing.ResourceScope == scope) {
+				return
+			}
+		}
+		lead := OpenLead{
+			ID:            nextLeadID(pm),
+			Kind:          kind,
+			ResourceScope: scope,
+			SuggestedPath: suggested,
+			Rationale:     rationale,
+			SourceFinding: sourceFindingID,
+			PriorityScore: round3(priority),
+			Status:        "pending",
+			CreatedUTC:    nowUTC,
+		}
+		pm.OpenLeads = append(pm.OpenLeads, lead)
+		added = append(added, lead)
+	}
+
+	// Source-code engineering sibling leads (e.g. /internal/hive/hive.go -> /internal/hive/hive_test.go + package boundary).
+	if effectiveMode(pm) == ModeImprove && isSourceCodePath(trimmed) {
+		pkgScope := "/"
+		if len(segments) >= 2 {
+			pkgScope = "/" + strings.Join(segments[:len(segments)-1], "/")
+		}
+		lastSeg := segments[len(segments)-1]
+		if testCand := deriveTestSiblingPath(trimmed, lastSeg); testCand != "" {
+			addLead(
+				"test_sibling",
+				testCand,
+				testCand,
+				fmt.Sprintf("Source file %s flagged; verify unit, -race, and benchmark coverage in %s.", trimmed, testCand),
+				0.90,
+			)
+		}
+		prefix := pkgScope
+		if prefix == "/" {
+			prefix = ""
+		}
+		modHint := prefix + "/*.go"
+		if !strings.HasSuffix(strings.ToLower(lastSeg), ".go") {
+			modHint = prefix + "/*"
+		}
+		addLead(
+			"module_sibling",
+			pkgScope,
+			modHint,
+			fmt.Sprintf("File %s modified or flagged; inspect sibling declarations and callers across %s.", trimmed, pkgScope),
+			0.82,
+		)
+		return added
+	}
+
+	// 1. API version sibling (e.g. /api/v1/orders <-> /api/v2/orders, /api/v3/orders -> /api/v2/orders).
+	for i, seg := range segments {
+		switch strings.ToLower(seg) {
+		case "v1":
+			alt := slices.Clone(segments)
+			alt[i] = "v2"
+			cand := "/" + strings.Join(alt, "/")
+			addLead("version_sibling", cand, cand, fmt.Sprintf("Active v1 route %s responded; verify whether parallel v2 handler %s shares or relaxes authorization.", trimmed, cand), 0.89)
+		case "v2":
+			alt := slices.Clone(segments)
+			alt[i] = "v1"
+			cand := "/" + strings.Join(alt, "/")
+			addLead("version_sibling", cand, cand, fmt.Sprintf("Active v2 route %s responded; check legacy v1 handler %s for drift.", trimmed, cand), 0.89)
+		case "v3":
+			alt := slices.Clone(segments)
+			alt[i] = "v2"
+			cand := "/" + strings.Join(alt, "/")
+			addLead("version_sibling", cand, cand, fmt.Sprintf("Active v3 route %s responded; check legacy v2 handler %s for authorization drift.", trimmed, cand), 0.89)
+		}
+	}
+
+	// 2. Resource sibling action family & BOLA object-ID twin.
+	prefixSegs := segments
+	if len(segments) >= 2 {
+		prefixSegs = segments[:len(segments)-1]
+	}
+	scope := "/" + strings.Join(prefixSegs, "/")
+	if len(segments) >= 2 && looksLikeObjectID(segments[len(segments)-1]) {
+		bolaCand := scope + "/{cross_tenant_id}"
+		addLead(
+			"bola_object_twin",
+			scope,
+			bolaCand,
+			fmt.Sprintf("Object-ID route %s responded; verify cross-principal BOLA/IDOR isolation on %s with baseline comparison.", trimmed, bolaCand),
+			0.92,
+		)
+	}
+	siblingHint := scope + "/{settings|admin|export|status}"
+	addLead(
+		"sibling_surface",
+		scope,
+		siblingHint,
+		fmt.Sprintf("Endpoint %s yielded behavioral signal; inspect neighboring handlers under %s for consistent access controls.", trimmed, scope),
+		0.78,
+	)
+
+	return added
+}
+
+func looksLikeObjectID(seg string) bool {
+	s := strings.TrimSpace(seg)
+	if len(s) == 0 || len(s) > 64 {
+		return false
+	}
+	allDigits := true
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			allDigits = false
+			break
+		}
+	}
+	if allDigits {
+		return true
+	}
+	// UUID v4 / hex object identifier check.
+	if len(s) == 36 && strings.Count(s, "-") == 4 {
+		hexCount := 0
+		for _, r := range strings.ToLower(s) {
+			if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') {
+				hexCount++
+			} else if r != '-' {
+				return false
+			}
+		}
+		return hexCount == 32
+	}
+	return false
+}
+
+func markMatchingLeadsVisited(pm *ProjectMemory, endpoint string) bool {
+	changed := false
+	for i := range pm.OpenLeads {
+		if pm.OpenLeads[i].Status != "pending" {
+			continue
+		}
+		if pm.OpenLeads[i].SuggestedPath == endpoint {
+			pm.OpenLeads[i].Status = "verified"
+			markSourceFindingExpanded(pm, pm.OpenLeads[i].SourceFinding)
+			changed = true
+			continue
+		}
+		if (pm.OpenLeads[i].Kind == "sibling_surface" || pm.OpenLeads[i].Kind == "module_sibling" || pm.OpenLeads[i].Kind == "bola_object_twin") && inLeadResourceScope(endpoint, pm.OpenLeads[i].ResourceScope) {
+			// Visiting a second distinct route under the same resource scope satisfies sibling exploration!
+			countInScope := 0
+			for _, r := range pm.KnownRoutes {
+				if inLeadResourceScope(r, pm.OpenLeads[i].ResourceScope) {
+					countInScope++
+				}
+			}
+			if countInScope >= 2 {
+				pm.OpenLeads[i].Status = "verified"
+				markSourceFindingExpanded(pm, pm.OpenLeads[i].SourceFinding)
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+func inLeadResourceScope(route, scope string) bool {
+	if scope == "" || route == "" || route == "/" {
+		return false
+	}
+	if scope == "/" {
+		return strings.HasPrefix(route, "/") && !strings.Contains(route[1:], "/")
+	}
+	return strings.HasPrefix(route, scope+"/")
+}
+
+func markSourceFindingExpanded(pm *ProjectMemory, sourceID string) {
+	if sourceID == "" {
+		return
+	}
+	for i := range pm.Findings {
+		if strings.EqualFold(pm.Findings[i].ID, sourceID) {
+			pm.Findings[i].Expanded = true
+		}
+	}
+}
+
+func markPriorMediumsExpandedIfRelated(pm *ProjectMemory, newest FindingSignal) {
+	newScope := resourcePrefix(newest.Endpoint)
+	newSvc := serviceKey(newest.Endpoint)
+	for i := range pm.Findings {
+		if pm.Findings[i].Severity != "medium" || pm.Findings[i].Expanded {
+			continue
+		}
+		oldScope := resourcePrefix(pm.Findings[i].Endpoint)
+		oldSvc := serviceKey(pm.Findings[i].Endpoint)
+		if newest.Severity == "high" || newest.Severity == "critical" {
+			if (newSvc != "" && newSvc == oldSvc) || (newScope != "" && newScope == oldScope) || (newest.Endpoint == "" && pm.Findings[i].Endpoint == "") {
+				pm.Findings[i].Expanded = true
+			}
+			continue
+		}
+		if newScope != "" && oldScope == newScope && newest.Endpoint != pm.Findings[i].Endpoint {
+			pm.Findings[i].Expanded = true
+		}
+	}
+}
+
+func fallbackStr(val, def string) string {
+	if strings.TrimSpace(val) != "" {
+		return val
+	}
+	return def
+}
+
+func round3(v float64) float64 {
+	return math.Round(v*1000.0) / 1000.0
+}
+
+var markdownInlineReplacer = strings.NewReplacer(
+	"`", "'",
+	"\\", `\\`,
+	"<", "&lt;",
+	">", "&gt;",
+	"*", `\*`,
+	"_", `\_`,
+	"[", `\[`,
+	"]", `\]`,
+)
+
+func sanitizeSingleLine(s string, maxBytes int) string {
+	clean := strings.Map(func(r rune) rune {
+		if r == '\r' || r == '\n' || r == '\t' || r == '\u0085' || r == '\u2028' || r == '\u2029' {
+			return ' '
+		}
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) || unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, s)
+	return truncateUTF8(strings.Join(strings.Fields(clean), " "), maxBytes)
+}
+
+func sanitizeMarkdownCode(s string, maxBytes int) string {
+	return strings.ReplaceAll(sanitizeSingleLine(s, maxBytes), "`", "'")
+}
+
+func sanitizeMarkdownInline(s string, maxBytes int) string {
+	return markdownInlineReplacer.Replace(sanitizeSingleLine(s, maxBytes))
+}
+
+func truncateUTF8(s string, maxBytes int) string {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) <= maxBytes {
+		return strings.Clone(trimmed)
+	}
+	for maxBytes > 0 && !utf8.RuneStart(trimmed[maxBytes]) {
+		maxBytes--
+	}
+	return strings.Clone(strings.TrimSpace(trimmed[:maxBytes]))
 }

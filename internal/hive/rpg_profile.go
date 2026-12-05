@@ -419,13 +419,12 @@ func (s *Store) SwarmOverview(requestedProject string) (SwarmOverview, error) {
 
 	var activeBoard SwarmBoard
 	if activeSlug != "" {
-		b, err := s.loadBoardReadOnlyLocked(activeSlug)
+		b, err := s.loadBoardSnapshotReadOnly(activeSlug)
 		if err != nil {
 			return SwarmOverview{}, err
 		}
 		if b != nil {
-			activeBoard = cloneSwarmBoard(b)
-			recomputeBoardStats(&activeBoard)
+			activeBoard = *b
 		} else {
 			activeBoard = emptySwarmBoard(activeSlug, "")
 		}
@@ -459,7 +458,7 @@ func (s *Store) discoverProjectsReadOnlyLocked() []ProjectOverviewSummary {
 	for slug := range s.projects {
 		slugSet[slug] = struct{}{}
 	}
-	for slug := range s.boards {
+	for _, slug := range s.boardSlugsReadOnly() {
 		slugSet[slug] = struct{}{}
 	}
 	if s.baseDir != "" {
@@ -482,8 +481,7 @@ func (s *Store) discoverProjectsReadOnlyLocked() []ProjectOverviewSummary {
 			summary.Project = pm.Stats
 			summary.UpdatedUTC = pm.UpdatedUTC
 		}
-		if b, err := s.loadBoardReadOnlyLocked(slug); err == nil && b != nil {
-			recomputeBoardStats(b)
+		if b, err := s.loadBoardSnapshotReadOnly(slug); err == nil && b != nil {
 			summary.Board = b.Stats
 			if summary.TargetURL == "" {
 				summary.TargetURL = b.TargetURL

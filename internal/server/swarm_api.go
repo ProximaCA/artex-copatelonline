@@ -1,7 +1,6 @@
 package server
 
 import (
-	_ "embed"
 	"errors"
 	"net/http"
 	"strings"
@@ -11,19 +10,9 @@ import (
 	"github.com/ProximaCA/artex-copatelonline/internal/validator"
 )
 
-//go:embed swarm.html
-var embeddedSwarmUI []byte
-
 type swarmOverviewEnvelope struct {
 	hive.SwarmOverview
 	ActiveSessions []validator.SessionSnapshot `json:"active_sessions"`
-}
-
-func (e *Engine) handleSwarmUI(w http.ResponseWriter, _ *http.Request) {
-	w.Header().Set("Referrer-Policy", "no-referrer")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write(embeddedSwarmUI)
 }
 
 func (e *Engine) handleSwarmOverview(w http.ResponseWriter, r *http.Request) {
@@ -122,6 +111,12 @@ func (e *Engine) handleProjectBoardPost(w http.ResponseWriter, r *http.Request) 
 	if res.Action == "claim" || res.Action == "complete" || res.Action == "handoff" {
 		res.SessionResume = e.refreshHTTPCheckpoint(in.SessionID, in.TargetURL, res.ProjectSlug, "", "swarm board "+res.Action)
 	}
+	e.publishSwarmEvent("board.delta", map[string]any{
+		"project_slug": res.ProjectSlug,
+		"action":       res.Action,
+		"task":         res.Task,
+		"stats":        res.Board.Stats,
+	})
 	writeJSON(w, http.StatusOK, res)
 }
 
@@ -179,5 +174,9 @@ func (e *Engine) handleSwarmProfilePost(w http.ResponseWriter, r *http.Request) 
 		writeDetailError(w, http.StatusInternalServerError, apperr.New(apperr.CodeInternalError, err.Error(), "", false))
 		return
 	}
+	e.publishSwarmEvent("profile.updated", map[string]any{
+		"agent_id":      strings.TrimSpace(in.AgentID),
+		"operator_name": strings.TrimSpace(in.OperatorName),
+	})
 	writeJSON(w, http.StatusOK, res)
 }

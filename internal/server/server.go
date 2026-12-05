@@ -11,12 +11,14 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/apperr"
 	"github.com/ProximaCA/artex-copatelonline/internal/bridge"
 	"github.com/ProximaCA/artex-copatelonline/internal/hive"
 	"github.com/ProximaCA/artex-copatelonline/internal/mcp"
+	"github.com/ProximaCA/artex-copatelonline/internal/mesh"
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
 	"github.com/ProximaCA/artex-copatelonline/internal/rci"
 	"github.com/ProximaCA/artex-copatelonline/internal/telemetry"
@@ -53,15 +55,17 @@ func EmbeddedAgentsMarkdown() string {
 
 // Options configures optional dependencies for Engine.
 type Options struct {
-	Version      string
-	AdminToken   string
-	BindHost     string
-	AllowedHosts []string
-	Bridge       *bridge.Client
-	Telemetry    *telemetry.Tracker
-	Registry     *validator.Registry
-	Hive         *hive.Store
-	RCI          *rci.Engine
+	Version         string
+	AdminToken      string
+	BindHost        string
+	AllowedHosts    []string
+	Bridge          *bridge.Client
+	Telemetry       *telemetry.Tracker
+	Registry        *validator.Registry
+	Hive            *hive.Store
+	RCI             *rci.Engine
+	Broker          *mesh.Broker
+	MeshCoordinator *mesh.Coordinator
 }
 
 // Engine serves the Copatel Online console, Streamable HTTP MCP, planning API, and Day-1 telemetry.
@@ -76,6 +80,10 @@ type Engine struct {
 	hive         *hive.Store
 	rci          *rci.Engine
 	mcpServer    *mcp.Server
+	broker       *mesh.Broker
+	meshMu       sync.RWMutex
+	meshCoord    *mesh.Coordinator
+	meshHandler  http.Handler
 }
 
 // New constructs an Engine with default in-memory telemetry and session registry.
@@ -108,6 +116,16 @@ func NewWithOptions(opts Options) *Engine {
 	}
 	opts.Version = version.Resolve(opts.Version)
 
+	broker := opts.Broker
+	if broker == nil {
+		broker = mesh.NewBroker(mesh.BrokerConfig{})
+	}
+
+	var meshHandler http.Handler
+	if opts.MeshCoordinator != nil {
+		meshHandler = opts.MeshCoordinator.Handler()
+	}
+
 	allowed, allowAny := mcp.BuildAllowedHosts(opts.BindHost, opts.AllowedHosts)
 	eng := &Engine{
 		version:      opts.Version,
@@ -119,6 +137,9 @@ func NewWithOptions(opts Options) *Engine {
 		registry:     opts.Registry,
 		hive:         opts.Hive,
 		rci:          opts.RCI,
+		broker:       broker,
+		meshCoord:    opts.MeshCoordinator,
+		meshHandler:  meshHandler,
 	}
 	eng.attachMCPServer(opts)
 	return eng
@@ -185,6 +206,7 @@ func (e *Engine) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/projects/{slug}/rci", e.handleProjectRCIStatus)
 	mux.HandleFunc("GET /api/v1/lessons", e.handleLessonsList)
 	mux.HandleFunc("POST /api/v1/lessons", e.handleLessonsRecord)
+	e.registerV3Routes(mux)
 	return e.allowedHostGuard(mux)
 }
 

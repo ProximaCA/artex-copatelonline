@@ -293,7 +293,7 @@ func (s *Store) buildWarmContextReadOnlyLocked(cp *ExplorationCheckpoint, worker
 		workers = 8
 	}
 	pm, pmErr := s.loadExistingLocked(cp.TargetURL, cp.ProjectSlug)
-	board, _ := s.loadBoardReadOnlyLocked(cp.ProjectSlug)
+	board, _ := s.loadBoardSnapshotReadOnly(cp.ProjectSlug)
 	_ = s.loadLessonsReadOnlyLocked()
 
 	cheatsheet := make([]string, 0, min(8, len(s.lessons)))

@@ -1,6 +1,8 @@
 package hive
 
 import (
+	"bufio"
+	"bytes"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -8,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -18,6 +21,7 @@ import (
 
 	"github.com/ProximaCA/artex-copatelonline/internal/bandit"
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
+	"github.com/ProximaCA/artex-copatelonline/internal/proof"
 )
 
 const (
@@ -545,4 +549,185 @@ func sanitizeSavedPlan(src planner.SwarmPlan) planner.SwarmPlan {
 	p.RoutineModel = sanitizeBoardText(p.RoutineModel, 120)
 	p.FlagshipModel = sanitizeBoardText(p.FlagshipModel, 120)
 	return p
+}
+
+// OpenProofVault opens or retrieves the per-project cryptographic proof Vault rooted strictly at <projects_dir>/<slug>/proofs/.
+// Opening a vault never creates directories or writes files on disk until a receipt is appended.
+func (s *Store) OpenProofVault(projectSlug string) (*proof.Vault, error) {
+	if s == nil {
+		return nil, errors.New("hive store is not configured")
+	}
+	slug, err := resolveProofProjectSlug(projectSlug)
+	if err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if v, ok := s.proofVaults[slug]; ok && v != nil {
+		return v, nil
+	}
+
+	projDir, err := s.proofProjectDirLocked(slug)
+	if err != nil {
+		return nil, err
+	}
+	if projDir != "" {
+		if err := s.checkNewDiskProjectCapacityLocked(projDir); err != nil {
+			return nil, err
+		}
+	}
+	expID := peekProofExplorationID(projDir, slug)
+	v, err := proof.OpenVault(projDir, slug, expID)
+	if err != nil {
+		return nil, err
+	}
+	s.cacheProofVaultLocked(slug, v)
+	return v, nil
+}
+
+// ExportProofBundle returns a strictly read-only proof Bundle for projectSlug without creating directories or modifying disk.
+// When redact is true, sensitive request headers and response body diffs are stripped while preserving Merkle proof integrity.
+func (s *Store) ExportProofBundle(projectSlug string, redact bool) (proof.Bundle, error) {
+	if s == nil {
+		return proof.Bundle{}, errors.New("hive store is not configured")
+	}
+	slug, err := resolveProofProjectSlug(projectSlug)
+	if err != nil {
+		return proof.Bundle{}, err
+	}
+
+	s.mu.Lock()
+	cached := s.proofVaults[slug]
+	projDir, dirErr := s.proofProjectDirLocked(slug)
+	s.mu.Unlock()
+
+	if cached != nil {
+		return cached.ExportBundle(redact)
+	}
+	if dirErr != nil {
+		return proof.Bundle{}, dirErr
+	}
+	if projDir == "" {
+		emptyVault, openErr := proof.OpenVault("", slug, DefaultExplorationID(slug))
+		if openErr != nil {
+			return proof.Bundle{}, openErr
+		}
+		return emptyVault.ExportBundle(redact)
+	}
+
+	proofsDir := filepath.Join(projDir, "proofs")
+	if _, statErr := os.Lstat(proofsDir); errors.Is(statErr, os.ErrNotExist) {
+		emptyVault, openErr := proof.OpenVault("", slug, DefaultExplorationID(slug))
+		if openErr != nil {
+			return proof.Bundle{}, openErr
+		}
+		return emptyVault.ExportBundle(redact)
+	}
+
+	expID := peekProofExplorationID(projDir, slug)
+	v, err := proof.OpenVault(projDir, slug, expID)
+	if err != nil {
+		return proof.Bundle{}, err
+	}
+	return v.ExportBundle(redact)
+}
+
+// ListProofReceipts returns a strictly read-only copy of all verified receipts stored for projectSlug without disk side effects.
+func (s *Store) ListProofReceipts(projectSlug string) ([]proof.Receipt, error) {
+	bundle, err := s.ExportProofBundle(projectSlug, false)
+	if err != nil {
+		return nil, err
+	}
+	return bundle.Receipts, nil
+}
+
+func resolveProofProjectSlug(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 96 {
+		return "", ErrInvalidProjectSlug
+	}
+	if strings.EqualFold(trimmed, globalLessonsDirName) ||
+		strings.HasPrefix(trimmed, ".") ||
+		strings.Contains(trimmed, "..") ||
+		strings.ContainsAny(trimmed, "/\\\x00") {
+		return "", ErrInvalidProjectSlug
+	}
+	for _, r := range trimmed {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			continue
+		}
+		return "", ErrInvalidProjectSlug
+	}
+	slug := SlugifyTarget("", trimmed)
+	if slug == "" || strings.EqualFold(slug, globalLessonsDirName) || strings.Contains(slug, "..") || strings.ContainsAny(slug, "/\\\x00") {
+		return "", ErrInvalidProjectSlug
+	}
+	return slug, nil
+}
+
+func (s *Store) proofProjectDirLocked(slug string) (string, error) {
+	if s.baseDir == "" {
+		return "", nil
+	}
+	projDir := filepath.Join(s.baseDir, slug)
+	if filepath.Dir(projDir) != s.baseDir || filepath.Base(projDir) != slug {
+		return "", ErrInvalidProjectSlug
+	}
+	return projDir, nil
+}
+
+func (s *Store) cacheProofVaultLocked(slug string, v *proof.Vault) {
+	if s.proofVaults == nil {
+		s.proofVaults = make(map[string]*proof.Vault)
+	}
+	if _, exists := s.proofVaults[slug]; !exists {
+		if len(s.proofVaultOrder) >= maxCachedProjects {
+			oldest := s.proofVaultOrder[0]
+			s.proofVaultOrder = s.proofVaultOrder[1:]
+			delete(s.proofVaults, oldest)
+		}
+		s.proofVaultOrder = append(s.proofVaultOrder, slug)
+	}
+	s.proofVaults[slug] = v
+}
+
+func peekProofExplorationID(projDir, slug string) string {
+	fallback := DefaultExplorationID(slug)
+	if projDir == "" {
+		return fallback
+	}
+	proofsDir := filepath.Join(projDir, "proofs")
+	dirInfo, err := os.Lstat(proofsDir)
+	if err != nil || dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return fallback
+	}
+	recPath := filepath.Join(proofsDir, "receipts.jsonl")
+	recInfo, err := os.Lstat(recPath)
+	if err != nil || recInfo.Mode()&os.ModeSymlink != 0 || !recInfo.Mode().IsRegular() {
+		return fallback
+	}
+	f, err := os.Open(recPath)
+	if err != nil {
+		return fallback
+	}
+	defer func() { _ = f.Close() }()
+
+	scanner := bufio.NewScanner(io.LimitReader(f, 4<<20))
+	scanner.Buffer(make([]byte, 16*1024), 4<<20)
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var first struct {
+			ExplorationID string `json:"exploration_id"`
+		}
+		if json.Unmarshal(line, &first) == nil {
+			return strings.TrimSpace(first.ExplorationID)
+		}
+		break
+	}
+	return fallback
 }

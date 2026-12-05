@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en" data-theme="default">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>COPATEL SWARM HQ — v3.0 Cinema</title>
+  <link rel="stylesheet" href="/swarm/assets/swarm.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand-group">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <div>
+        <h1 class="brand-title">COPATEL SWARM HQ</h1>
+        <div class="brand-sub">v3.0 CINEMA · BANDIT · HYPERGRAPH · cpr1 MERKLE VAULT</div>
+      </div>
+    </div>
+
+    <div class="controls-group">
+      <span id="stream-status" class="status-pill status-demo">DEMO SANDBOX</span>
+      <button id="btn-mode-toggle" type="button" class="btn btn-secondary">Switch to Live</button>
+      <input id="admin-key-input" type="password" class="input-field" placeholder="Bearer Admin Token" autocomplete="off" spellcheck="false">
+      <button id="btn-connect" type="button" class="btn btn-primary">Connect SSE</button>
+      <select id="theme-select" class="input-field select-field" aria-label="Theme">
+        <option value="default">Cyber Tactical</option>
+        <option value="arcade">Arcade Neon</option>
+        <option value="guild">RPG Guild</option>
+      </select>
+    </div>
+
+    <div class="export-group">
+      <button id="btn-record-webm" type="button" class="btn btn-cinema">Record 15s WebM</button>
+      <button id="btn-export-png" type="button" class="btn btn-emerald">Proof Card PNG</button>
+    </div>
+  </header>
+
+  <section class="hud-grid" aria-label="Live Telemetry HUD">
+    <article class="hud-card">
+      <div class="hud-label">ACTIVE REGIME</div>
+      <div id="hud-regime" class="hud-value accent-cyan">thompson_whittle</div>
+      <div id="hud-regime-sub" class="hud-sub">Adaptive Discounted Bandit</div>
+    </article>
+    <article class="hud-card">
+      <div class="hud-label">SPEND / CAP</div>
+      <div id="hud-cost" class="hud-value">$2.40 / $12.00</div>
+      <div id="hud-cost-sub" class="hud-sub">80% budget banked</div>
+    </article>
+    <article class="hud-card">
+      <div class="hud-label">VERIFIED EV</div>
+      <div id="hud-ev" class="hud-value accent-emerald">$19,500</div>
+      <div id="hud-ev-sub" class="hud-sub">0.0% FP · 8,125x ROI</div>
+    </article>
+    <article class="hud-card">
+      <div class="hud-label">SHADOW PRICE λ_t</div>
+      <div id="hud-lambda" class="hud-value accent-amber">$1,420</div>
+      <div id="hud-lambda-sub" class="hud-sub">VoI dual threshold</div>
+    </article>
+    <article class="hud-card">
+      <div class="hud-label">PROOFS SEALED</div>
+      <div id="hud-proofs" class="hud-value accent-emerald">3 cpr1</div>
+      <div id="hud-proofs-sub" class="hud-sub">Ed25519 + RFC 6962</div>
+    </article>
+    <article class="hud-card">
+      <div class="hud-label">MESH FLEET</div>
+      <div id="hud-mesh" class="hud-value">4 nodes</div>
+      <div id="hud-mesh-sub" class="hud-sub">0 SSE frames</div>
+    </article>
+  </section>
+
+  <main class="cinema-stage">
+    <section class="panel stage-panel">
+      <div class="panel-header">
+        <div>
+          <h2 class="panel-title">Pixel Swarm Colony</h2>
+          <span class="panel-meta">Recon → Bandit Router → Exploit Lab → Proof Vault</span>
+        </div>
+        <div class="operator-bar">
+          <label for="operator-name" class="sr-only">Operator Name</label>
+          <input id="operator-name" type="text" class="input-field input-compact" placeholder="Operator Name" maxlength="40">
+          <button id="btn-save-operator" type="button" class="btn btn-secondary btn-sm">Set</button>
+        </div>
+      </div>
+      <div class="canvas-wrap">
+        <canvas id="arena" width="680" height="400"></canvas>
+      </div>
+      <div class="zone-legend">
+        <span class="legend-item"><i class="dot dot-cyan"></i>Recon Bay</span>
+        <span class="legend-item"><i class="dot dot-amber"></i>Bandit Router</span>
+        <span class="legend-item"><i class="dot dot-crimson"></i>Exploit Lab</span>
+        <span class="legend-item"><i class="dot dot-emerald"></i>Proof Vault</span>
+        <span id="colony-event-ticker" class="ticker-text">Ready — click any node in the attack graph to trace lineage</span>
+      </div>
+    </section>
+
+    <section class="panel stage-panel">
+      <div class="panel-header">
+        <div>
+          <h2 class="panel-title">Causal Kill-Chain Hypergraph</h2>
+          <span class="panel-meta">Sugiyama-Lite DAG · Noisy-OR + Exact Cutset VoI</span>
+        </div>
+        <span id="graph-impact-pill" class="badge badge-amber">Max EV $15,000</span>
+      </div>
+      <div class="canvas-wrap">
+        <canvas id="graph-canvas" width="580" height="400"></canvas>
+      </div>
+      <div class="lineage-bar">
+        <span id="graph-lineage-text" class="lineage-text">Click a node to inspect posterior P(Crit|E) and upstream prerequisites.</span>
+        <button id="btn-clear-lineage" type="button" class="btn btn-secondary btn-sm">Clear Focus</button>
+      </div>
+    </section>
+  </main>
+
+  <section class="deck-grid">
+    <section class="panel kanban-panel">
+      <div class="panel-header">
+        <div>
+          <h2 class="panel-title">Swarm Kanban Board</h2>
+          <span id="board-project-label" class="panel-meta">project: demo-arena</span>
+        </div>
+        <div class="project-picker">
+          <input id="project-slug-input" type="text" class="input-field input-compact" placeholder="project slug">
+          <button id="btn-load-project" type="button" class="btn btn-secondary btn-sm">Load</button>
+        </div>
+      </div>
+      <div class="kanban-cols">
+        <div class="kanban-col">
+          <div class="col-header">TODO <span id="count-todo" class="col-count">0</span></div>
+          <div id="col-todo" class="col-list"></div>
+        </div>
+        <div class="kanban-col">
+          <div class="col-header">IN PROGRESS <span id="count-progress" class="col-count">0</span></div>
+          <div id="col-progress" class="col-list"></div>
+        </div>
+        <div class="kanban-col">
+          <div class="col-header">DONE <span id="count-done" class="col-count">0</span></div>
+          <div id="col-done" class="col-list"></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel rpg-panel">
+      <div class="panel-header">
+        <div>
+          <h2 class="panel-title">Agent RPG Leaderboard</h2>
+          <span id="operator-rank-meta" class="panel-meta">Operator Lv.1 · Swarm Commander</span>
+        </div>
+      </div>
+      <div id="agent-leaderboard" class="leaderboard-list"></div>
+      <div class="achievements-box">
+        <div class="sub-heading">Unlocked Achievements</div>
+        <div id="achievement-tree" class="achievement-pills"></div>
+      </div>
+    </section>
+
+    <section class="panel proof-panel">
+      <div class="panel-header">
+        <div>
+          <h2 class="panel-title">Proof Vault (cpr1)</h2>
+          <span id="proof-root-meta" class="panel-meta">Merkle Root: demo-verified</span>
+        </div>
+        <div class="proof-actions">
+          <button id="btn-refresh-proofs" type="button" class="btn btn-secondary btn-sm">Refresh</button>
+          <button id="btn-export-bundle-full" type="button" class="btn btn-secondary btn-sm">Full JSON</button>
+          <button id="btn-export-bundle-redacted" type="button" class="btn btn-emerald btn-sm">Redacted</button>
+        </div>
+      </div>
+      <div id="proof-list" class="proof-list"></div>
+    </section>
+  </section>
+
+  <footer class="footer-bar">
+    <span id="export-status">Zero-CDN pure browser Cinema · Auth strictly via Authorization header (never URL query params).</span>
+    <span>copatel verify-bundle --bundle proofs.json</span>
+  </footer>
+
+  <script src="/swarm/assets/swarm-colony.js" defer></script>
+  <script src="/swarm/assets/swarm-graph.js" defer></script>
+  <script src="/swarm/assets/swarm-export.js" defer></script>
+</body>
+</html>

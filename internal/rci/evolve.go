@@ -4,16 +4,22 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
 
+	"github.com/ProximaCA/artex-copatelonline/internal/bandit"
+	"github.com/ProximaCA/artex-copatelonline/internal/graph"
 	"github.com/ProximaCA/artex-copatelonline/internal/hive"
+	"github.com/ProximaCA/artex-copatelonline/internal/planner"
+	"github.com/ProximaCA/artex-copatelonline/internal/validator"
 )
 
 // Engine manages bounded, thread-safe RCI harness state across projects.
@@ -72,7 +78,7 @@ func (e *Engine) Cycle(in CycleInput) (CycleReport, error) {
 		ResolvedLeadsDelta:    diag.ResolvedLeads - st.LastResolvedLead,
 	}
 
-	nextPolicy := evolvePolicy(st.ActivePolicy, diag, in.Memory, nowUTC)
+	nextPolicy := evolvePolicy(st.ActivePolicy, diag, in.Memory, in.Session, nowUTC)
 	cycleNum := st.TotalCycles + 1
 	cycleID := fmt.Sprintf("RCI-%03d", cycleNum)
 	hyp := synthesizeHypothesis(cycleID, diag, nextPolicy, delta)
@@ -238,7 +244,7 @@ func (e *Engine) Reset(slug string) (ProjectState, error) {
 	return cloneState(st), nil
 }
 
-func evolvePolicy(prev HarnessPolicy, diag Diagnostic, pm hive.ProjectMemory, nowUTC string) HarnessPolicy {
+func evolvePolicy(prev HarnessPolicy, diag Diagnostic, pm hive.ProjectMemory, snap *validator.SessionSnapshot, nowUTC string) HarnessPolicy {
 	base := DefaultPolicy()
 	next := base
 	if prev.Generation > 0 {
@@ -314,7 +320,211 @@ func evolvePolicy(prev HarnessPolicy, diag Diagnostic, pm hive.ProjectMemory, no
 		next.CasteDirectives[hive.RoleCritic] = "Challenge low-evidence hypotheses and converge the open colony brainstorm so role slices lock onto one critical chain."
 	}
 
+	next.BanditPriorNudges = buildBanditPriorNudges(codes, pm, snap)
+	next.GraphEdgeCalibration = buildGraphEdgeCalibration(codes, pm)
+
 	return next
+}
+
+// ApplyPolicyToBandit applies bounded, anti-collapse BanditPriorNudges from policy to eng in deterministic order.
+// It returns the number of nudges accepted by the bandit engine.
+func ApplyPolicyToBandit(eng *bandit.Engine, policy HarnessPolicy) int {
+	if eng == nil || len(policy.BanditPriorNudges) == 0 {
+		return 0
+	}
+	nudges := slices.Clone(policy.BanditPriorNudges)
+	sortBanditNudges(nudges)
+	applied := 0
+	for _, n := range nudges {
+		dA := clampNudgeDelta(n.DeltaAlpha)
+		dB := clampNudgeDelta(n.DeltaBeta)
+		dEV := 0.0
+		if !math.IsNaN(n.ChainDeltaEV) && !math.IsInf(n.ChainDeltaEV, 0) && n.ChainDeltaEV > 0 {
+			dEV = math.Min(bandit.MaxChainDeltaEVUSD, n.ChainDeltaEV)
+		}
+		if dA == 0 && dB == 0 && dEV == 0 {
+			continue
+		}
+		if eng.ApplyPriorNudge(n.Arm.Normalize(), dA, dB, dEV) {
+			applied++
+		}
+	}
+	return applied
+}
+
+// ApplyPolicyToGraph recalibrates matching hyperedge weights in g safely within [0.05, 0.99] and re-propagates.
+// Matching prefers exact Hyperedge.ID over Hyperedge.EdgeType. It returns the number of calibrated hyperedges.
+func ApplyPolicyToGraph(g *graph.Hypergraph, policy HarnessPolicy) int {
+	if g == nil || len(policy.GraphEdgeCalibration) == 0 {
+		return 0
+	}
+	snap := g.ExportSnapshot()
+	applied := 0
+	for _, edge := range snap.Edges {
+		w, ok := policy.GraphEdgeCalibration[edge.ID]
+		if !ok {
+			w, ok = policy.GraphEdgeCalibration[edge.EdgeType]
+		}
+		if !ok || math.IsNaN(w) || math.IsInf(w, 0) || w <= 0 {
+			continue
+		}
+		clamped := math.Min(MaxGraphEdgeWeight, math.Max(MinGraphEdgeWeight, round2(w)))
+		if math.Abs(clamped-edge.Weight) < 1e-9 {
+			continue
+		}
+		updated := edge
+		updated.Weight = clamped
+		if err := g.AddHyperedge(updated); err == nil {
+			applied++
+		}
+	}
+	if applied > 0 {
+		g.Propagate()
+	}
+	return applied
+}
+
+func buildBanditPriorNudges(codes map[string]bool, pm hive.ProjectMemory, snap *validator.SessionSnapshot) []BanditPriorNudge {
+	merged := make(map[bandit.ArmKey]BanditPriorNudge)
+	addNudge := func(key bandit.ArmKey, dA, dB, chainEV float64, reason string) {
+		norm := key.Normalize()
+		cur := merged[norm]
+		cur.Arm = norm
+		cur.DeltaAlpha = clampNudgeDelta(cur.DeltaAlpha + dA)
+		cur.DeltaBeta = clampNudgeDelta(cur.DeltaBeta + dB)
+		if chainEV > cur.ChainDeltaEV {
+			cur.ChainDeltaEV = chainEV
+		}
+		if cur.Reason == "" {
+			cur.Reason = reason
+		}
+		merged[norm] = cur
+	}
+
+	if snap != nil && snap.BanditSnapshot != nil {
+		totalPulls := max(int64(1), snap.BanditSnapshot.TotalPulls)
+		for _, arm := range snap.BanditSnapshot.Arms {
+			if codes[BottleneckLowYieldArmWaste] && arm.Pulls >= 4 && arm.Hits == 0 {
+				addNudge(arm.Key, -0.50, 1.50, 0, "low_yield_arm_waste")
+			}
+			if codes[BottleneckHighYieldArmUnderfunded] && arm.Hits >= 2 && arm.Pulls > 0 {
+				hitRate := float64(arm.Hits) / float64(arm.Pulls)
+				pullShare := float64(arm.Pulls) / float64(totalPulls)
+				if hitRate >= 0.40 && pullShare < 0.25 {
+					addNudge(arm.Key, 1.50, -0.50, 0, "high_yield_arm_underfunded")
+				}
+			}
+		}
+	}
+
+	if codes[BottleneckChainBacklog] && pm.Stats.PendingChains > 0 {
+		topLayer := dominantFindingLayer(pm)
+		addNudge(bandit.ArmKey{
+			Layer:     topLayer,
+			Method:    bandit.MethodLogicChain,
+			AssetTier: bandit.TierCritical,
+		}, 1.00, -0.25, 250_000.0, "unverified_chain_backlog")
+	}
+
+	if len(merged) == 0 {
+		return nil
+	}
+	out := make([]BanditPriorNudge, 0, len(merged))
+	for _, n := range merged {
+		out = append(out, n)
+	}
+	sortBanditNudges(out)
+	if len(out) > maxBanditNudges {
+		out = out[:maxBanditNudges]
+	}
+	return out
+}
+
+func buildGraphEdgeCalibration(codes map[string]bool, pm hive.ProjectMemory) map[string]float64 {
+	if !codes[BottleneckNoisyChainLeak] && !codes[BottleneckChainBacklog] {
+		return nil
+	}
+	ruledOutByRule := make(map[string]int)
+	verifiedByRule := make(map[string]int)
+	for _, c := range pm.Chains {
+		rule := strings.TrimSpace(c.Rule)
+		if rule == "" {
+			rule = strings.TrimSpace(c.ID)
+		}
+		if rule == "" {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(c.Status)) {
+		case "ruled_out":
+			ruledOutByRule[rule]++
+		case "verified":
+			verifiedByRule[rule]++
+		}
+	}
+
+	cal := make(map[string]float64)
+	if codes[BottleneckNoisyChainLeak] {
+		for _, rule := range slices.Sorted(maps.Keys(ruledOutByRule)) {
+			cnt := ruledOutByRule[rule]
+			if cnt <= verifiedByRule[rule] {
+				continue
+			}
+			weight := round2(math.Max(0.35, 0.65-0.10*float64(cnt-1)))
+			cal[rule] = math.Min(MaxGraphEdgeWeight, math.Max(MinGraphEdgeWeight, weight))
+			if len(cal) >= maxGraphEdgeCalibrations {
+				break
+			}
+		}
+	}
+	for _, rule := range slices.Sorted(maps.Keys(verifiedByRule)) {
+		if len(cal) >= maxGraphEdgeCalibrations {
+			break
+		}
+		if verifiedByRule[rule] >= 1 && ruledOutByRule[rule] == 0 {
+			cal[rule] = 0.85
+		}
+	}
+	if len(cal) == 0 {
+		return nil
+	}
+	return cal
+}
+
+func dominantFindingLayer(pm hive.ProjectMemory) string {
+	counts := make(map[string]int)
+	for _, f := range pm.Findings {
+		l := strings.ToUpper(strings.TrimSpace(f.Layer))
+		if l != "" {
+			counts[l]++
+		}
+	}
+	bestLayer, bestCount := planner.LayerBackend, 0
+	for _, l := range slices.Sorted(maps.Keys(counts)) {
+		if counts[l] > bestCount {
+			bestLayer, bestCount = l, counts[l]
+		}
+	}
+	return bestLayer
+}
+
+func clampNudgeDelta(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
+	return round2(math.Min(MaxNudgeDelta, math.Max(MinNudgeDelta, v)))
+}
+
+func sortBanditNudges(nudges []BanditPriorNudge) {
+	sort.Slice(nudges, func(i, j int) bool {
+		a, b := nudges[i].Arm.Normalize(), nudges[j].Arm.Normalize()
+		if a.Layer != b.Layer {
+			return a.Layer < b.Layer
+		}
+		if a.Method != b.Method {
+			return a.Method < b.Method
+		}
+		return a.AssetTier < b.AssetTier
+	})
 }
 
 func synthesizeHypothesis(cycleID string, diag Diagnostic, pol HarnessPolicy, delta VerificationDelta) string {
@@ -471,12 +681,9 @@ func (e *Engine) persistLocked(st *ProjectState) error {
 func clonePolicy(p HarnessPolicy) HarnessPolicy {
 	out := p
 	out.CooldownRoutes = slices.Clone(p.CooldownRoutes)
-	if p.CasteDirectives != nil {
-		out.CasteDirectives = make(map[string]string, len(p.CasteDirectives))
-		for k, v := range p.CasteDirectives {
-			out.CasteDirectives[k] = v
-		}
-	}
+	out.CasteDirectives = maps.Clone(p.CasteDirectives)
+	out.BanditPriorNudges = slices.Clone(p.BanditPriorNudges)
+	out.GraphEdgeCalibration = maps.Clone(p.GraphEdgeCalibration)
 	return out
 }
 

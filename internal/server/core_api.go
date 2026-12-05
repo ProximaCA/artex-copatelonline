@@ -73,6 +73,14 @@ func (e *Engine) handleValidate(w http.ResponseWriter, r *http.Request) {
 			_ = e.refreshHTTPCheckpoint("", bundle.TargetURL, "", "", "verified HTTP proof")
 		}
 	}
+	e.publishSwarmEvent("proof.validated", map[string]any{
+		"layer":                  bundle.Layer,
+		"accepted":               verdict.Accepted,
+		"resolved_asset_tier":    verdict.ResolvedAssetTier,
+		"criticality_confidence": verdict.CriticalityConfidence,
+		"expected_value_usd":     verdict.ExpectedValueUSD,
+		"reason":                 verdict.Reason,
+	})
 	writeJSON(w, http.StatusOK, verdict)
 }
 
@@ -385,6 +393,12 @@ func (e *Engine) handleProjectRecord(w http.ResponseWriter, r *http.Request) {
 	if res.RecordedFinding != nil || res.ResolvedItemID != "" || len(res.NewLeads) > 0 || len(res.NewChains) > 0 {
 		res.SessionResume = e.refreshHTTPCheckpoint(in.SessionID, in.TargetURL, res.ProjectSlug, in.TaskMode, "recorded findings/leads")
 	}
+	e.publishSwarmEvent("finding.recorded", map[string]any{
+		"project_slug":     res.ProjectSlug,
+		"finding":          res.RecordedFinding,
+		"new_leads_count":  len(res.NewLeads),
+		"new_chains_count": len(res.NewChains),
+	})
 	writeJSON(w, http.StatusOK, res)
 }
 

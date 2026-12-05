@@ -1884,3 +1884,93 @@ func TestPerProjectProofVaultIsolationAndReadOnlyExport(t *testing.T) {
 		t.Fatalf("expected 8 concurrent receipts in memory store, err=%v len=%d", err, len(gotRecs))
 	}
 }
+
+func TestSwarmBoardWALGroupCommit200GoroutinesCrashReplayAndTornTail(t *testing.T) {
+	// 1. 200 concurrent goroutines under -race hammering group-commit WAL with compaction & zero lost commits.
+	dir := t.TempDir()
+	store, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	const workers = 200
+	errCh := make(chan error, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			act := "post"
+			in := BoardInput{Project: "wal-stress", Action: act, AgentID: fmt.Sprintf("bee-%03d", idx), Message: fmt.Sprintf("signal-%03d", idx)}
+			if idx < 40 {
+				in = BoardInput{Project: "wal-stress", Action: "add", AgentID: fmt.Sprintf("bee-%03d", idx), Title: fmt.Sprintf("task-%03d", idx)}
+			}
+			_, oerr := store.SwarmBoardOp(in)
+			if oerr != nil {
+				errCh <- oerr
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for oerr := range errCh {
+		t.Fatalf("concurrent WAL SwarmBoardOp error: %v", oerr)
+	}
+	slug := SlugifyTarget("", "wal-stress")
+	if err := store.FlushBoardWAL(slug); err != nil {
+		t.Fatalf("FlushBoardWAL: %v", err)
+	}
+	reloaded, _ := NewStore(dir)
+	st, err := reloaded.SwarmBoardStatus("", "wal-stress")
+	if err != nil || len(st.Tasks) != 40 || len(st.Messages) != maxBoardMessages {
+		t.Fatalf("WAL stress recovery mismatch: err=%v tasks=%d msgs=%d", err, len(st.Tasks), len(st.Messages))
+	}
+
+	// 2. Crash replay + graceful torn trailing WAL line recovery (without losing committed ops).
+	crashDir := t.TempDir()
+	cs, _ := NewStore(crashDir)
+	cs.setBoardWALBatchWindow(0)
+	for i := range 3 {
+		if _, err := cs.SwarmBoardOp(BoardInput{Project: "crash-proj", Action: "add", Title: fmt.Sprintf("durable-task-%d", i+1)}); err != nil {
+			t.Fatalf("crash seed %d: %v", i, err)
+		}
+	}
+	crashSlug := SlugifyTarget("", "crash-proj")
+	walPath := filepath.Join(crashDir, crashSlug, walFileName)
+	f, err := os.OpenFile(walPath, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatalf("open WAL for torn tail: %v", err)
+	}
+	_, _ = f.WriteString(`{"seq":999,"op":"claim","board":{"project_slug":"crash-pro`)
+	_ = f.Close()
+
+	// Fresh Store recovers all 3 committed tasks, gracefully discarding torn tail without mutating disk.
+	recStore, _ := NewStore(crashDir)
+	recBoard, err := recStore.SwarmBoardStatus("", "crash-proj")
+	if err != nil || len(recBoard.Tasks) != 3 {
+		t.Fatalf("torn-tail crash recovery expected 3 tasks, err=%v len=%d", err, len(recBoard.Tasks))
+	}
+	// Appending a 4th op cleanly compacts past the torn tail and survives reload!
+	recStore.setBoardWALBatchWindow(0)
+	if _, err := recStore.SwarmBoardOp(BoardInput{Project: "crash-proj", Action: "add", Title: "durable-task-4"}); err != nil {
+		t.Fatalf("post-crash op 4: %v", err)
+	}
+	if err := recStore.FlushBoardWAL(crashSlug); err != nil {
+		t.Fatalf("FlushBoardWAL post-crash: %v", err)
+	}
+	recStore2, _ := NewStore(crashDir)
+	recBoard2, err := recStore2.SwarmBoardStatus("", "crash-proj")
+	if err != nil || len(recBoard2.Tasks) != 4 {
+		t.Fatalf("expected 4 durable tasks after post-crash append+flush, err=%v len=%d", err, len(recBoard2.Tasks))
+	}
+
+	// 3. Corrupt interior WAL record fails closed with ErrBoardStorage.
+	badDir := t.TempDir()
+	badSlug := SlugifyTarget("", "bad-interior")
+	_ = os.MkdirAll(filepath.Join(badDir, badSlug), 0o700)
+	validLine, _ := encodeWALRecord(walRecord{Seq: 2, Op: "add", RecordedAt: "2026-12-05T00:00:00Z", Board: emptySwarmBoard(badSlug, "")})
+	_ = os.WriteFile(filepath.Join(badDir, badSlug, walFileName), append([]byte("{corrupt-interior\n"), append(validLine, '\n')...), 0o600)
+	badStore, _ := NewStore(badDir)
+	if _, err := badStore.SwarmBoardStatus("", "bad-interior"); !errors.Is(err, ErrBoardStorage) {
+		t.Fatalf("expected ErrBoardStorage on corrupt interior WAL line, got %v", err)
+	}
+}

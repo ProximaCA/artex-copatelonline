@@ -10,18 +10,29 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ProximaCA/artex-copatelonline/internal/bandit"
 	"github.com/ProximaCA/artex-copatelonline/internal/hive"
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
 	"github.com/ProximaCA/artex-copatelonline/internal/validator"
 )
 
 const (
-	maxCachedStates     = 512
-	maxDiskStates       = 512
-	maxCyclesPerProject = 64
-	maxCooldownRoutes   = 64
-	maxDirectives       = 8
-	maxNoteBytes        = 512
+	maxCachedStates          = 512
+	maxDiskStates            = 512
+	maxCyclesPerProject      = 64
+	maxCooldownRoutes        = 64
+	maxDirectives            = 8
+	maxNoteBytes             = 512
+	maxBanditNudges          = 16
+	maxGraphEdgeCalibrations = 32
+)
+
+// Anti-collapse bounds enforced when RCI mutates bandit priors or hypergraph edge weights.
+const (
+	MinNudgeDelta      = -2.0
+	MaxNudgeDelta      = 4.0
+	MinGraphEdgeWeight = 0.05
+	MaxGraphEdgeWeight = 0.99
 )
 
 // BottleneckWave1Noise indicates Wave-1 budget is burning on low-signal or duplicate surface probes.
@@ -42,6 +53,24 @@ const BottleneckM3Friction = "m3_circuit_friction"
 // BottleneckConsensusDrift indicates multi-agent proposals or chains lack a converged brainstorm plan.
 const BottleneckConsensusDrift = "consensus_drift"
 
+// BottleneckLowYieldArmWaste indicates a bandit arm or layer is burning probe budget with repeated zero hits.
+const BottleneckLowYieldArmWaste = "LOW_YIELD_ARM_WASTE"
+
+// BottleneckHighYieldArmUnderfunded indicates a consistently productive bandit arm or layer is receiving too few probes.
+const BottleneckHighYieldArmUnderfunded = "HIGH_YIELD_ARM_UNDERFUNDED"
+
+// BottleneckNoisyChainLeak indicates synthesized hyperedge kill chains are repeatedly failing verification.
+const BottleneckNoisyChainLeak = "NOISY_CHAIN_LEAK"
+
+// BanditPriorNudge specifies a bounded, anti-collapse prior update for one (Layer x Method x AssetTier) arm.
+type BanditPriorNudge struct {
+	Arm          bandit.ArmKey `json:"arm"`
+	DeltaAlpha   float64       `json:"delta_alpha"`
+	DeltaBeta    float64       `json:"delta_beta"`
+	ChainDeltaEV float64       `json:"chain_delta_ev_usd,omitempty"`
+	Reason       string        `json:"reason,omitempty"`
+}
+
 // ErrStateNotFound is returned by read-only RCI queries when no RCI state exists for the target slug.
 var ErrStateNotFound = errors.New("rci harness state not found")
 
@@ -56,18 +85,20 @@ type Bottleneck struct {
 
 // HarnessPolicy defines the adaptive runtime parameters applied to probe authorization and swarm castes.
 type HarnessPolicy struct {
-	Generation            int               `json:"generation"`
-	ChainEVMultiplier     float64           `json:"chain_ev_multiplier"`
-	LeadEVMultiplier      float64           `json:"lead_ev_multiplier"`
-	BypassFloorOnOpenWork bool              `json:"bypass_floor_on_open_work"`
-	Wave1ItemGateScale    float64           `json:"wave1_item_gate_scale"`
-	ForceWave2Promote     bool              `json:"force_wave2_promote"`
-	ElasticM3Turns        int               `json:"elastic_m3_turns"`
-	ElasticM3Tokens       int64             `json:"elastic_m3_tokens"`
-	RequireBaselineProof  bool              `json:"require_baseline_proof"`
-	CooldownRoutes        []string          `json:"cooldown_routes,omitempty"`
-	CasteDirectives       map[string]string `json:"caste_directives"`
-	UpdatedUTC            string            `json:"updated_utc"`
+	Generation            int                `json:"generation"`
+	ChainEVMultiplier     float64            `json:"chain_ev_multiplier"`
+	LeadEVMultiplier      float64            `json:"lead_ev_multiplier"`
+	BypassFloorOnOpenWork bool               `json:"bypass_floor_on_open_work"`
+	Wave1ItemGateScale    float64            `json:"wave1_item_gate_scale"`
+	ForceWave2Promote     bool               `json:"force_wave2_promote"`
+	ElasticM3Turns        int                `json:"elastic_m3_turns"`
+	ElasticM3Tokens       int64              `json:"elastic_m3_tokens"`
+	RequireBaselineProof  bool               `json:"require_baseline_proof"`
+	CooldownRoutes        []string           `json:"cooldown_routes,omitempty"`
+	CasteDirectives       map[string]string  `json:"caste_directives"`
+	BanditPriorNudges     []BanditPriorNudge `json:"bandit_prior_nudges,omitempty"`
+	GraphEdgeCalibration  map[string]float64 `json:"graph_edge_calibration,omitempty"`
+	UpdatedUTC            string             `json:"updated_utc"`
 }
 
 // ProbeDirective specifies a prioritized next verification action emitted by an RCI cycle.
@@ -315,6 +346,9 @@ func Diagnose(pm hive.ProjectMemory, snap *validator.SessionSnapshot) Diagnostic
 			Remediation: "Converge colony brainstorm proposals to align Scout/Forager/Alchemist/Guard slices on the top-priority chain.",
 		})
 	}
+
+	// 7. Bandit arm misallocation & noisy causal hyperedge leak diagnostics (v3.0).
+	bottlenecks = append(bottlenecks, diagnoseBanditAndGraphBottlenecks(pm, snap, verifiedFindings, verifiedChains)...)
 
 	penaltySum := 0
 	for _, b := range bottlenecks {
@@ -639,4 +673,106 @@ func hasConvergedConsensusFor(pm *hive.ProjectMemory, sourceIDs []string) bool {
 
 func normalizeRoutePath(raw string) string {
 	return hive.NormalizeRoute(raw)
+}
+
+func diagnoseBanditAndGraphBottlenecks(pm hive.ProjectMemory, snap *validator.SessionSnapshot, verifiedFindings, verifiedChains int) []Bottleneck {
+	var out []Bottleneck
+
+	// A. Chronic zero-yield arm waste (from BanditSnapshot or repeated duplicate probes with zero verified hits).
+	wasteArms := 0
+	wasteSpend := 0.0
+	underfundedArms := 0
+	if snap != nil && snap.BanditSnapshot != nil && len(snap.BanditSnapshot.Arms) > 0 {
+		totalPulls := max(int64(1), snap.BanditSnapshot.TotalPulls)
+		for _, arm := range snap.BanditSnapshot.Arms {
+			if arm.Pulls >= 4 && arm.Hits == 0 {
+				wasteArms++
+				wasteSpend += float64(arm.Pulls) * arm.CostMean
+			}
+			if arm.Hits >= 2 && arm.Pulls > 0 {
+				hitRate := float64(arm.Hits) / float64(arm.Pulls)
+				pullShare := float64(arm.Pulls) / float64(totalPulls)
+				if hitRate >= 0.40 && pullShare < 0.25 {
+					underfundedArms++
+				}
+			}
+		}
+	}
+
+	dupProbes := 0
+	if pm.Telemetry != nil {
+		dupProbes = pm.Telemetry.DuplicateProbes
+	}
+	unverifiedByLayer := make(map[string]int)
+	verifiedByLayer := make(map[string]int)
+	for _, f := range pm.Findings {
+		layer := strings.ToUpper(strings.TrimSpace(f.Layer))
+		if layer == "" {
+			layer = planner.LayerBackend
+		}
+		if f.Verified {
+			verifiedByLayer[layer]++
+		} else {
+			unverifiedByLayer[layer]++
+		}
+	}
+	hasUnverifiedLayerCluster := false
+	for layer, cnt := range unverifiedByLayer {
+		if cnt >= 2 && verifiedByLayer[layer] == 0 {
+			hasUnverifiedLayerCluster = true
+			break
+		}
+	}
+
+	if wasteArms > 0 || (dupProbes >= 3 && verifiedFindings == 0 && hasUnverifiedLayerCluster) {
+		sev, pen := "medium", 12
+		if wasteArms >= 2 || wasteSpend >= 1.50 {
+			sev, pen = "high", 16
+		}
+		out = append(out, Bottleneck{
+			Code:        BottleneckLowYieldArmWaste,
+			Severity:    sev,
+			Penalty:     pen,
+			Evidence:    fmt.Sprintf("low_yield_arms=%d wasted_usd=%.2f dup_probes=%d", wasteArms, wasteSpend, dupProbes),
+			Remediation: "Apply bounded negative DeltaAlpha / positive DeltaBeta prior nudges to damp dead arms and shift budget toward productive layers.",
+		})
+	}
+
+	hasProductiveLayerUnderfunded := false
+	if underfundedArms == 0 && snap != nil && snap.Wave1SpentUSD > 0 && (pm.Stats.PendingChains > 0 || pm.Stats.PendingLeads > 0) {
+		for _, cnt := range verifiedByLayer {
+			if cnt >= 2 {
+				hasProductiveLayerUnderfunded = true
+				break
+			}
+		}
+	}
+	if underfundedArms > 0 || hasProductiveLayerUnderfunded {
+		out = append(out, Bottleneck{
+			Code:        BottleneckHighYieldArmUnderfunded,
+			Severity:    "medium",
+			Penalty:     10,
+			Evidence:    fmt.Sprintf("underfunded_high_yield_arms=%d verified_findings=%d", underfundedArms, verifiedFindings),
+			Remediation: "Boost high-yield bandit arm priors via bounded positive DeltaAlpha nudges to accelerate exploitation.",
+		})
+	}
+
+	// B. Noisy hyperedge chain leak when synthesized chains repeatedly fail verification.
+	ruledOutChains := 0
+	for _, c := range pm.Chains {
+		if strings.EqualFold(strings.TrimSpace(c.Status), "ruled_out") {
+			ruledOutChains++
+		}
+	}
+	if ruledOutChains >= 2 && ruledOutChains > verifiedChains {
+		out = append(out, Bottleneck{
+			Code:        BottleneckNoisyChainLeak,
+			Severity:    "medium",
+			Penalty:     12,
+			Evidence:    fmt.Sprintf("ruled_out_chains=%d verified_chains=%d", ruledOutChains, verifiedChains),
+			Remediation: "Attenuate noisy hyperedge weights via bounded GraphEdgeCalibration ([0.05, 0.99]) to curb false chain synthesis.",
+		})
+	}
+
+	return out
 }

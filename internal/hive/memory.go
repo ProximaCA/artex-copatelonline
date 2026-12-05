@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ProximaCA/artex-copatelonline/internal/proof"
+	"github.com/ProximaCA/artex-copatelonline/internal/graph"
 )
 
 // FindingSignal represents an observed low/medium/high/critical finding stored in project memory.
@@ -460,7 +460,7 @@ func (s *Store) Record(in RecordInput) (RecordResult, error) {
 			if upgraded {
 				res.FindingUpgraded = true
 				dirty = true
-				res.NewChains = append(res.NewChains, synthesizeChains(pm, nowUTC)...)
+				res.NewChains = append(res.NewChains, s.syncProjectHypergraphLocked(pm, nowUTC)...)
 			}
 		} else {
 			sigID := nextFindingID(pm)
@@ -489,13 +489,16 @@ func (s *Store) Record(in RecordInput) (RecordResult, error) {
 			if cleanEndpoint != "" {
 				res.NewLeads = append(res.NewLeads, deriveSiblingLeads(pm, cleanEndpoint, sig.ID, nowUTC)...)
 			}
-			res.NewChains = append(res.NewChains, synthesizeChains(pm, nowUTC)...)
+			res.NewChains = append(res.NewChains, s.syncProjectHypergraphLocked(pm, nowUTC)...)
 		}
 	} else if cleanEndpoint != "" && dirty {
 		res.NewLeads = append(res.NewLeads, deriveSiblingLeads(pm, cleanEndpoint, "", nowUTC)...)
 	}
 
 	if dirty {
+		if len(res.NewChains) == 0 && (len(pm.Findings) > 0 || len(pm.OpenLeads) > 0 || res.ResolvedItemID != "") {
+			s.syncProjectHypergraphLocked(pm, nowUTC)
+		}
 		pm.UpdatedUTC = nowUTC
 		recomputeStats(pm)
 		if err := s.persistLocked(pm); err != nil {
@@ -546,7 +549,7 @@ func (s *Store) MarkEndpointVerified(targetURL string) error {
 			upgradedFinding = true
 		}
 		if upgradedFinding {
-			synthesizeChains(pm, nowUTC)
+			s.syncProjectHypergraphLocked(pm, nowUTC)
 			recomputeStats(pm)
 		}
 		if err := s.persistLocked(pm); err != nil {
@@ -671,94 +674,73 @@ func classifyRejectBucket(reason string) string {
 	}
 }
 
-// OpenProofVault opens or retrieves the per-project cryptographic proof Vault rooted strictly at <projects_dir>/<slug>/proofs/.
-// Opening a vault never creates directories or writes files on disk until a receipt is appended.
-func (s *Store) OpenProofVault(projectSlug string) (*proof.Vault, error) {
+// ProjectGraph returns a strictly read-only causal kill-chain Hypergraph snapshot and summary for projectSlug without disk side effects.
+func (s *Store) ProjectGraph(projectSlug string) (graph.Snapshot, graph.Summary, error) {
 	if s == nil {
-		return nil, errors.New("hive store is not configured")
+		return graph.Snapshot{}, graph.Summary{}, errors.New("hive store is not configured")
 	}
 	slug, err := resolveProofProjectSlug(projectSlug)
 	if err != nil {
-		return nil, err
+		return graph.Snapshot{}, graph.Summary{}, err
 	}
 
 	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if v, ok := s.proofVaults[slug]; ok && v != nil {
-		return v, nil
-	}
-
-	projDir, err := s.proofProjectDirLocked(slug)
-	if err != nil {
-		return nil, err
-	}
-	if projDir != "" {
-		if err := s.checkNewDiskProjectCapacityLocked(projDir); err != nil {
-			return nil, err
+	cached := s.graphs[slug]
+	var pmCopy *ProjectMemory
+	if cached == nil {
+		if pm, ok := s.projects[slug]; ok && pm != nil {
+			cp := cloneProjectMemory(pm)
+			pmCopy = &cp
 		}
 	}
-	expID := peekProofExplorationID(projDir, slug)
-	v, err := proof.OpenVault(projDir, slug, expID)
-	if err != nil {
-		return nil, err
-	}
-	s.cacheProofVaultLocked(slug, v)
-	return v, nil
-}
-
-// ExportProofBundle returns a strictly read-only proof Bundle for projectSlug without creating directories or modifying disk.
-// When redact is true, sensitive request headers and response body diffs are stripped while preserving Merkle proof integrity.
-func (s *Store) ExportProofBundle(projectSlug string, redact bool) (proof.Bundle, error) {
-	if s == nil {
-		return proof.Bundle{}, errors.New("hive store is not configured")
-	}
-	slug, err := resolveProofProjectSlug(projectSlug)
-	if err != nil {
-		return proof.Bundle{}, err
-	}
-
-	s.mu.Lock()
-	cached := s.proofVaults[slug]
 	projDir, dirErr := s.proofProjectDirLocked(slug)
 	s.mu.Unlock()
 
 	if cached != nil {
-		return cached.ExportBundle(redact)
+		cached.Propagate()
+		cached.ComputeLayout()
+		return cached.ExportSnapshot(), cached.Summary(), nil
 	}
 	if dirErr != nil {
-		return proof.Bundle{}, dirErr
+		return graph.Snapshot{}, graph.Summary{}, dirErr
 	}
-	if projDir == "" {
-		emptyVault, openErr := proof.OpenVault("", slug, DefaultExplorationID(slug))
-		if openErr != nil {
-			return proof.Bundle{}, openErr
+	if projDir != "" {
+		g, found, gErr := loadGraphFileReadOnly(filepath.Join(projDir, "graph.json"), slug)
+		if gErr != nil {
+			return graph.Snapshot{}, graph.Summary{}, gErr
 		}
-		return emptyVault.ExportBundle(redact)
-	}
-
-	proofsDir := filepath.Join(projDir, "proofs")
-	if _, statErr := os.Lstat(proofsDir); errors.Is(statErr, os.ErrNotExist) {
-		emptyVault, openErr := proof.OpenVault("", slug, DefaultExplorationID(slug))
-		if openErr != nil {
-			return proof.Bundle{}, openErr
+		if found {
+			g.Propagate()
+			g.ComputeLayout()
+			return g.ExportSnapshot(), g.Summary(), nil
 		}
-		return emptyVault.ExportBundle(redact)
+		if pmCopy == nil {
+			memPath := filepath.Join(projDir, "memory.json")
+			if fi, sErr := os.Lstat(memPath); sErr == nil && fi.Mode()&os.ModeSymlink == 0 && fi.Mode().IsRegular() {
+				if raw, rErr := os.ReadFile(memPath); rErr == nil {
+					var loaded ProjectMemory
+					if json.Unmarshal(raw, &loaded) == nil {
+						loaded.ProjectSlug = slug
+						pmCopy = &loaded
+					}
+				}
+			}
+		}
 	}
-
-	expID := peekProofExplorationID(projDir, slug)
-	v, err := proof.OpenVault(projDir, slug, expID)
-	if err != nil {
-		return proof.Bundle{}, err
+	if pmCopy == nil {
+		return graph.Snapshot{}, graph.Summary{}, ErrProjectNotFound
 	}
-	return v.ExportBundle(redact)
+	g := buildProjectHypergraph(pmCopy)
+	g.Propagate()
+	g.ComputeLayout()
+	return g.ExportSnapshot(), g.Summary(), nil
 }
 
-// ListProofReceipts returns a strictly read-only copy of all verified receipts stored for projectSlug without disk side effects.
-func (s *Store) ListProofReceipts(projectSlug string) ([]proof.Receipt, error) {
-	bundle, err := s.ExportProofBundle(projectSlug, false)
-	if err != nil {
-		return nil, err
-	}
-	return bundle.Receipts, nil
+func (s *Store) syncProjectHypergraphLocked(pm *ProjectMemory, nowUTC string) []ChainCandidate {
+	g := buildProjectHypergraph(pm)
+	g.Propagate()
+	g.ComputeLayout()
+	added := projectHypergraphChains(pm, g, nowUTC)
+	s.cacheGraphLocked(pm.ProjectSlug, g)
+	return added
 }

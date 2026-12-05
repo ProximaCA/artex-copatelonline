@@ -659,3 +659,131 @@ func cloneBarSession(b *BarSession) BarSession {
 	}
 	return out
 }
+
+func resolveItem(pm *ProjectMemory, id, status string) bool {
+	matched, _ := resolveItemWithChange(pm, id, status)
+	return matched
+}
+
+func resolveItemWithChange(pm *ProjectMemory, id, status string) (bool, bool) {
+	target := strings.TrimSpace(id)
+	for i := range pm.Chains {
+		if strings.EqualFold(pm.Chains[i].ID, target) {
+			prev := pm.Chains[i].Status
+			pm.Chains[i].Status = status
+			changed := prev != status
+			if changed {
+				tel := ensureTelemetry(pm)
+				switch status {
+				case "verified":
+					tel.ChainsVerified++
+				case "ruled_out":
+					tel.ChainsRuledOut++
+				}
+			}
+			for _, fid := range pm.Chains[i].SourceFindings {
+				for j := range pm.Findings {
+					if strings.EqualFold(pm.Findings[j].ID, fid) {
+						pm.Findings[j].Expanded = true
+					}
+				}
+			}
+			return true, changed
+		}
+	}
+	for i := range pm.OpenLeads {
+		if strings.EqualFold(pm.OpenLeads[i].ID, target) {
+			prev := pm.OpenLeads[i].Status
+			pm.OpenLeads[i].Status = status
+			changed := prev != status
+			if changed {
+				tel := ensureTelemetry(pm)
+				switch status {
+				case "verified":
+					tel.LeadsVerified++
+				case "ruled_out":
+					tel.LeadsRuledOut++
+				}
+			}
+			if src := pm.OpenLeads[i].SourceFinding; src != "" {
+				for j := range pm.Findings {
+					if strings.EqualFold(pm.Findings[j].ID, src) {
+						pm.Findings[j].Expanded = true
+					}
+				}
+			}
+			return true, changed
+		}
+	}
+	for i := range pm.Findings {
+		if strings.EqualFold(pm.Findings[i].ID, target) {
+			changed := !pm.Findings[i].Expanded
+			pm.Findings[i].Expanded = true
+			return true, changed
+		}
+	}
+	return false, false
+}
+
+func parseIDNumber(id, prefix string) int {
+	if !strings.HasPrefix(id, prefix) {
+		return 0
+	}
+	suffix := id[len(prefix):]
+	if suffix == "" {
+		return 0
+	}
+	n := 0
+	for i := range len(suffix) {
+		c := suffix[i]
+		if c < '0' || c > '9' {
+			return 0
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n
+}
+
+func nextFindingID(pm *ProjectMemory) string {
+	maxNum := 0
+	for _, f := range pm.Findings {
+		maxNum = max(maxNum, parseIDNumber(f.ID, "F-"))
+	}
+	return fmt.Sprintf("F-%03d", maxNum+1)
+}
+
+func nextLeadID(pm *ProjectMemory) string {
+	maxNum := 0
+	for _, l := range pm.OpenLeads {
+		maxNum = max(maxNum, parseIDNumber(l.ID, "LEAD-"))
+	}
+	return fmt.Sprintf("LEAD-%03d", maxNum+1)
+}
+
+func nextChainID(pm *ProjectMemory) string {
+	maxNum := 0
+	for _, c := range pm.Chains {
+		maxNum = max(maxNum, parseIDNumber(c.ID, "CHAIN-"))
+	}
+	return fmt.Sprintf("CHAIN-%03d", maxNum+1)
+}
+
+func evictOldestFinding(pm *ProjectMemory) {
+	if len(pm.Findings) == 0 {
+		return
+	}
+	evictIdx := 0
+	for i, f := range pm.Findings {
+		if f.Severity == "low" || f.Severity == "info" {
+			evictIdx = i
+			break
+		}
+	}
+	evictedID := pm.Findings[evictIdx].ID
+	pm.Findings = slices.Delete(pm.Findings, evictIdx, evictIdx+1)
+	for i := range pm.OpenLeads {
+		if strings.EqualFold(pm.OpenLeads[i].SourceFinding, evictedID) {
+			pm.OpenLeads[i].SourceFinding = ""
+		}
+	}
+}

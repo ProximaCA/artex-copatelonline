@@ -4,12 +4,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
+	"github.com/ProximaCA/artex-copatelonline/internal/bandit"
+	"github.com/ProximaCA/artex-copatelonline/internal/graph"
 	"github.com/ProximaCA/artex-copatelonline/internal/hive"
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
 	"github.com/ProximaCA/artex-copatelonline/internal/validator"
@@ -286,4 +290,261 @@ func BenchmarkRCICycleParallel(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestV29HarnessPolicyJSONBackwardCompatibility(t *testing.T) {
+	// Legacy v2.9 rci.json without v3 bandit_prior_nudges or graph_edge_calibration fields must load cleanly.
+	const legacyJSON = `{
+		"project_slug": "legacy-v29",
+		"total_cycles": 2,
+		"active_policy": {
+			"generation": 2,
+			"chain_ev_multiplier": 1.55,
+			"lead_ev_multiplier": 1.25,
+			"bypass_floor_on_open_work": true,
+			"wave1_item_gate_scale": 0.8,
+			"force_wave2_promote": true,
+			"elastic_m3_turns": 3,
+			"elastic_m3_tokens": 32000,
+			"require_baseline_proof": true,
+			"cooldown_routes": ["/healthz"],
+			"caste_directives": {"scout": "focus"},
+			"updated_utc": "2026-01-01T00:00:00Z"
+		}
+	}`
+	baseDir := t.TempDir()
+	projPath := filepath.Join(baseDir, "legacy-v29")
+	if err := os.MkdirAll(projPath, 0o700); err != nil {
+		t.Fatalf("mkdir legacy: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(projPath, "rci.json"), []byte(legacyJSON), 0o600); err != nil {
+		t.Fatalf("write legacy rci.json: %v", err)
+	}
+
+	eng := NewEngine(baseDir)
+	pol, active := eng.ActivePolicy("legacy-v29")
+	if !active || pol.Generation != 2 || pol.ChainEVMultiplier != 1.55 || !pol.ForceWave2Promote {
+		t.Fatalf("failed to load legacy v2.9 policy: active=%v pol=%+v", active, pol)
+	}
+	if len(pol.BanditPriorNudges) != 0 || len(pol.GraphEdgeCalibration) != 0 {
+		t.Fatalf("expected empty v3 fields on legacy policy, got nudges=%+v cal=%+v", pol.BanditPriorNudges, pol.GraphEdgeCalibration)
+	}
+	// Clean baseline policy must omit empty v3 fields via omitempty.
+	rawDef, err := json.Marshal(DefaultPolicy())
+	if err != nil {
+		t.Fatalf("marshal default policy: %v", err)
+	}
+	if strings.Contains(string(rawDef), "bandit_prior_nudges") || strings.Contains(string(rawDef), "graph_edge_calibration") {
+		t.Fatalf("expected omitempty on empty v3 policy fields, got %s", string(rawDef))
+	}
+}
+
+func TestDiagnoseAndApplyBanditPriorNudgesAntiCollapse(t *testing.T) {
+	wasteArm := bandit.ArmKey{Layer: bandit.LayerWeb, Method: bandit.MethodKnownSig, AssetTier: bandit.TierLow}
+	hotArm := bandit.ArmKey{Layer: bandit.LayerBackend, Method: bandit.MethodConfigEnum, AssetTier: bandit.TierMed}
+
+	bEng := bandit.NewEngine(bandit.Config{
+		Mode:           bandit.PolicyThompsonWhittle,
+		Seed:           42,
+		TotalBudgetUSD: 25.0,
+		GammaForget:    bandit.DefaultGammaForget,
+	})
+	// Simulate 6 zero-hit pulls on L1_WEB and 3/4 hits on L2_BACKEND out of 20 total pulls.
+	for range 6 {
+		bEng.Observe(wasteArm, false, 0.05, -1, 0)
+	}
+	bEng.Observe(hotArm, true, 0.05, -1, 0)
+	bEng.Observe(hotArm, true, 0.05, -1, 0)
+	bEng.Observe(hotArm, true, 0.05, -1, 0)
+	bEng.Observe(hotArm, false, 0.05, -1, 0)
+	otherArm := bandit.ArmKey{Layer: bandit.LayerInfra, Method: bandit.MethodConfigEnum, AssetTier: bandit.TierMed}
+	for range 10 {
+		bEng.Observe(otherArm, false, 0.05, -1, 0)
+	}
+
+	bSnap := bEng.ExportSnapshot()
+	plan := planner.Compute(planner.PlanRequest{TargetURL: "https://api.example.com", BudgetUSD: 25.0}, nil)
+	sessSnap := validator.SessionSnapshot{
+		ID:             "sess-bandit-rci",
+		Plan:           plan,
+		Wave1SpentUSD:  1.0,
+		RemainingTotal: 24.0,
+		BanditSnapshot: &bSnap,
+	}
+	pm := hive.ProjectMemory{
+		ProjectSlug: "bandit-rci-proj",
+		TargetURL:   "https://api.example.com",
+	}
+
+	diag := Diagnose(pm, &sessSnap)
+	hasWaste, hasUnderfunded := false, false
+	for _, b := range diag.Bottlenecks {
+		if b.Code == BottleneckLowYieldArmWaste {
+			hasWaste = true
+		}
+		if b.Code == BottleneckHighYieldArmUnderfunded {
+			hasUnderfunded = true
+		}
+	}
+	if !hasWaste || !hasUnderfunded {
+		t.Fatalf("expected LOW_YIELD_ARM_WASTE & HIGH_YIELD_ARM_UNDERFUNDED, got %+v", diag.Bottlenecks)
+	}
+
+	rciEng := NewEngine("")
+	rep, err := rciEng.Cycle(CycleInput{Memory: pm, Session: &sessSnap})
+	if err != nil {
+		t.Fatalf("RCI Cycle failed: %v", err)
+	}
+	if len(rep.Policy.BanditPriorNudges) < 2 {
+		t.Fatalf("expected >= 2 bounded BanditPriorNudges, got %+v", rep.Policy.BanditPriorNudges)
+	}
+	for _, n := range rep.Policy.BanditPriorNudges {
+		if n.DeltaAlpha < MinNudgeDelta || n.DeltaAlpha > MaxNudgeDelta || n.DeltaBeta < MinNudgeDelta || n.DeltaBeta > MaxNudgeDelta {
+			t.Fatalf("nudge out of anti-collapse bounds [%v,%v]: %+v", MinNudgeDelta, MaxNudgeDelta, n)
+		}
+	}
+
+	// Apply policy nudges to a fresh bandit engine and verify posterior shifts in the intended direction.
+	targetBandit := bandit.NewEngine(bandit.Config{Mode: bandit.PolicyUCBEV, Seed: 7, TotalBudgetUSD: 25.0})
+	beforeWaste := targetBandit.ScoreProbe(wasteArm, 1, 0, 0.05).PosteriorHit
+	beforeHot := targetBandit.ScoreProbe(hotArm, 1, 0, 0.05).PosteriorHit
+
+	applied := ApplyPolicyToBandit(targetBandit, rep.Policy)
+	if applied != len(rep.Policy.BanditPriorNudges) {
+		t.Fatalf("expected %d applied nudges, got %d", len(rep.Policy.BanditPriorNudges), applied)
+	}
+	afterWaste := targetBandit.ScoreProbe(wasteArm, 1, 0, 0.05).PosteriorHit
+	afterHot := targetBandit.ScoreProbe(hotArm, 1, 0, 0.05).PosteriorHit
+	if !(afterWaste < beforeWaste && afterHot > beforeHot) {
+		t.Fatalf("nudges did not steer posteriors: waste %.4f->%.4f hot %.4f->%.4f", beforeWaste, afterWaste, beforeHot, afterHot)
+	}
+
+	// Anti-collapse guard: repeated extreme/NaN/Inf nudges must never collapse Alpha to 0 or produce NaN.
+	extremePol := HarnessPolicy{
+		BanditPriorNudges: []BanditPriorNudge{
+			{Arm: wasteArm, DeltaAlpha: -999.0, DeltaBeta: 999.0, ChainDeltaEV: math.NaN()},
+			{Arm: hotArm, DeltaAlpha: math.Inf(1), DeltaBeta: math.Inf(-1), ChainDeltaEV: math.Inf(1)},
+		},
+	}
+	for range 25 {
+		_ = ApplyPolicyToBandit(targetBandit, extremePol)
+	}
+	finalSnap := targetBandit.ExportSnapshot()
+	for _, arm := range finalSnap.Arms {
+		if math.IsNaN(arm.Alpha) || math.IsInf(arm.Alpha, 0) || arm.Alpha < bandit.MinBetaParam ||
+			math.IsNaN(arm.Beta) || math.IsInf(arm.Beta, 0) || arm.Beta < bandit.MinBetaParam {
+			t.Fatalf("anti-collapse invariant violated on arm %+v", arm)
+		}
+	}
+}
+
+func TestDiagnoseNoisyChainLeakAndGraphEdgeCalibrationRoundTrip(t *testing.T) {
+	pm := hive.ProjectMemory{
+		ProjectSlug: "noisy-chain-proj",
+		Chains: []hive.ChainCandidate{
+			{ID: "CHAIN-001", Rule: "disclosure_plus_access_pivot", Status: "ruled_out"},
+			{ID: "CHAIN-002", Rule: "disclosure_plus_access_pivot", Status: "ruled_out"},
+			{ID: "CHAIN-003", Rule: "three_hop_kill_chain", Status: "verified"},
+		},
+	}
+
+	rciEng := NewEngine(t.TempDir())
+	rep, err := rciEng.Cycle(CycleInput{Memory: pm})
+	if err != nil {
+		t.Fatalf("Cycle failed: %v", err)
+	}
+	hasNoisy := false
+	for _, b := range rep.Bottlenecks {
+		if b.Code == BottleneckNoisyChainLeak {
+			hasNoisy = true
+		}
+	}
+	if !hasNoisy {
+		t.Fatalf("expected NOISY_CHAIN_LEAK bottleneck, got %+v", rep.Bottlenecks)
+	}
+	calW, ok := rep.Policy.GraphEdgeCalibration["disclosure_plus_access_pivot"]
+	if !ok || calW < MinGraphEdgeWeight || calW > MaxGraphEdgeWeight {
+		t.Fatalf("expected bounded GraphEdgeCalibration for noisy rule, got %+v", rep.Policy.GraphEdgeCalibration)
+	}
+
+	// Build hypergraph with matching edge type and verify ApplyPolicyToGraph recalibrates weight & posterior.
+	g := graph.New()
+	_ = g.AddNode(graph.Node{ID: "d1", Kind: graph.KindDisclosure, LogOdds: 2.0})
+	_ = g.AddNode(graph.Node{ID: "a1", Kind: graph.KindAccess, LogOdds: 2.0})
+	_ = g.AddNode(graph.Node{ID: "crit", Kind: graph.KindImpact, LogOdds: -4.0, ImpactUSD: 500_000})
+	_ = g.AddHyperedge(graph.Hyperedge{
+		ID: "he_noisy", TailIDs: []string{"d1", "a1"}, HeadID: "crit",
+		EdgeType: "disclosure_plus_access_pivot", Weight: 0.90, Confidence: 1.0,
+	})
+	beforePost := g.Propagate().Posteriors["crit"]
+
+	calibrated := ApplyPolicyToGraph(g, rep.Policy)
+	if calibrated != 1 {
+		t.Fatalf("expected 1 calibrated hyperedge, got %d", calibrated)
+	}
+	afterSnap := g.ExportSnapshot()
+	if math.Abs(afterSnap.Edges[0].Weight-calW) > 1e-9 {
+		t.Fatalf("edge weight = %.4f, want %.4f", afterSnap.Edges[0].Weight, calW)
+	}
+	afterPost := g.Propagate().Posteriors["crit"]
+	if !(afterPost < beforePost) {
+		t.Fatalf("expected attenuated edge weight to lower posterior: before=%.4f after=%.4f", beforePost, afterPost)
+	}
+
+	// Extreme / NaN / negative calibration entries must clamp safely to [0.05, 0.99] or skip cleanly.
+	extremeCal := HarnessPolicy{
+		GraphEdgeCalibration: map[string]float64{
+			"he_noisy": 99.0,
+		},
+	}
+	if n := ApplyPolicyToGraph(g, extremeCal); n != 1 {
+		t.Fatalf("expected 1 exact-ID clamped calibration, got %d", n)
+	}
+	if w := g.ExportSnapshot().Edges[0].Weight; w != MaxGraphEdgeWeight {
+		t.Fatalf("expected upper clamp %.2f, got %.4f", MaxGraphEdgeWeight, w)
+	}
+	// Caller mutation on returned policy map must not mutate persisted engine state.
+	rep.Policy.GraphEdgeCalibration["disclosure_plus_access_pivot"] = 0.01
+	activePol, ok := rciEng.ActivePolicy("noisy-chain-proj")
+	if !ok || activePol.GraphEdgeCalibration["disclosure_plus_access_pivot"] != calW {
+		t.Fatalf("expected deep-copied GraphEdgeCalibration in ActivePolicy, got %+v", activePol.GraphEdgeCalibration)
+	}
+}
+
+func TestRCIV3ConcurrentRace(t *testing.T) {
+	rciEng := NewEngine("")
+	bEng := bandit.NewEngine(bandit.Config{Mode: bandit.PolicyThompsonWhittle, Seed: 11, TotalBudgetUSD: 50.0})
+	g := graph.New()
+	_ = g.AddNode(graph.Node{ID: "u1", Kind: graph.KindDisclosure, LogOdds: 1.5})
+	_ = g.AddNode(graph.Node{ID: "c1", Kind: graph.KindImpact, LogOdds: -3.0, ImpactUSD: 250_000})
+	_ = g.AddHyperedge(graph.Hyperedge{ID: "e1", TailIDs: []string{"u1"}, HeadID: "c1", EdgeType: "disclosure_plus_access_pivot", Weight: 0.80})
+
+	pm := hive.ProjectMemory{
+		ProjectSlug: "race-v3",
+		Chains: []hive.ChainCandidate{
+			{ID: "CHAIN-1", Rule: "disclosure_plus_access_pivot", Status: "ruled_out"},
+			{ID: "CHAIN-2", Rule: "disclosure_plus_access_pivot", Status: "ruled_out"},
+		},
+	}
+	var wg sync.WaitGroup
+	const workers = 8
+	wg.Add(workers)
+	for w := range workers {
+		go func(id int) {
+			defer wg.Done()
+			for i := range 20 {
+				bSnap := bEng.ExportSnapshot()
+				sess := validator.SessionSnapshot{ID: fmt.Sprintf("s-%d-%d", id, i), BanditSnapshot: &bSnap}
+				rep, err := rciEng.Cycle(CycleInput{Memory: pm, Session: &sess})
+				if err != nil {
+					t.Errorf("Cycle failed: %v", err)
+					return
+				}
+				_ = ApplyPolicyToBandit(bEng, rep.Policy)
+				_ = ApplyPolicyToGraph(g, rep.Policy)
+				_, _ = rciEng.ActivePolicy("race-v3")
+			}
+		}(w)
+	}
+	wg.Wait()
 }

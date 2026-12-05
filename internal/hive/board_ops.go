@@ -29,6 +29,9 @@ var ErrTaskNotFound = errors.New("swarm task not found")
 // ErrBoardStorage indicates a server-side swarm board storage read, parse, or persistence failure.
 var ErrBoardStorage = errors.New("swarm board storage error")
 
+// ErrStaleFenceEpoch indicates a task mutation carried an outdated fencing token after a lease claim, reclaim, or handoff.
+var ErrStaleFenceEpoch = errors.New("stale swarm task fence epoch")
+
 // TaskClaimConflictError wraps ErrTaskAlreadyClaimed with the current owner and a suggested next unclaimed task ID.
 type TaskClaimConflictError struct {
 	TaskID       string
@@ -72,6 +75,7 @@ type SwarmTask struct {
 	ClaimedUTC    string  `json:"claimed_utc,omitempty"`
 	LeaseUntilUTC string  `json:"lease_until_utc,omitempty"`
 	CompletedUTC  string  `json:"completed_utc,omitempty"`
+	FenceEpoch    uint64  `json:"fence_epoch,omitempty"`
 }
 
 // SwarmMessage stores a scrubbed inter-agent relay message, handoff note, or alert on the project board.
@@ -131,6 +135,7 @@ type BoardInput struct {
 	DurationSec   float64 `json:"duration_sec,omitempty"`
 	EVUSD         float64 `json:"ev_usd,omitempty"`
 	LeaseMinutes  int     `json:"lease_minutes,omitempty"`
+	FenceEpoch    uint64  `json:"fence_epoch,omitempty"`
 }
 
 // UnmarshalJSON decodes BoardInput while accepting common agent field aliases (project_id, target/url, id, task, agent, body/note, tokens, cost, duration).
@@ -138,21 +143,23 @@ func (b *BoardInput) UnmarshalJSON(data []byte) error {
 	type alias BoardInput
 	aux := struct {
 		*alias
-		ProjectID string   `json:"project_id"`
-		Target    string   `json:"target"`
-		URL       string   `json:"url"`
-		ID        string   `json:"id"`
-		Task      string   `json:"task"`
-		Agent     string   `json:"agent"`
-		FromAgent string   `json:"from_agent"`
-		Body      string   `json:"body"`
-		Note      string   `json:"note"`
-		Reason    string   `json:"reason"`
-		SourceID  string   `json:"source_id"`
-		Tokens    int      `json:"tokens"`
-		Cost      *float64 `json:"cost"`
-		Duration  *float64 `json:"duration"`
-		EV        *float64 `json:"ev"`
+		ProjectID    string   `json:"project_id"`
+		Target       string   `json:"target"`
+		URL          string   `json:"url"`
+		ID           string   `json:"id"`
+		Task         string   `json:"task"`
+		Agent        string   `json:"agent"`
+		FromAgent    string   `json:"from_agent"`
+		Body         string   `json:"body"`
+		Note         string   `json:"note"`
+		Reason       string   `json:"reason"`
+		SourceID     string   `json:"source_id"`
+		Tokens       int      `json:"tokens"`
+		Cost         *float64 `json:"cost"`
+		Duration     *float64 `json:"duration"`
+		EV           *float64 `json:"ev"`
+		Epoch        uint64   `json:"epoch"`
+		FencingToken uint64   `json:"fencing_token"`
 	}{
 		alias: (*alias)(b),
 	}
@@ -207,6 +214,13 @@ func (b *BoardInput) UnmarshalJSON(data []byte) error {
 	if b.EVUSD == 0 && aux.EV != nil {
 		b.EVUSD = *aux.EV
 	}
+	if b.FenceEpoch == 0 {
+		if aux.Epoch > 0 {
+			b.FenceEpoch = aux.Epoch
+		} else if aux.FencingToken > 0 {
+			b.FenceEpoch = aux.FencingToken
+		}
+	}
 	return nil
 }
 
@@ -221,49 +235,6 @@ type BoardResult struct {
 	XPAwarded           int           `json:"xp_awarded,omitempty"`
 	SessionResume       *RestoreHook  `json:"session_resume,omitempty"`
 	Board               SwarmBoard    `json:"board"`
-}
-
-// SwarmBoardStatus returns a strictly read-only snapshot of a project's 3-column Kanban board without creating directories or modifying disk.
-func (s *Store) SwarmBoardStatus(targetURL, explicitProject string) (SwarmBoard, error) {
-	if s == nil {
-		return SwarmBoard{}, errors.New("hive store is not configured")
-	}
-	slug := SlugifyTarget(targetURL, explicitProject)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	board, err := s.loadBoardReadOnlyLocked(slug)
-	if err != nil {
-		return SwarmBoard{}, err
-	}
-	if board == nil {
-		return emptySwarmBoard(slug, sanitizeBoardTargetURL(targetURL)), nil
-	}
-	cp := cloneSwarmBoard(board)
-	recomputeBoardStats(&cp)
-	return cp, nil
-}
-
-// BoardBriefSnapshot returns compact read-only Kanban stats and up to limit unclaimed task labels for ProjectBrief onboarding.
-func (s *Store) BoardBriefSnapshot(targetURL, explicitProject string, limit int) (*BoardStats, []string) {
-	if s == nil || limit <= 0 {
-		return nil, nil
-	}
-	board, err := s.SwarmBoardStatus(targetURL, explicitProject)
-	if err != nil || (len(board.Tasks) == 0 && len(board.Messages) == 0) {
-		return nil, nil
-	}
-	now := time.Now().UTC()
-	stats := board.Stats
-	candidates := claimableTasksSorted(board.Tasks, "", now)
-	out := make([]string, 0, min(limit, len(candidates)))
-	for _, t := range candidates {
-		if len(out) >= limit {
-			break
-		}
-		out = append(out, fmt.Sprintf("%s [%s/%s]: %s", t.ID, t.Priority, t.Role, t.Title))
-	}
-	return &stats, out
 }
 
 // SwarmBoardOp executes an atomic Kanban taskbar or inter-agent relay operation on a target project.
@@ -294,10 +265,25 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		}, nil
 	}
 
-	s.mu.Lock()
+	var (
+		syncPM    *ProjectMemory
+		syncPMErr error
+	)
+	if action == "sync" || action == "claim" {
+		s.mu.Lock()
+		if pm, err := s.loadExistingLocked(in.TargetURL, in.Project); err == nil && pm != nil {
+			cp := cloneProjectMemory(pm)
+			syncPM = &cp
+		} else if err != nil && !errors.Is(err, ErrProjectNotFound) {
+			syncPMErr = err
+		}
+		s.mu.Unlock()
+	}
+
+	s.boardMu.Lock()
 	board, existedBefore, rollback, err := s.beginBoardTxLocked(slug, in.TargetURL)
 	if err != nil {
-		s.mu.Unlock()
+		s.boardMu.Unlock()
 		return BoardResult{}, err
 	}
 
@@ -315,20 +301,21 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		linkedToResolve  string
 		linkedResStatus  string
 		dirty            bool
+		walSeq           uint64
+		walSnap          SwarmBoard
 	)
 	res.Action = action
 	res.ProjectSlug = board.ProjectSlug
 
 	switch action {
 	case "sync":
-		pm, pmErr := s.loadExistingLocked(in.TargetURL, in.Project)
-		if pmErr != nil && !errors.Is(pmErr, ErrProjectNotFound) {
+		if syncPMErr != nil {
 			rollback()
-			s.mu.Unlock()
-			return BoardResult{}, safeStorageErr(ErrBoardStorage, "read", slug+"/memory.json", pmErr)
+			s.boardMu.Unlock()
+			return BoardResult{}, safeStorageErr(ErrBoardStorage, "read", slug+"/memory.json", syncPMErr)
 		}
-		if pm != nil {
-			added, changed := syncBoardFromProjectLocked(board, pm, nowUTC)
+		if syncPM != nil {
+			added, changed := syncBoardFromProjectLocked(board, syncPM, nowUTC)
 			res.SyncedTasks = added
 			dirty = changed || !existedBefore
 		}
@@ -336,7 +323,7 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		title := sanitizeBoardText(in.Title, 180)
 		if title == "" {
 			rollback()
-			s.mu.Unlock()
+			s.boardMu.Unlock()
 			return BoardResult{}, errors.New("title is required to add a swarm task")
 		}
 		desc := sanitizeBoardText(in.Description, maxBoardBodyBytes)
@@ -368,18 +355,18 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 	case "claim":
 		if agentID == "" {
 			rollback()
-			s.mu.Unlock()
+			s.boardMu.Unlock()
 			return BoardResult{}, errors.New("agent_id is required to claim a swarm task")
 		}
 		leaseTTL, leaseErr := resolveLeaseTTL(in.LeaseMinutes)
 		if leaseErr != nil {
 			rollback()
-			s.mu.Unlock()
+			s.boardMu.Unlock()
 			return BoardResult{}, leaseErr
 		}
 		// Auto-sync pending CHAIN-*/LEAD-*/Brainstorm slices when claiming so swarms never stall on an empty board.
-		if pm, pmErr := s.loadExistingLocked(in.TargetURL, in.Project); pmErr == nil && pm != nil {
-			added, changed := syncBoardFromProjectLocked(board, pm, nowUTC)
+		if syncPM != nil {
+			added, changed := syncBoardFromProjectLocked(board, syncPM, nowUTC)
 			res.SyncedTasks = added
 			if changed {
 				dirty = true
@@ -390,7 +377,7 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		idx, claimErr := selectTaskForClaim(board.Tasks, strings.TrimSpace(in.TaskID), agentID, role, now)
 		if claimErr != nil {
 			rollback()
-			s.mu.Unlock()
+			s.boardMu.Unlock()
 			return BoardResult{}, claimErr
 		}
 		if idx < 0 {
@@ -398,18 +385,19 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 			if dirty {
 				board.UpdatedUTC = nowUTC
 				recomputeBoardStats(board)
-				if pErr := s.persistBoardLocked(board); pErr != nil {
-					rollback()
-					s.mu.Unlock()
-					return BoardResult{}, pErr
-				}
+				walSeq, walSnap = s.prepareBoardCommitLocked(slug, board)
 			} else if !existedBefore {
 				rollback()
 			}
 			snap := cloneSwarmBoard(board)
 			recomputeBoardStats(&snap)
 			res.Board = snap
-			s.mu.Unlock()
+			s.boardMu.Unlock()
+			if dirty && s.baseDir != "" {
+				if pErr := s.commitBoardWAL(slug, walSeq, action, walSnap, rollback); pErr != nil {
+					return BoardResult{}, pErr
+				}
+			}
 			return res, nil
 		}
 		prevOwner := board.Tasks[idx].OwnerAgentID
@@ -422,6 +410,7 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 			board.Tasks[idx].ClaimedUTC = nowUTC
 		}
 		board.Tasks[idx].LeaseUntilUTC = leaseUntil
+		board.Tasks[idx].FenceEpoch++
 		claimedCopy := board.Tasks[idx]
 		res.Task = &claimedCopy
 		dirty = true
@@ -443,17 +432,67 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 				XPDelta:          xpTaskClaimed,
 			}
 		}
+	case "heartbeat", "update":
+		idx := findTaskIndex(board.Tasks, in.TaskID)
+		if idx < 0 {
+			rollback()
+			s.boardMu.Unlock()
+			return BoardResult{}, ErrTaskNotFound
+		}
+		t := &board.Tasks[idx]
+		if fErr := checkFenceEpoch(*t, in.FenceEpoch); fErr != nil {
+			rollback()
+			s.boardMu.Unlock()
+			return BoardResult{}, fErr
+		}
+		if action == "heartbeat" && t.Column != "in_progress" {
+			rollback()
+			s.boardMu.Unlock()
+			return BoardResult{}, fmt.Errorf("%w: task %s is not actively claimed", ErrStaleFenceEpoch, t.ID)
+		}
+		if ownErr := checkActiveLeaseOwnership(board.Tasks, *t, agentID, role, now); ownErr != nil {
+			rollback()
+			s.boardMu.Unlock()
+			return BoardResult{}, ownErr
+		}
+		leaseTTL, leaseErr := resolveLeaseTTL(in.LeaseMinutes)
+		if leaseErr != nil {
+			rollback()
+			s.boardMu.Unlock()
+			return BoardResult{}, leaseErr
+		}
+		t.LeaseUntilUTC = now.Add(leaseTTL).Format(time.RFC3339)
+		if desc := sanitizeBoardText(in.Description, maxBoardBodyBytes); desc != "" {
+			t.Description = desc
+		}
+		if in.TokensUsed > 0 {
+			t.TokensUsed = addClampedInt(t.TokensUsed, in.TokensUsed)
+		}
+		if cost := clampPositive(in.CostUSD); cost > 0 {
+			t.CostUSD = roundMetric(t.CostUSD + cost)
+		}
+		if dur := clampPositive(in.DurationSec); dur > 0 {
+			t.DurationSec = roundMetric(t.DurationSec + dur)
+		}
+		cp := *t
+		res.Task = &cp
+		dirty = true
 	case "complete":
 		idx := findTaskIndex(board.Tasks, in.TaskID)
 		if idx < 0 {
 			rollback()
-			s.mu.Unlock()
+			s.boardMu.Unlock()
 			return BoardResult{}, ErrTaskNotFound
 		}
 		t := &board.Tasks[idx]
+		if fErr := checkFenceEpoch(*t, in.FenceEpoch); fErr != nil {
+			rollback()
+			s.boardMu.Unlock()
+			return BoardResult{}, fErr
+		}
 		if ownErr := checkActiveLeaseOwnership(board.Tasks, *t, agentID, role, now); ownErr != nil {
 			rollback()
-			s.mu.Unlock()
+			s.boardMu.Unlock()
 			return BoardResult{}, ownErr
 		}
 		prevOwner := t.OwnerAgentID
@@ -539,13 +578,18 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		idx := findTaskIndex(board.Tasks, in.TaskID)
 		if idx < 0 {
 			rollback()
-			s.mu.Unlock()
+			s.boardMu.Unlock()
 			return BoardResult{}, ErrTaskNotFound
 		}
 		t := &board.Tasks[idx]
+		if fErr := checkFenceEpoch(*t, in.FenceEpoch); fErr != nil {
+			rollback()
+			s.boardMu.Unlock()
+			return BoardResult{}, fErr
+		}
 		if ownErr := checkActiveLeaseOwnership(board.Tasks, *t, agentID, role, now); ownErr != nil {
 			rollback()
-			s.mu.Unlock()
+			s.boardMu.Unlock()
 			return BoardResult{}, ownErr
 		}
 		prevOwner := t.OwnerAgentID
@@ -555,6 +599,7 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		t.LeaseUntilUTC = ""
 		t.Blocked = false
 		t.BlockedReason = ""
+		t.FenceEpoch++
 		cp := *t
 		res.Task = &cp
 		dirty = true
@@ -576,13 +621,18 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		idx := findTaskIndex(board.Tasks, in.TaskID)
 		if idx < 0 {
 			rollback()
-			s.mu.Unlock()
+			s.boardMu.Unlock()
 			return BoardResult{}, ErrTaskNotFound
 		}
 		t := &board.Tasks[idx]
+		if fErr := checkFenceEpoch(*t, in.FenceEpoch); fErr != nil {
+			rollback()
+			s.boardMu.Unlock()
+			return BoardResult{}, fErr
+		}
 		if ownErr := checkActiveLeaseOwnership(board.Tasks, *t, agentID, role, now); ownErr != nil {
 			rollback()
-			s.mu.Unlock()
+			s.boardMu.Unlock()
 			return BoardResult{}, ownErr
 		}
 		reason := sanitizeBoardText(in.BlockedReason, maxBoardBodyBytes)
@@ -628,7 +678,7 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		body := sanitizeBoardText(in.Message, maxBoardBodyBytes)
 		if body == "" {
 			rollback()
-			s.mu.Unlock()
+			s.boardMu.Unlock()
 			return BoardResult{}, errors.New("message is required for post or handoff action")
 		}
 		from := fallbackAgentName(agentID, "swarm-agent")
@@ -644,19 +694,24 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 			leaseTTL, leaseErr := resolveLeaseTTL(in.LeaseMinutes)
 			if leaseErr != nil {
 				rollback()
-				s.mu.Unlock()
+				s.boardMu.Unlock()
 				return BoardResult{}, leaseErr
 			}
 			idx := findTaskIndex(board.Tasks, taskID)
 			if idx < 0 {
 				rollback()
-				s.mu.Unlock()
+				s.boardMu.Unlock()
 				return BoardResult{}, ErrTaskNotFound
 			}
 			t := &board.Tasks[idx]
+			if fErr := checkFenceEpoch(*t, in.FenceEpoch); fErr != nil {
+				rollback()
+				s.boardMu.Unlock()
+				return BoardResult{}, fErr
+			}
 			if ownErr := checkActiveLeaseOwnership(board.Tasks, *t, agentID, role, now); ownErr != nil {
 				rollback()
-				s.mu.Unlock()
+				s.boardMu.Unlock()
 				return BoardResult{}, ownErr
 			}
 			prevOwner := t.OwnerAgentID
@@ -667,6 +722,7 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 			t.BlockedReason = ""
 			t.ClaimedUTC = nowUTC
 			t.LeaseUntilUTC = now.Add(leaseTTL).Format(time.RFC3339)
+			t.FenceEpoch++
 			cp := *t
 			res.Task = &cp
 			handedTask = true
@@ -719,35 +775,16 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		activity = &fromAct
 	default:
 		rollback()
-		s.mu.Unlock()
-		return BoardResult{}, fmt.Errorf("unsupported swarm board action %q (use status, sync, add, claim, complete, release, block, post, or handoff)", action)
+		s.boardMu.Unlock()
+		return BoardResult{}, fmt.Errorf("unsupported swarm board action %q (use status, sync, add, claim, heartbeat, update, complete, release, block, post, or handoff)", action)
 	}
 
 	if dirty {
 		board.UpdatedUTC = nowUTC
 		recomputeBoardStats(board)
-		if err := s.persistBoardLocked(board); err != nil {
-			rollback()
-			s.mu.Unlock()
-			return BoardResult{}, err
-		}
+		walSeq, walSnap = s.prepareBoardCommitLocked(slug, board)
 	} else if !existedBefore {
 		rollback()
-	}
-
-	// Best-effort resolve linked CHAIN-*/LEAD-* in ProjectMemory under the already-held lock.
-	if linkedToResolve != "" {
-		if pm, pmErr := s.loadExistingLocked(in.TargetURL, in.Project); pmErr == nil && pm != nil {
-			backupPM := cloneProjectMemory(pm)
-			if resolveItem(pm, linkedToResolve, linkedResStatus) {
-				pm.UpdatedUTC = nowUTC
-				recomputeStats(pm)
-				if err := s.persistLocked(pm); err != nil {
-					*pm = backupPM
-					s.lastPersistErr = err
-				}
-			}
-		}
 	}
 
 	if cands := claimableTasksSorted(board.Tasks, role, now); len(cands) > 0 {
@@ -755,7 +792,31 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		res.NextRecommendedTask = &cp
 	}
 	res.Board = cloneSwarmBoard(board)
-	s.mu.Unlock()
+	s.boardMu.Unlock()
+
+	if dirty && s.baseDir != "" {
+		if err := s.commitBoardWAL(slug, walSeq, action, walSnap, rollback); err != nil {
+			return BoardResult{}, err
+		}
+	}
+
+	// Best-effort resolve linked CHAIN-*/LEAD-* in ProjectMemory under s.mu (strictly outside s.boardMu).
+	if linkedToResolve != "" {
+		s.mu.Lock()
+		if pm, pmErr := s.loadExistingLocked(in.TargetURL, in.Project); pmErr == nil && pm != nil {
+			backupPM := cloneProjectMemory(pm)
+			if resolveItem(pm, linkedToResolve, linkedResStatus) {
+				pm.UpdatedUTC = nowUTC
+				s.syncProjectHypergraphLocked(pm, nowUTC)
+				recomputeStats(pm)
+				if err := s.persistLocked(pm); err != nil {
+					*pm = backupPM
+					s.lastPersistErr = err
+				}
+			}
+		}
+		s.mu.Unlock()
+	}
 
 	if activity != nil {
 		if err := s.RecordAgentActivity(*activity); err != nil {

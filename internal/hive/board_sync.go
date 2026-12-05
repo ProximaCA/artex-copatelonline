@@ -14,6 +14,49 @@ import (
 	"time"
 )
 
+// SwarmBoardStatus returns a strictly read-only snapshot of a project's 3-column Kanban board without creating directories or modifying disk.
+func (s *Store) SwarmBoardStatus(targetURL, explicitProject string) (SwarmBoard, error) {
+	if s == nil {
+		return SwarmBoard{}, errors.New("hive store is not configured")
+	}
+	slug := SlugifyTarget(targetURL, explicitProject)
+	s.boardMu.Lock()
+	defer s.boardMu.Unlock()
+
+	board, err := s.loadBoardReadOnlyLocked(slug)
+	if err != nil {
+		return SwarmBoard{}, err
+	}
+	if board == nil {
+		return emptySwarmBoard(slug, sanitizeBoardTargetURL(targetURL)), nil
+	}
+	cp := cloneSwarmBoard(board)
+	recomputeBoardStats(&cp)
+	return cp, nil
+}
+
+// BoardBriefSnapshot returns compact read-only Kanban stats and up to limit unclaimed task labels for ProjectBrief onboarding.
+func (s *Store) BoardBriefSnapshot(targetURL, explicitProject string, limit int) (*BoardStats, []string) {
+	if s == nil || limit <= 0 {
+		return nil, nil
+	}
+	board, err := s.SwarmBoardStatus(targetURL, explicitProject)
+	if err != nil || (len(board.Tasks) == 0 && len(board.Messages) == 0) {
+		return nil, nil
+	}
+	now := time.Now().UTC()
+	stats := board.Stats
+	candidates := claimableTasksSorted(board.Tasks, "", now)
+	out := make([]string, 0, min(limit, len(candidates)))
+	for _, t := range candidates {
+		if len(out) >= limit {
+			break
+		}
+		out = append(out, fmt.Sprintf("%s [%s/%s]: %s", t.ID, t.Priority, t.Role, t.Title))
+	}
+	return &stats, out
+}
+
 func (s *Store) loadBoardReadOnlyLocked(slug string) (*SwarmBoard, error) {
 	if s.boards == nil {
 		s.boards = make(map[string]*SwarmBoard)
@@ -25,21 +68,91 @@ func (s *Store) loadBoardReadOnlyLocked(slug string) (*SwarmBoard, error) {
 		return nil, nil
 	}
 	path := filepath.Join(s.baseDir, slug, "board.json")
+	var base *SwarmBoard
 	raw, err := os.ReadFile(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, safeStorageErr(ErrBoardStorage, "read", slug+"/board.json", err)
 	}
-	var loaded SwarmBoard
-	if err := json.Unmarshal(raw, &loaded); err != nil {
-		return nil, safeStorageErr(ErrBoardStorage, "corrupt", slug+"/board.json", err)
+	if err == nil {
+		var loaded SwarmBoard
+		if uErr := json.Unmarshal(raw, &loaded); uErr != nil {
+			return nil, safeStorageErr(ErrBoardStorage, "corrupt", slug+"/board.json", uErr)
+		}
+		base = &loaded
 	}
-	loaded = sanitizeLoadedBoard(loaded, slug)
-	recomputeBoardStats(&loaded)
-	s.cacheBoardLocked(slug, &loaded)
-	return &loaded, nil
+	recovered, maxSeq, replayed, walErr := replayBoardWALReadOnly(s.baseDir, slug, base)
+	if walErr != nil {
+		return nil, walErr
+	}
+	if recovered == nil {
+		return nil, nil
+	}
+	sanitized := sanitizeLoadedBoard(*recovered, slug)
+	recomputeBoardStats(&sanitized)
+	s.cacheBoardLocked(slug, &sanitized)
+	if replayed && maxSeq > 0 {
+		if s.boardSeqs == nil {
+			s.boardSeqs = make(map[string]uint64)
+		}
+		if maxSeq > s.boardSeqs[slug] {
+			s.boardSeqs[slug] = maxSeq
+		}
+	}
+	return &sanitized, nil
+}
+
+func (s *Store) loadBoardSnapshotReadOnly(slug string) (*SwarmBoard, error) {
+	s.boardMu.Lock()
+	defer s.boardMu.Unlock()
+	b, err := s.loadBoardReadOnlyLocked(slug)
+	if err != nil || b == nil {
+		return nil, err
+	}
+	cp := cloneSwarmBoard(b)
+	recomputeBoardStats(&cp)
+	return &cp, nil
+}
+
+func (s *Store) boardSlugsReadOnly() []string {
+	s.boardMu.Lock()
+	defer s.boardMu.Unlock()
+	out := make([]string, 0, len(s.boards))
+	for slug := range s.boards {
+		out = append(out, slug)
+	}
+	return out
+}
+
+func (s *Store) prepareBoardCommitLocked(slug string, board *SwarmBoard) (uint64, SwarmBoard) {
+	if s.boardSeqs == nil {
+		s.boardSeqs = make(map[string]uint64)
+	}
+	s.boardSeqs[slug]++
+	return s.boardSeqs[slug], cloneSwarmBoard(board)
+}
+
+func (s *Store) commitBoardWAL(slug string, seq uint64, op string, snap SwarmBoard, rollback func()) error {
+	if s.boardWAL == nil {
+		s.boardMu.Lock()
+		err := s.persistBoardLocked(&snap)
+		if err != nil && s.boardSeqs[slug] == seq && rollback != nil {
+			rollback()
+		}
+		s.boardMu.Unlock()
+		return err
+	}
+	if err := s.boardWAL.commit(slug, seq, op, snap); err != nil {
+		s.boardMu.Lock()
+		if s.boardSeqs[slug] == seq && rollback != nil {
+			rollback()
+		}
+		s.boardMu.Unlock()
+		s.mu.Lock()
+		s.lastPersistErr = err
+		s.mu.Unlock()
+		return err
+	}
+	return nil
 }
 
 func (s *Store) beginBoardTxLocked(slug, targetURL string) (*SwarmBoard, bool, func(), error) {
@@ -480,6 +593,16 @@ func sanitizeLoadedBoard(b SwarmBoard, slug string) SwarmBoard {
 	b.Tasks = tasks
 	b.Messages = msgs
 	return b
+}
+
+func checkFenceEpoch(t SwarmTask, provided uint64) error {
+	if provided == 0 {
+		return nil
+	}
+	if t.FenceEpoch == 0 || provided != t.FenceEpoch {
+		return fmt.Errorf("%w: task %s expects epoch %d, got %d", ErrStaleFenceEpoch, t.ID, t.FenceEpoch, provided)
+	}
+	return nil
 }
 
 func checkActiveLeaseOwnership(tasks []SwarmTask, t SwarmTask, agentID, role string, now time.Time) error {

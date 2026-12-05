@@ -1841,3 +1841,91 @@ func TestLessonIdentifiersAndDiskBoundaryScrubbing(t *testing.T) {
 		}
 	}
 }
+
+func TestProjectGraphReadOnlyPersistenceAndChainProjection(t *testing.T) {
+	baseDir := t.TempDir()
+	store, err := NewStore(baseDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	// Strictly read-only: missing & traversal slugs fail closed with 0 dirs created.
+	if _, _, err := store.ProjectGraph("ghost-project"); !errors.Is(err, ErrProjectNotFound) {
+		t.Fatalf("expected ErrProjectNotFound on ghost ProjectGraph, got %v", err)
+	}
+	for _, bad := range []string{"", "_global", "../escape", "a/b"} {
+		if _, _, err := store.ProjectGraph(bad); !errors.Is(err, ErrInvalidProjectSlug) {
+			t.Fatalf("ProjectGraph(%q) expected ErrInvalidProjectSlug, got %v", bad, err)
+		}
+	}
+	if entries, _ := os.ReadDir(baseDir); len(entries) != 0 {
+		t.Fatalf("expected 0 dirs after read-only ProjectGraph, got %d", len(entries))
+	}
+
+	target := "https://graph.example.com"
+	_, _ = store.Record(RecordInput{TargetURL: target, Endpoint: "/api/v1/ledger/config", Severity: "low", Category: "config_exposure", Summary: "config leak", Verified: true})
+	_, _ = store.Record(RecordInput{TargetURL: target, Endpoint: "/api/v1/ledger/4096", Severity: "medium", Category: "idor_read", Summary: "idor read", Verified: true})
+	r3, err := store.Record(RecordInput{TargetURL: target, Endpoint: "/api/v1/ledger/wire", Severity: "medium", Category: "state_mutation", Summary: "wire mutation", Verified: true})
+	if err != nil {
+		t.Fatalf("Record 3rd: %v", err)
+	}
+	slug := r3.ProjectSlug
+	graphPath := filepath.Join(baseDir, slug, "graph.json")
+	if info, err := os.Stat(graphPath); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 graph.json persisted, err=%v info=%v", err, info)
+	}
+	// Reload from fresh Store purely from graph.json without side effects.
+	reloaded, _ := NewStore(baseDir)
+	snap, sum, err := reloaded.ProjectGraph(slug)
+	if err != nil || len(snap.Nodes) < 4 || len(snap.Edges) < 1 || len(sum.TopChains) == 0 {
+		t.Fatalf("reloaded ProjectGraph mismatch: err=%v nodes=%d edges=%d sum=%+v", err, len(snap.Nodes), len(snap.Edges), sum)
+	}
+	if entries, _ := os.ReadDir(baseDir); len(entries) != 1 {
+		t.Fatalf("expected strictly 1 project dir, got %d", len(entries))
+	}
+	// Corrupt graph.json fails closed without host path leakage.
+	_ = os.WriteFile(graphPath, []byte("{corrupt"), 0o600)
+	reloaded2, _ := NewStore(baseDir)
+	if _, _, err := reloaded2.ProjectGraph(slug); err == nil || strings.Contains(err.Error(), baseDir) {
+		t.Fatalf("expected safe error on corrupt graph.json, got %v", err)
+	}
+}
+
+func TestSwarmTaskFenceEpochSplitBrainGuard(t *testing.T) {
+	store, _ := NewStore(t.TempDir())
+	added, err := store.SwarmBoardOp(BoardInput{Project: "fence-proj", Action: "add", Title: "Audit auth token"})
+	if err != nil {
+		t.Fatalf("add: %v", err)
+	}
+	tid := added.Task.ID
+	c1, err := store.SwarmBoardOp(BoardInput{Project: "fence-proj", Action: "claim", TaskID: tid, AgentID: "worker-a"})
+	if err != nil || c1.Task.FenceEpoch != 1 {
+		t.Fatalf("claim1 expected epoch 1, err=%v task=%+v", err, c1.Task)
+	}
+	if _, err := store.SwarmBoardOp(BoardInput{Project: "fence-proj", Action: "heartbeat", TaskID: tid, AgentID: "worker-a", FenceEpoch: 1, TokensUsed: 50}); err != nil {
+		t.Fatalf("valid heartbeat epoch 1 failed: %v", err)
+	}
+	// Simulate lease expiry & reclaim by worker-b -> monotonic FenceEpoch == 2.
+	slug := c1.ProjectSlug
+	store.boardMu.Lock()
+	store.boards[slug].Tasks[0].LeaseUntilUTC = time.Now().UTC().Add(-2 * time.Minute).Format(time.RFC3339)
+	store.boardMu.Unlock()
+	c2, err := store.SwarmBoardOp(BoardInput{Project: "fence-proj", Action: "claim", TaskID: tid, AgentID: "worker-b"})
+	if err != nil || c2.Task.FenceEpoch != 2 {
+		t.Fatalf("reclaim expected epoch 2, err=%v task=%+v", err, c2.Task)
+	}
+	// Stale worker-a with epoch 1 fails closed on every mutating action.
+	for _, act := range []string{"heartbeat", "update", "release", "block", "complete", "handoff"} {
+		in := BoardInput{Project: "fence-proj", Action: act, TaskID: tid, AgentID: "worker-a", ToAgent: "worker-c", Message: "stale", FenceEpoch: 1}
+		if _, err := store.SwarmBoardOp(in); !errors.Is(err, ErrStaleFenceEpoch) {
+			t.Fatalf("stale %s with epoch 1 expected ErrStaleFenceEpoch, got %v", act, err)
+		}
+	}
+	// Valid handoff with epoch 2 bumps epoch to 3, and backward-compatible v2.9 complete (epoch 0) still succeeds.
+	ho, err := store.SwarmBoardOp(BoardInput{Project: "fence-proj", Action: "handoff", TaskID: tid, AgentID: "worker-b", ToAgent: "worker-c", Message: "pass baton", FenceEpoch: 2})
+	if err != nil || ho.Task.FenceEpoch != 3 {
+		t.Fatalf("handoff expected epoch 3, err=%v task=%+v", err, ho.Task)
+	}
+	if _, err := store.SwarmBoardOp(BoardInput{Project: "fence-proj", Action: "complete", TaskID: tid, AgentID: "worker-c"}); err != nil {
+		t.Fatalf("v2.9 backward-compatible complete (epoch 0) failed: %v", err)
+	}
+}

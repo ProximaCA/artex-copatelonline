@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"math"
 	"testing"
+
+	"github.com/ProximaCA/artex-copatelonline/internal/bandit"
 )
 
 func TestComputeThreeRegimesAndBidirectionalTokens(t *testing.T) {
@@ -131,5 +133,64 @@ func TestComputeThreeRegimesAndBidirectionalTokens(t *testing.T) {
 	rebalanced := RebalanceWaveBudget(abDefault, 10.0, 2)
 	if rebalanced.Wave2ReserveUSD <= abDefault.Wave2ReserveUSD || math.Abs((rebalanced.Wave1CapUSD+rebalanced.Wave2ReserveUSD)-abDefault.TotalBudgetUSD) > 0.01 {
 		t.Fatalf("expected RebalanceWaveBudget to sweep unused W1 into W2 while preserving TotalBudgetUSD, got %+v", rebalanced)
+	}
+}
+
+func TestComputeBanditPolicyAndSnapshotAdaptation(t *testing.T) {
+	// Default request without PolicyMode or BanditSnapshot keeps exact v1.0 output.
+	legacy := Compute(PlanRequest{
+		TargetURL:    "https://api.example.com",
+		Layers:       []string{LayerWeb, LayerBackend, LayerInfra},
+		EnableChains: true,
+		EarlyStopEV:  true,
+		BudgetMode:   "usd",
+		BudgetUSD:    12.0,
+	}, nil)
+	if legacy.PolicyMode != "" || legacy.ShadowPrice != 0 || len(legacy.TopArms) != 0 {
+		t.Fatalf("expected v1.0 legacy plan to leave bandit fields omitted, got %+v", legacy)
+	}
+
+	// UnmarshalJSON accepts allocation_mode alias cleanly.
+	var decoded PlanRequest
+	if err := json.Unmarshal([]byte(`{"target":"https://api.example.com","budget":25,"allocation_mode":"ucb_ev"}`), &decoded); err != nil {
+		t.Fatalf("UnmarshalJSON allocation_mode failed: %v", err)
+	}
+	if decoded.PolicyMode != bandit.PolicyUCBEV {
+		t.Fatalf("expected PolicyMode=ucb_ev from allocation_mode alias, got %q", decoded.PolicyMode)
+	}
+
+	// Train a bandit snapshot where L2_BACKEND dominates L1_WEB and verify ActiveLayers reordering & Wave shift.
+	eng := bandit.NewEngine(bandit.Config{
+		Mode:           bandit.PolicyUCBEV,
+		Seed:           42,
+		TotalBudgetUSD: 50.0,
+		ActiveLayers:   []string{LayerWeb, LayerBackend},
+	})
+	l2Arm := bandit.ArmKey{Layer: LayerBackend, Method: bandit.MethodLogicChain, AssetTier: bandit.TierCritical}
+	l1Arm := bandit.ArmKey{Layer: LayerWeb, Method: bandit.MethodKnownSig, AssetTier: bandit.TierLow}
+	for range 25 {
+		eng.Observe(l2Arm, true, 0.35, 40.0, 40)
+		eng.Observe(l1Arm, false, 0.25, 39.0, 39)
+	}
+	snap := eng.ExportSnapshot()
+
+	adapted := Compute(PlanRequest{
+		TargetURL:      "https://api.example.com",
+		Layers:         []string{LayerWeb, LayerBackend},
+		EnableChains:   true,
+		EarlyStopEV:    true,
+		BudgetMode:     "usd",
+		BudgetUSD:      50.0,
+		PolicyMode:     bandit.PolicyUCBEV,
+		BanditSnapshot: &snap,
+	}, nil)
+	if adapted.PolicyMode != bandit.PolicyUCBEV || adapted.ShadowPrice <= 0 || len(adapted.TopArms) == 0 {
+		t.Fatalf("expected populated bandit plan telemetry, got %+v", adapted)
+	}
+	if len(adapted.ActiveLayers) != 2 || adapted.ActiveLayers[0] != LayerBackend {
+		t.Fatalf("expected L2_BACKEND ranked first under skewed snapshot, got %v", adapted.ActiveLayers)
+	}
+	if math.Abs((adapted.Wave1CapUSD+adapted.Wave2ReserveUSD)-adapted.TotalBudgetUSD) > 0.01 {
+		t.Fatalf("expected adapted Wave1+Wave2 caps to sum to TotalBudgetUSD, got %+v", adapted)
 	}
 }

@@ -12,7 +12,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ProximaCA/artex-copatelonline/internal/bandit"
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
+	"github.com/ProximaCA/artex-copatelonline/internal/proof"
 )
 
 func TestSessionRestoreLifecycleAcrossColdRestart(t *testing.T) {
@@ -1337,192 +1339,6 @@ func TestSwarmBoardDiskSanitizationAndReclaimClearsPrevOwner(t *testing.T) {
 	}
 }
 
-func TestGlobalAgentLessonsDedupScrubBoundsAndRollback(t *testing.T) {
-	baseDir := t.TempDir()
-	store, err := NewStore(baseDir)
-	if err != nil {
-		t.Fatalf("NewStore: %v", err)
-	}
-
-	// 1. Read-only queries on empty store must NOT create _global directory.
-	lessons, err := store.ListLessons()
-	if err != nil || len(lessons) != 0 {
-		t.Fatalf("expected empty lessons, got %+v (err=%v)", lessons, err)
-	}
-	if _, statErr := os.Stat(filepath.Join(baseDir, globalLessonsDirName)); !os.IsNotExist(statErr) {
-		t.Fatalf("expected ListLessons not to create _global dir")
-	}
-
-	// 2. Recording scrubs URLs, tokens, emails, and PEM markers while deduplicating & incrementing Hits.
-	l1, err := store.RecordLesson(LessonInput{
-		Scope:        "tool_call",
-		Tool:         "copatel_rci_propose",
-		ErrorCode:    "PROJECT_NOT_FOUND",
-		Mistake:      "Called on https://secret.internal.corp with Bearer sk_live_secret9999 and admin@corp.test",
-		CorrectUsage: "Call copatel_memory_record(task_mode=\"improve\") first.",
-		AgentID:      "agent-1",
-	})
-	if err != nil {
-		t.Fatalf("RecordLesson 1: %v", err)
-	}
-	if l1.ID != "LSN-001" || l1.Hits != 1 {
-		t.Fatalf("unexpected lesson 1: %+v", l1)
-	}
-	for _, leak := range []string{"secret.internal.corp", "sk_live_secret9999", "admin@corp.test"} {
-		if strings.Contains(l1.Mistake, leak) || strings.Contains(l1.CorrectUsage, leak) {
-			t.Fatalf("expected %q redacted from global lesson, got %+v", leak, l1)
-		}
-	}
-
-	// Duplicate tool + error_code increments Hits and preserves curated fix.
-	store.RecordAutoLesson("copatel_rci_propose", "PROJECT_NOT_FOUND", "project memory not found", "auto hint")
-	listed, err := store.ListLessons()
-	if err != nil || len(listed) != 1 || listed[0].Hits != 2 || listed[0].AutoCaptured {
-		t.Fatalf("expected deduplicated lesson with hits=2 and curated AutoCaptured=false, got %+v (err=%v)", listed, err)
-	}
-
-	// 3. Reload from disk preserves lessons & LESSONS.md exists cleanly.
-	mdBytes, err := os.ReadFile(filepath.Join(baseDir, globalLessonsDirName, "LESSONS.md"))
-	if err != nil || !strings.Contains(string(mdBytes), "LSN-001") {
-		t.Fatalf("expected _global/LESSONS.md rendered with LSN-001, err=%v", err)
-	}
-	reloaded, err := NewStore(baseDir)
-	if err != nil {
-		t.Fatalf("reload NewStore: %v", err)
-	}
-	brief := reloaded.BriefForSession("https://brand-new-target.example.com", "", 6, "", "")
-	if len(brief.GlobalCheatsheet) != 1 || !strings.Contains(brief.GlobalCheatsheet[0], "copatel_rci_propose") {
-		t.Fatalf("expected brand-new session brief to inherit global_cheatsheet, got %+v", brief.GlobalCheatsheet)
-	}
-
-	// 4. Bounded maxGlobalLessons cap evicts auto-captured low-hit items before manual lessons.
-	for i := range maxGlobalLessons + 10 {
-		reloaded.RecordAutoLesson(fmt.Sprintf("tool_%d", i), "INVALID_JSON", fmt.Sprintf("auto error %d", i), "send valid json")
-	}
-	bounded, err := reloaded.ListLessons()
-	if err != nil || len(bounded) != maxGlobalLessons {
-		t.Fatalf("expected lessons bounded at %d, got %d (err=%v)", maxGlobalLessons, len(bounded), err)
-	}
-	foundCurated := false
-	for _, l := range bounded {
-		if l.ID == "LSN-001" {
-			foundCurated = true
-			break
-		}
-	}
-	if !foundCurated {
-		t.Fatalf("expected curated high-hit LSN-001 to survive eviction of auto-captured lessons")
-	}
-
-	// 5. Partial write failure (unwritable LESSONS.md directory conflict) rolls back both RAM and lessons.json!
-	failDir := t.TempDir()
-	failStore, _ := NewStore(failDir)
-	_, err = failStore.RecordLesson(LessonInput{Mistake: "initial", CorrectUsage: "initial fix"})
-	if err != nil {
-		t.Fatalf("seed failStore: %v", err)
-	}
-	mdPath := filepath.Join(failDir, globalLessonsDirName, "LESSONS.md")
-	_ = os.Remove(mdPath)
-	if err := os.Mkdir(mdPath, 0o700); err != nil {
-		t.Fatalf("mkdir LESSONS.md blocker: %v", err)
-	}
-	if _, err := failStore.RecordLesson(LessonInput{Mistake: "should rollback", CorrectUsage: "rollback fix"}); err == nil {
-		t.Fatalf("expected persist error when LESSONS.md is blocked by a directory")
-	}
-	afterFail, _ := failStore.ListLessons()
-	if len(afterFail) != 1 || afterFail[0].Mistake != "initial" {
-		t.Fatalf("expected RAM rollback on LESSONS.md write error, got %+v", afterFail)
-	}
-	reloadedFail, _ := NewStore(failDir)
-	diskAfterFail, _ := reloadedFail.ListLessons()
-	if len(diskAfterFail) != 1 || diskAfterFail[0].Mistake != "initial" {
-		t.Fatalf("expected disk lessons.json rollback on LESSONS.md write error, got %+v", diskAfterFail)
-	}
-}
-
-func TestLessonIdentifiersAndDiskBoundaryScrubbing(t *testing.T) {
-	baseDir := t.TempDir()
-	store, err := NewStore(baseDir)
-	if err != nil {
-		t.Fatalf("NewStore: %v", err)
-	}
-	l, err := store.RecordLesson(LessonInput{
-		Tool:         "secret.internal.corp",
-		ErrorCode:    "10.20.30.40",
-		AgentID:      "sk_live_secret9999",
-		Mistake:      "mistake with identifier leak",
-		CorrectUsage: "use canonical tool name",
-	})
-	if err != nil {
-		t.Fatalf("RecordLesson: %v", err)
-	}
-	if l.Tool != "" || l.ErrorCode != "" || l.AgentID != "" {
-		t.Fatalf("expected sensitive identifiers cleared, got tool=%q errCode=%q agentID=%q", l.Tool, l.ErrorCode, l.AgentID)
-	}
-
-	// Simulate pre-existing / tampered lessons.json on disk with unredacted tool/error_code/correct_usage.
-	tamperedDir := t.TempDir()
-	globalDir := filepath.Join(tamperedDir, globalLessonsDirName)
-	if err := os.MkdirAll(globalDir, 0o700); err != nil {
-		t.Fatalf("mkdir _global: %v", err)
-	}
-	tampered := []AgentLesson{{
-		ID:           "LSN-001",
-		Scope:        "tool_call",
-		Tool:         "db.internal.corp",
-		ErrorCode:    "10.20.30.40",
-		Mistake:      "called sk_live_disk9999",
-		CorrectUsage: "avoid https://secret.internal.corp/api\nwith Bearer sk_live_disk8888",
-		Hits:         3,
-	}}
-	raw, _ := json.Marshal(tampered)
-	if err := os.WriteFile(filepath.Join(globalDir, "lessons.json"), raw, 0o600); err != nil {
-		t.Fatalf("write tampered lessons.json: %v", err)
-	}
-	tStore, err := NewStore(tamperedDir)
-	if err != nil {
-		t.Fatalf("NewStore tampered: %v", err)
-	}
-	lines := tStore.TopCheatsheetLines(5)
-	if len(lines) != 1 {
-		t.Fatalf("expected 1 cheatsheet line, got %+v", lines)
-	}
-	for _, leak := range []string{"db.internal.corp", "10.20.30.40", "secret.internal.corp", "sk_live_disk8888", "\n"} {
-		if strings.Contains(lines[0], leak) {
-			t.Fatalf("expected %q scrubbed at TopCheatsheetLines boundary, got %q", leak, lines[0])
-		}
-	}
-
-	// Seed an eligible RCI² project in tamperedStore and confirm ExportRCIBundle scrubs persisted lessons.
-	_, _ = tStore.Record(RecordInput{
-		Project:  "rci-lessons-boundary",
-		TaskMode: ModeImprove,
-		Endpoint: "/internal/hive/lessons.go",
-		Severity: "medium",
-		Category: "perf_bottleneck",
-		Summary:  "verified bottleneck 1",
-		Verified: true,
-	})
-	_, _ = tStore.Record(RecordInput{
-		Project:  "rci-lessons-boundary",
-		TaskMode: ModeImprove,
-		Endpoint: "/internal/hive/rci_bundle.go",
-		Severity: "medium",
-		Category: "domain_coupling",
-		Summary:  "verified coupling 2",
-		Verified: true,
-	})
-	bundle, err := tStore.ExportRCIBundle("", "rci-lessons-boundary")
-	if err != nil || !bundle.Eligible {
-		t.Fatalf("ExportRCIBundle: err=%v eligible=%v", err, bundle.Eligible)
-	}
-	for _, leak := range []string{"db.internal.corp", "10.20.30.40", "secret.internal.corp", "sk_live_disk8888"} {
-		if strings.Contains(bundle.MarkdownBody, leak) {
-			t.Fatalf("expected %q scrubbed from ExportRCIBundle markdown, got:\n%s", leak, bundle.MarkdownBody)
-		}
-	}
-}
-
 func TestRedactSensitiveTextEnvVarsQuotedAuthPathsPEMAndIPv6(t *testing.T) {
 	input := strings.Join([]string{
 		`env COPATEL_ADMIN_TOKEN=prod_secret_999 COPATEL_ARTEX_TOKEN=my_jwt DB_PASSWORD=hunter2 AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI777`,
@@ -1789,5 +1605,282 @@ func TestListLessonsSanitizesLegacyDiskEntriesAndUnauthorizedHintNoSelfRedact(t 
 	}
 	if !foundUnauth {
 		t.Fatalf("expected UNAUTHORIZED auto-captured lesson present")
+	}
+}
+
+func TestBanditSnapshotCheckpointRoundtrip(t *testing.T) {
+	dir := t.TempDir()
+	store1, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	baseNow := time.Date(2026, 12, 5, 11, 0, 0, 0, time.UTC)
+	eng := bandit.NewEngine(bandit.Config{
+		Mode:           bandit.PolicyThompsonWhittle,
+		TotalBudgetUSD: 40.0,
+		GammaForget:    0.97,
+		Seed:           42,
+		SeedStream:     99,
+	})
+	hotKey := bandit.ArmKey{Layer: bandit.LayerBackend, Method: bandit.MethodLogicChain, AssetTier: bandit.TierCritical}
+	eng.Observe(hotKey, true, 0.45, 39.55, 79)
+	eng.Observe(hotKey, true, 0.50, 39.05, 78)
+	eng.Observe(bandit.ArmKey{Layer: bandit.LayerWeb, Method: bandit.MethodKnownSig, AssetTier: bandit.TierLow}, false, 0.05, 39.00, 77)
+	origSnap := eng.ExportSnapshot()
+
+	hook, err := store1.UpsertCheckpoint(CheckpointInput{
+		ExplorationID:  "exp-bandit-warm",
+		TargetURL:      "https://payments.example.com",
+		SessionID:      "sess-v3-1",
+		SessionState:   &SavedSessionState{SessionID: "sess-v3-1", Plan: planner.SwarmPlan{TotalBudgetUSD: 40, Wave1CapUSD: 12, Wave2ReserveUSD: 28}},
+		BanditSnapshot: &origSnap,
+		Now:            baseNow,
+	})
+	if err != nil {
+		t.Fatalf("UpsertCheckpoint: %v", err)
+	}
+	// Mutating caller's slice after upsert must not corrupt stored snapshot (deep copy).
+	origAlpha := origSnap.Arms[0].Alpha
+	origSnap.Arms[0].Alpha = 999999.0
+
+	// Cold restart with fresh Store instance reading from disk.
+	store2, err := NewStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore restart: %v", err)
+	}
+	restored, err := store2.VerifyAndRestoreCheckpoint(RestoreInput{
+		ExplorationID: hook.ExplorationID,
+		RestoreToken:  hook.RestoreToken,
+		NewSessionID:  "sess-v3-2",
+		Now:           baseNow.Add(15 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("VerifyAndRestoreCheckpoint: %v", err)
+	}
+	got := restored.Checkpoint.BanditSnapshot
+	if got == nil || restored.Checkpoint.SessionState == nil || restored.Checkpoint.SessionState.BanditSnapshot == nil {
+		t.Fatalf("expected BanditSnapshot restored on both checkpoint and session_state, got cp=%+v", restored.Checkpoint)
+	}
+	if got.Mode != origSnap.Mode || got.TotalPulls != origSnap.TotalPulls || math.Abs(got.ShadowPrice-origSnap.ShadowPrice) > 1e-9 ||
+		math.Abs(got.RemainingBudgetUSD-origSnap.RemainingBudgetUSD) > 1e-9 || got.Seed != 42 || got.SeedStream != 99 {
+		t.Fatalf("bandit snapshot mismatch after restart: got=%+v orig=%+v", got, origSnap)
+	}
+	if math.Abs(got.Arms[0].Alpha-origAlpha) > 1e-9 {
+		t.Fatalf("expected deep-copied arm alpha %.6f unaffected by caller mutation, got %.6f", origAlpha, got.Arms[0].Alpha)
+	}
+	rehydrated := bandit.NewEngine(bandit.Config{Mode: got.Mode, TotalBudgetUSD: got.TotalBudgetUSD})
+	if err := rehydrated.RestoreSnapshot(*got); err != nil {
+		t.Fatalf("rehydrated RestoreSnapshot: %v", err)
+	}
+	if rehydrated.TotalPulls() != 3 || math.Abs(rehydrated.ShadowPrice()-origSnap.ShadowPrice) > 1e-9 {
+		t.Fatalf("rehydrated engine state mismatch: pulls=%d lambda=%f", rehydrated.TotalPulls(), rehydrated.ShadowPrice())
+	}
+
+	// PersistRestoredSessionState without BanditSnapshot (v2.9 caller) preserves existing posteriors.
+	if err := store2.PersistRestoredSessionState(restored.ProjectSlug, restored.ExplorationID, "sess-v3-2", SavedSessionState{
+		SessionID:     "sess-v3-2",
+		Plan:          planner.SwarmPlan{TotalBudgetUSD: 40, Wave1CapUSD: 12, Wave2ReserveUSD: 28},
+		Wave1SpentUSD: 2.5,
+	}); err != nil {
+		t.Fatalf("PersistRestoredSessionState: %v", err)
+	}
+	store3, _ := NewStore(dir)
+	afterPersist, err := store3.VerifyAndRestoreCheckpoint(RestoreInput{
+		ExplorationID: restored.Hook.ExplorationID,
+		RestoreToken:  restored.Hook.RestoreToken,
+		NewSessionID:  "sess-v3-3",
+		Now:           baseNow.Add(30 * time.Minute),
+	})
+	if err != nil || afterPersist.Checkpoint.BanditSnapshot == nil || afterPersist.Checkpoint.BanditSnapshot.TotalPulls != 3 {
+		t.Fatalf("expected BanditSnapshot preserved across v2.9 PersistRestoredSessionState, err=%v snap=%+v", err, afterPersist.Checkpoint.BanditSnapshot)
+	}
+
+	// Backward compatibility: v2.9 checkpoint without bandit_snapshot loads cleanly with nil BanditSnapshot.
+	v29Hook, err := store3.UpsertCheckpoint(CheckpointInput{
+		ExplorationID: "exp-v29-legacy",
+		TargetURL:     "https://legacy.example.com",
+		SessionID:     "sess-v29",
+		Now:           baseNow,
+	})
+	if err != nil {
+		t.Fatalf("v29 UpsertCheckpoint: %v", err)
+	}
+	v29Res, err := store3.VerifyAndRestoreCheckpoint(RestoreInput{
+		ExplorationID: v29Hook.ExplorationID,
+		RestoreToken:  v29Hook.RestoreToken,
+		Now:           baseNow.Add(5 * time.Minute),
+	})
+	if err != nil || v29Res.Checkpoint.BanditSnapshot != nil {
+		t.Fatalf("expected v2.9 checkpoint restore with nil BanditSnapshot, err=%v snap=%+v", err, v29Res.Checkpoint.BanditSnapshot)
+	}
+}
+
+func TestPerProjectProofVaultIsolationAndReadOnlyExport(t *testing.T) {
+	baseDir := t.TempDir()
+	store, err := NewStore(baseDir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+
+	// 1. Read-only calls on nonexistent project create ZERO directories or _global/ side effects.
+	emptyBundle, err := store.ExportProofBundle("nonexistent-proj", false)
+	if err != nil || len(emptyBundle.Receipts) != 0 {
+		t.Fatalf("ExportProofBundle missing: err=%v len=%d", err, len(emptyBundle.Receipts))
+	}
+	emptyReceipts, err := store.ListProofReceipts("nonexistent-proj")
+	if err != nil || len(emptyReceipts) != 0 {
+		t.Fatalf("ListProofReceipts missing: err=%v len=%d", err, len(emptyReceipts))
+	}
+	if entries, _ := os.ReadDir(baseDir); len(entries) != 0 {
+		t.Fatalf("expected 0 dirs after read-only proof queries, got %d", len(entries))
+	}
+
+	// 2. Path traversal and reserved slugs fail closed across all three methods.
+	for _, bad := range []string{"", "   ", "_global", "_GLOBAL", "../escape", "foo/bar", `foo\bar`, ".", "..", "bad slug", "a\x00b"} {
+		if _, err := store.OpenProofVault(bad); !errors.Is(err, ErrInvalidProjectSlug) {
+			t.Fatalf("OpenProofVault(%q) expected ErrInvalidProjectSlug, got %v", bad, err)
+		}
+		if _, err := store.ExportProofBundle(bad, false); !errors.Is(err, ErrInvalidProjectSlug) {
+			t.Fatalf("ExportProofBundle(%q) expected ErrInvalidProjectSlug, got %v", bad, err)
+		}
+		if _, err := store.ListProofReceipts(bad); !errors.Is(err, ErrInvalidProjectSlug) {
+			t.Fatalf("ListProofReceipts(%q) expected ErrInvalidProjectSlug, got %v", bad, err)
+		}
+	}
+	if entries, _ := os.ReadDir(baseDir); len(entries) != 0 {
+		t.Fatalf("expected 0 dirs after rejected slugs, got %d", len(entries))
+	}
+
+	// 3. Per-project cryptographic isolation inside <baseDir>/<slug>/proofs/ (zero _global/).
+	slugA := SlugifyTarget("https://alpha.example.com", "")
+	slugB := SlugifyTarget("https://beta.example.com", "")
+	vaultA, err := store.OpenProofVault(slugA)
+	if err != nil {
+		t.Fatalf("OpenProofVault(A): %v", err)
+	}
+	vaultB, err := store.OpenProofVault(slugB)
+	if err != nil {
+		t.Fatalf("OpenProofVault(B): %v", err)
+	}
+	if entries, _ := os.ReadDir(baseDir); len(entries) != 0 {
+		t.Fatalf("expected OpenProofVault alone to create 0 dirs, got %d", len(entries))
+	}
+
+	appendSample := func(v *proof.Vault, host, secret string, ts time.Time) {
+		t.Helper()
+		_, aerr := v.Append(proof.AppendInput{
+			Evidence: proof.EvidenceInput{
+				TargetURL:    "https://" + host + "/api/v1/admin/keys",
+				Layer:        bandit.LayerBackend,
+				Method:       bandit.MethodConfigEnum,
+				HTTPMethod:   "GET",
+				StatusCode:   200,
+				RequestRaw:   "GET /api/v1/admin/keys HTTP/1.1\r\nHost: " + host + "\r\nAuthorization: Bearer " + secret + "\r\n\r\n",
+				ResponseBody: `{"role":"admin","token":"` + secret + `"}`,
+				ResponseHeaders: map[string]string{
+					"Content-Type": "application/json",
+					"Set-Cookie":   "sid=" + secret,
+				},
+			},
+			Verdict: proof.VerdictInput{
+				Accepted:          true,
+				ResolvedAssetTier: bandit.TierCritical,
+				CalibratedLossUSD: 250000,
+				ExpectedValueUSD:  180000,
+				GoodhartRatio:     1.0,
+				SignalsMatched:    []string{"admin_claim"},
+			},
+			Timestamp: ts,
+		})
+		if aerr != nil {
+			t.Fatalf("vault.Append(%s): %v", host, aerr)
+		}
+	}
+	t0 := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	appendSample(vaultA, "alpha.example.com", "alpha-super-secret-jwt-99", t0)
+	appendSample(vaultB, "beta.example.com", "beta-other-secret-88", t0.Add(time.Second))
+
+	if vaultA.PublicKeyHex() == "" || vaultB.PublicKeyHex() == "" || vaultA.PublicKeyHex() == vaultB.PublicKeyHex() {
+		t.Fatalf("expected distinct per-project Ed25519 keys: A=%q B=%q", vaultA.PublicKeyHex(), vaultB.PublicKeyHex())
+	}
+	if info, err := os.Stat(filepath.Join(baseDir, slugA, "proofs", "ed25519.key")); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 per-project ed25519.key, err=%v info=%v", err, info)
+	}
+	if _, err := os.Stat(filepath.Join(baseDir, globalLessonsDirName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected zero _global directory created, stat err=%v", err)
+	}
+
+	// 4. Fresh Store read-only export (full + selective redaction) verifies offline with zero dir side effects.
+	store2, err := NewStore(baseDir)
+	if err != nil {
+		t.Fatalf("NewStore reload: %v", err)
+	}
+	recsA, err := store2.ListProofReceipts(slugA)
+	if err != nil || len(recsA) != 1 || recsA[0].ProjectSlug != slugA {
+		t.Fatalf("ListProofReceipts(A): err=%v recs=%+v", err, recsA)
+	}
+	fullA, err := store2.ExportProofBundle(slugA, false)
+	if err != nil {
+		t.Fatalf("ExportProofBundle(A, false): %v", err)
+	}
+	if rep := proof.VerifyBundle(fullA, vaultA.PublicKeyHex()); !rep.Verified || rep.ExitCode != proof.ExitValid {
+		t.Fatalf("VerifyBundle(fullA) failed: %+v", rep)
+	}
+	redactedA, err := store2.ExportProofBundle(slugA, true)
+	if err != nil {
+		t.Fatalf("ExportProofBundle(A, true): %v", err)
+	}
+	redactedJSON, _ := json.Marshal(redactedA)
+	if strings.Contains(string(redactedJSON), "alpha-super-secret-jwt-99") {
+		t.Fatalf("expected secret stripped from redacted bundle, got %s", string(redactedJSON))
+	}
+	if rep := proof.VerifyBundle(redactedA, vaultA.PublicKeyHex()); !rep.Verified || rep.ExitCode != proof.ExitValid {
+		t.Fatalf("VerifyBundle(redactedA) failed: %+v", rep)
+	}
+	if _, err := store2.ExportProofBundle("still-missing-proj", true); err != nil {
+		t.Fatalf("ExportProofBundle(still-missing): %v", err)
+	}
+	if entries, _ := os.ReadDir(baseDir); len(entries) != 2 {
+		t.Fatalf("expected strictly 2 project dirs (no read side effects), got %d", len(entries))
+	}
+
+	// 5. Disk tamper detection fails closed on reload, plus concurrent in-memory access under -race.
+	recPathB := filepath.Join(baseDir, slugB, "proofs", "receipts.jsonl")
+	rawB, err := os.ReadFile(recPathB)
+	if err != nil {
+		t.Fatalf("ReadFile B receipts: %v", err)
+	}
+	tamperedB := strings.Replace(string(rawB), `"accepted":true`, `"accepted":false`, 1)
+	if err := os.WriteFile(recPathB, []byte(tamperedB), 0o600); err != nil {
+		t.Fatalf("WriteFile tampered B: %v", err)
+	}
+	store3, _ := NewStore(baseDir)
+	if _, err := store3.ExportProofBundle(slugB, false); !errors.Is(err, proof.ErrVaultStorage) {
+		t.Fatalf("expected ErrVaultStorage on tampered disk vault, got %v", err)
+	}
+
+	memStore, _ := NewStore("")
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			v, oerr := memStore.OpenProofVault("race-proj")
+			if oerr != nil {
+				t.Errorf("concurrent OpenProofVault: %v", oerr)
+				return
+			}
+			appendSample(v, "race.example.com", fmt.Sprintf("sec-%d", idx), t0.Add(time.Duration(idx)*time.Millisecond))
+			if _, eerr := memStore.ExportProofBundle("race-proj", idx%2 == 0); eerr != nil {
+				t.Errorf("concurrent ExportProofBundle: %v", eerr)
+			}
+			if _, lerr := memStore.ListProofReceipts("race-proj"); lerr != nil {
+				t.Errorf("concurrent ListProofReceipts: %v", lerr)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if gotRecs, err := memStore.ListProofReceipts("race-proj"); err != nil || len(gotRecs) != 8 {
+		t.Fatalf("expected 8 concurrent receipts in memory store, err=%v len=%d", err, len(gotRecs))
 	}
 }

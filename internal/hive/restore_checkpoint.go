@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ProximaCA/artex-copatelonline/internal/bandit"
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
 )
 
@@ -35,6 +36,7 @@ type SavedSessionState struct {
 	Wave1SpentUSD      float64                     `json:"wave1_spent_usd,omitempty"`
 	Wave2SpentUSD      float64                     `json:"wave2_spent_usd,omitempty"`
 	Branches           map[string]SavedBranchState `json:"branches,omitempty"`
+	BanditSnapshot     *bandit.Snapshot            `json:"bandit_snapshot,omitempty"`
 }
 
 // ExplorationCheckpoint stores persisted lineage and resumption metadata for one exploration_id.
@@ -51,6 +53,7 @@ type ExplorationCheckpoint struct {
 	LastActivityUTC string             `json:"last_activity_utc"`
 	ActivitySummary string             `json:"activity_summary,omitempty"`
 	SessionState    *SavedSessionState `json:"session_state,omitempty"`
+	BanditSnapshot  *bandit.Snapshot   `json:"bandit_snapshot,omitempty"`
 }
 
 // WarmContext delivers all accumulated facts, routes, open leads, chain hypotheses, Kanban tasks, and cheat-sheets on restore.
@@ -92,6 +95,7 @@ type CheckpointInput struct {
 	ActivitySummary string
 	TTL             time.Duration
 	SessionState    *SavedSessionState
+	BanditSnapshot  *bandit.Snapshot
 	Now             time.Time
 }
 
@@ -155,7 +159,21 @@ func (s *Store) UpsertCheckpoint(in CheckpointInput) (RestoreHook, error) {
 	}
 	if in.SessionState != nil {
 		cleaned := sanitizeSavedSessionState(*in.SessionState)
+		if in.BanditSnapshot == nil {
+			if cleaned.BanditSnapshot != nil {
+				cp.BanditSnapshot = cloneBanditSnapshot(cleaned.BanditSnapshot)
+			} else if cp.BanditSnapshot != nil {
+				cleaned.BanditSnapshot = cloneBanditSnapshot(cp.BanditSnapshot)
+			}
+		}
 		cp.SessionState = &cleaned
+	}
+	if in.BanditSnapshot != nil {
+		cleanedBandit := sanitizeBanditSnapshot(in.BanditSnapshot)
+		cp.BanditSnapshot = cleanedBandit
+		if cp.SessionState != nil {
+			cp.SessionState.BanditSnapshot = cloneBanditSnapshot(cleanedBandit)
+		}
 	}
 
 	// Keep the exact same ExpiresUnix (and therefore exact same deterministic HMAC restore_token)
@@ -252,6 +270,11 @@ func (s *Store) PersistRestoredSessionState(projectSlug, explorationID, expected
 	cleaned := sanitizeSavedSessionState(state)
 	if existing.LastSessionID != "" {
 		cleaned.SessionID = existing.LastSessionID
+	}
+	if cleaned.BanditSnapshot != nil {
+		updated.BanditSnapshot = cloneBanditSnapshot(cleaned.BanditSnapshot)
+	} else if updated.BanditSnapshot != nil {
+		cleaned.BanditSnapshot = cloneBanditSnapshot(updated.BanditSnapshot)
 	}
 	updated.SessionState = &cleaned
 
@@ -657,6 +680,7 @@ func cloneCheckpoint(src ExplorationCheckpoint) ExplorationCheckpoint {
 		st := cloneSavedSessionState(*src.SessionState)
 		cp.SessionState = &st
 	}
+	cp.BanditSnapshot = cloneBanditSnapshot(src.BanditSnapshot)
 	return cp
 }
 
@@ -679,6 +703,7 @@ func cloneSavedSessionState(src SavedSessionState) SavedSessionState {
 			cp.Branches[k] = b
 		}
 	}
+	cp.BanditSnapshot = cloneBanditSnapshot(src.BanditSnapshot)
 	return cp
 }
 
@@ -703,6 +728,15 @@ func sanitizeLoadedCheckpoint(cp ExplorationCheckpoint, slug, expID string) Expl
 	if cp.SessionState != nil {
 		cleaned := sanitizeSavedSessionState(*cp.SessionState)
 		cp.SessionState = &cleaned
+	}
+	if cp.BanditSnapshot != nil {
+		cp.BanditSnapshot = sanitizeBanditSnapshot(cp.BanditSnapshot)
+	}
+	if cp.BanditSnapshot == nil && cp.SessionState != nil && cp.SessionState.BanditSnapshot != nil {
+		cp.BanditSnapshot = cloneBanditSnapshot(cp.SessionState.BanditSnapshot)
+	}
+	if cp.SessionState != nil && cp.SessionState.BanditSnapshot == nil && cp.BanditSnapshot != nil {
+		cp.SessionState.BanditSnapshot = cloneBanditSnapshot(cp.BanditSnapshot)
 	}
 	return cp
 }
@@ -761,44 +795,8 @@ func sanitizeSavedSessionState(src SavedSessionState) SavedSessionState {
 	} else {
 		st.Branches = nil
 	}
+	if st.BanditSnapshot != nil {
+		st.BanditSnapshot = sanitizeBanditSnapshot(st.BanditSnapshot)
+	}
 	return st
-}
-
-func sanitizeSavedPlan(src planner.SwarmPlan) planner.SwarmPlan {
-	p := src
-	p.TotalBudgetUSD = clampFiniteRange(p.TotalBudgetUSD, 0, maxSavedBudgetUSD)
-	p.Wave1CapUSD = clampFiniteRange(p.Wave1CapUSD, 0, p.TotalBudgetUSD)
-	p.Wave2ReserveUSD = clampFiniteRange(p.Wave2ReserveUSD, 0, p.TotalBudgetUSD)
-	p.Wave1Share = clampFiniteRange(p.Wave1Share, 0, 1.0)
-	p.Wave1MaxItemCostUSD = clampFiniteRange(p.Wave1MaxItemCostUSD, 0, maxSavedBudgetUSD)
-	p.MarginalEVFloorUSD = clampFiniteRange(p.MarginalEVFloorUSD, 0, maxSavedBudgetUSD)
-	p.RoutineBlendedPerM = clampFiniteRange(p.RoutineBlendedPerM, 0, maxSavedBudgetUSD)
-	p.FlagshipBlendedPerM = clampFiniteRange(p.FlagshipBlendedPerM, 0, maxSavedBudgetUSD)
-	p.BlendedSwarmPerM = clampFiniteRange(p.BlendedSwarmPerM, 0, maxSavedBudgetUSD)
-	p.TokenBudget = clampInt64Range(p.TokenBudget, 0, maxSavedTokenBudget)
-	p.RecommendedWorkers = clampIntRange(p.RecommendedWorkers, 0, maxSavedWorkers)
-	p.MaxWorkersCap = clampIntRange(p.MaxWorkersCap, 0, maxSavedWorkers)
-	p.ParallelWave2Workers = clampIntRange(p.ParallelWave2Workers, 0, maxSavedWorkers)
-	switch p.Regime {
-	case planner.RegimeScarcity, planner.RegimeBalanced, planner.RegimeAbundance:
-	default:
-		switch {
-		case p.TotalBudgetUSD <= 0:
-			p.Regime = ""
-		case p.TotalBudgetUSD <= 15.0:
-			p.Regime = planner.RegimeScarcity
-		case p.TotalBudgetUSD <= 100.0:
-			p.Regime = planner.RegimeBalanced
-		default:
-			p.Regime = planner.RegimeAbundance
-		}
-	}
-	if len(p.ActiveLayers) > 0 || p.TotalBudgetUSD > 0 {
-		p.ActiveLayers = planner.NormalizeLayers(p.ActiveLayers)
-	} else {
-		p.ActiveLayers = nil
-	}
-	p.RoutineModel = sanitizeBoardText(p.RoutineModel, 120)
-	p.FlagshipModel = sanitizeBoardText(p.FlagshipModel, 120)
-	return p
 }

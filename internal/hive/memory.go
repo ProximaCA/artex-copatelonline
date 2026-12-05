@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/ProximaCA/artex-copatelonline/internal/proof"
 )
 
 // FindingSignal represents an observed low/medium/high/critical finding stored in project memory.
@@ -667,4 +669,96 @@ func classifyRejectBucket(reason string) string {
 	default:
 		return "no_exploit_indicator"
 	}
+}
+
+// OpenProofVault opens or retrieves the per-project cryptographic proof Vault rooted strictly at <projects_dir>/<slug>/proofs/.
+// Opening a vault never creates directories or writes files on disk until a receipt is appended.
+func (s *Store) OpenProofVault(projectSlug string) (*proof.Vault, error) {
+	if s == nil {
+		return nil, errors.New("hive store is not configured")
+	}
+	slug, err := resolveProofProjectSlug(projectSlug)
+	if err != nil {
+		return nil, err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if v, ok := s.proofVaults[slug]; ok && v != nil {
+		return v, nil
+	}
+
+	projDir, err := s.proofProjectDirLocked(slug)
+	if err != nil {
+		return nil, err
+	}
+	if projDir != "" {
+		if err := s.checkNewDiskProjectCapacityLocked(projDir); err != nil {
+			return nil, err
+		}
+	}
+	expID := peekProofExplorationID(projDir, slug)
+	v, err := proof.OpenVault(projDir, slug, expID)
+	if err != nil {
+		return nil, err
+	}
+	s.cacheProofVaultLocked(slug, v)
+	return v, nil
+}
+
+// ExportProofBundle returns a strictly read-only proof Bundle for projectSlug without creating directories or modifying disk.
+// When redact is true, sensitive request headers and response body diffs are stripped while preserving Merkle proof integrity.
+func (s *Store) ExportProofBundle(projectSlug string, redact bool) (proof.Bundle, error) {
+	if s == nil {
+		return proof.Bundle{}, errors.New("hive store is not configured")
+	}
+	slug, err := resolveProofProjectSlug(projectSlug)
+	if err != nil {
+		return proof.Bundle{}, err
+	}
+
+	s.mu.Lock()
+	cached := s.proofVaults[slug]
+	projDir, dirErr := s.proofProjectDirLocked(slug)
+	s.mu.Unlock()
+
+	if cached != nil {
+		return cached.ExportBundle(redact)
+	}
+	if dirErr != nil {
+		return proof.Bundle{}, dirErr
+	}
+	if projDir == "" {
+		emptyVault, openErr := proof.OpenVault("", slug, DefaultExplorationID(slug))
+		if openErr != nil {
+			return proof.Bundle{}, openErr
+		}
+		return emptyVault.ExportBundle(redact)
+	}
+
+	proofsDir := filepath.Join(projDir, "proofs")
+	if _, statErr := os.Lstat(proofsDir); errors.Is(statErr, os.ErrNotExist) {
+		emptyVault, openErr := proof.OpenVault("", slug, DefaultExplorationID(slug))
+		if openErr != nil {
+			return proof.Bundle{}, openErr
+		}
+		return emptyVault.ExportBundle(redact)
+	}
+
+	expID := peekProofExplorationID(projDir, slug)
+	v, err := proof.OpenVault(projDir, slug, expID)
+	if err != nil {
+		return proof.Bundle{}, err
+	}
+	return v.ExportBundle(redact)
+}
+
+// ListProofReceipts returns a strictly read-only copy of all verified receipts stored for projectSlug without disk side effects.
+func (s *Store) ListProofReceipts(projectSlug string) ([]proof.Receipt, error) {
+	bundle, err := s.ExportProofBundle(projectSlug, false)
+	if err != nil {
+		return nil, err
+	}
+	return bundle.Receipts, nil
 }

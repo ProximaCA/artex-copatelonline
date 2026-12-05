@@ -15,6 +15,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ProximaCA/artex-copatelonline/internal/bandit"
+	"github.com/ProximaCA/artex-copatelonline/internal/planner"
 )
 
 const (
@@ -470,4 +473,76 @@ func clampInt64Range(v, low, high int64) int64 {
 		return high
 	}
 	return v
+}
+
+func cloneBanditSnapshot(src *bandit.Snapshot) *bandit.Snapshot {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	if len(src.Arms) > 0 {
+		cp.Arms = slices.Clone(src.Arms)
+	} else {
+		cp.Arms = nil
+	}
+	return &cp
+}
+
+func sanitizeBanditSnapshot(src *bandit.Snapshot) *bandit.Snapshot {
+	if src == nil {
+		return nil
+	}
+	in := *cloneBanditSnapshot(src)
+	eng := bandit.NewEngine(bandit.Config{
+		Mode:           in.Mode,
+		TotalBudgetUSD: in.TotalBudgetUSD,
+		GammaForget:    in.GammaForget,
+		Seed:           in.Seed,
+		SeedStream:     in.SeedStream,
+	})
+	if err := eng.RestoreSnapshot(in); err != nil {
+		in.Mode = bandit.PolicyThompsonWhittle
+		_ = eng.RestoreSnapshot(in)
+	}
+	out := eng.ExportSnapshot()
+	return &out
+}
+
+func sanitizeSavedPlan(src planner.SwarmPlan) planner.SwarmPlan {
+	p := src
+	p.TotalBudgetUSD = clampFiniteRange(p.TotalBudgetUSD, 0, maxSavedBudgetUSD)
+	p.Wave1CapUSD = clampFiniteRange(p.Wave1CapUSD, 0, p.TotalBudgetUSD)
+	p.Wave2ReserveUSD = clampFiniteRange(p.Wave2ReserveUSD, 0, p.TotalBudgetUSD)
+	p.Wave1Share = clampFiniteRange(p.Wave1Share, 0, 1.0)
+	p.Wave1MaxItemCostUSD = clampFiniteRange(p.Wave1MaxItemCostUSD, 0, maxSavedBudgetUSD)
+	p.MarginalEVFloorUSD = clampFiniteRange(p.MarginalEVFloorUSD, 0, maxSavedBudgetUSD)
+	p.RoutineBlendedPerM = clampFiniteRange(p.RoutineBlendedPerM, 0, maxSavedBudgetUSD)
+	p.FlagshipBlendedPerM = clampFiniteRange(p.FlagshipBlendedPerM, 0, maxSavedBudgetUSD)
+	p.BlendedSwarmPerM = clampFiniteRange(p.BlendedSwarmPerM, 0, maxSavedBudgetUSD)
+	p.TokenBudget = clampInt64Range(p.TokenBudget, 0, maxSavedTokenBudget)
+	p.RecommendedWorkers = clampIntRange(p.RecommendedWorkers, 0, maxSavedWorkers)
+	p.MaxWorkersCap = clampIntRange(p.MaxWorkersCap, 0, maxSavedWorkers)
+	p.ParallelWave2Workers = clampIntRange(p.ParallelWave2Workers, 0, maxSavedWorkers)
+	switch p.Regime {
+	case planner.RegimeScarcity, planner.RegimeBalanced, planner.RegimeAbundance:
+	default:
+		switch {
+		case p.TotalBudgetUSD <= 0:
+			p.Regime = ""
+		case p.TotalBudgetUSD <= 15.0:
+			p.Regime = planner.RegimeScarcity
+		case p.TotalBudgetUSD <= 100.0:
+			p.Regime = planner.RegimeBalanced
+		default:
+			p.Regime = planner.RegimeAbundance
+		}
+	}
+	if len(p.ActiveLayers) > 0 || p.TotalBudgetUSD > 0 {
+		p.ActiveLayers = planner.NormalizeLayers(p.ActiveLayers)
+	} else {
+		p.ActiveLayers = nil
+	}
+	p.RoutineModel = sanitizeBoardText(p.RoutineModel, 120)
+	p.FlagshipModel = sanitizeBoardText(p.FlagshipModel, 120)
+	return p
 }

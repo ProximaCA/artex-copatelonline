@@ -2,11 +2,14 @@
 package hive
 
 import (
+	"bufio"
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -14,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ProximaCA/artex-copatelonline/internal/proof"
 )
 
 // RoleScout maps new surface endpoints, parameters, and trust boundaries in Wave 1.
@@ -60,6 +65,9 @@ var ErrBrainstormNotFound = errors.New("brainstorm session not found")
 // ErrAlreadySpokeInRound is returned when the same agent submits multiple proposals in one round without advancing.
 var ErrAlreadySpokeInRound = errors.New("agent already spoke in the current brainstorm round")
 
+// ErrInvalidProjectSlug is returned when a project slug is empty, reserved, or contains unsafe path characters.
+var ErrInvalidProjectSlug = errors.New("invalid project slug")
+
 // Store manages thread-safe in-memory and optional on-disk (<baseDir>/<project_slug>/) project memories.
 type Store struct {
 	mu              sync.Mutex
@@ -72,6 +80,8 @@ type Store struct {
 	checkpointOrder []string
 	restoreKeys     map[string][]byte
 	restoreKeyOrder []string
+	proofVaults     map[string]*proof.Vault
+	proofVaultOrder []string
 	lessons         []AgentLesson
 	lessonsLoaded   bool
 	fleet           *fleetRecord
@@ -104,6 +114,7 @@ func NewStore(baseDir string) (*Store, error) {
 		boards:      make(map[string]*SwarmBoard),
 		checkpoints: make(map[string]*ExplorationCheckpoint),
 		restoreKeys: make(map[string][]byte),
+		proofVaults: make(map[string]*proof.Vault),
 	}, nil
 }
 
@@ -674,4 +685,93 @@ func writeFileAtomic(targetPath string, content []byte) error {
 		return err
 	}
 	return nil
+}
+
+func resolveProofProjectSlug(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 96 {
+		return "", ErrInvalidProjectSlug
+	}
+	if strings.EqualFold(trimmed, globalLessonsDirName) ||
+		strings.HasPrefix(trimmed, ".") ||
+		strings.Contains(trimmed, "..") ||
+		strings.ContainsAny(trimmed, "/\\\x00") {
+		return "", ErrInvalidProjectSlug
+	}
+	for _, r := range trimmed {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			continue
+		}
+		return "", ErrInvalidProjectSlug
+	}
+	slug := SlugifyTarget("", trimmed)
+	if slug == "" || strings.EqualFold(slug, globalLessonsDirName) || strings.Contains(slug, "..") || strings.ContainsAny(slug, "/\\\x00") {
+		return "", ErrInvalidProjectSlug
+	}
+	return slug, nil
+}
+
+func (s *Store) proofProjectDirLocked(slug string) (string, error) {
+	if s.baseDir == "" {
+		return "", nil
+	}
+	projDir := filepath.Join(s.baseDir, slug)
+	if filepath.Dir(projDir) != s.baseDir || filepath.Base(projDir) != slug {
+		return "", ErrInvalidProjectSlug
+	}
+	return projDir, nil
+}
+
+func (s *Store) cacheProofVaultLocked(slug string, v *proof.Vault) {
+	if s.proofVaults == nil {
+		s.proofVaults = make(map[string]*proof.Vault)
+	}
+	if _, exists := s.proofVaults[slug]; !exists {
+		if len(s.proofVaultOrder) >= maxCachedProjects {
+			oldest := s.proofVaultOrder[0]
+			s.proofVaultOrder = s.proofVaultOrder[1:]
+			delete(s.proofVaults, oldest)
+		}
+		s.proofVaultOrder = append(s.proofVaultOrder, slug)
+	}
+	s.proofVaults[slug] = v
+}
+
+func peekProofExplorationID(projDir, slug string) string {
+	fallback := DefaultExplorationID(slug)
+	if projDir == "" {
+		return fallback
+	}
+	proofsDir := filepath.Join(projDir, "proofs")
+	dirInfo, err := os.Lstat(proofsDir)
+	if err != nil || dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+		return fallback
+	}
+	recPath := filepath.Join(proofsDir, "receipts.jsonl")
+	recInfo, err := os.Lstat(recPath)
+	if err != nil || recInfo.Mode()&os.ModeSymlink != 0 || !recInfo.Mode().IsRegular() {
+		return fallback
+	}
+	f, err := os.Open(recPath)
+	if err != nil {
+		return fallback
+	}
+	defer func() { _ = f.Close() }()
+
+	scanner := bufio.NewScanner(io.LimitReader(f, 4<<20))
+	scanner.Buffer(make([]byte, 16*1024), 4<<20)
+	for scanner.Scan() {
+		line := bytes.TrimSpace(scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		var first struct {
+			ExplorationID string `json:"exploration_id"`
+		}
+		if json.Unmarshal(line, &first) == nil {
+			return strings.TrimSpace(first.ExplorationID)
+		}
+		break
+	}
+	return fallback
 }

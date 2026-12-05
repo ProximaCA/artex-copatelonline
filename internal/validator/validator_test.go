@@ -4,12 +4,16 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"unicode/utf8"
 
+	"github.com/ProximaCA/artex-copatelonline/internal/bandit"
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
+	"github.com/ProximaCA/artex-copatelonline/internal/proof"
 )
 
 func TestEvaluateRejectsNoiseAndAcceptsConcreteProof(t *testing.T) {
@@ -632,5 +636,144 @@ func TestRestoredSessionPreservesInitialWaveCapsAndTrippedEscalations(t *testing
 	if recovered.Wave1CapUSD != origCap || recovered.Wave1Share != origShare {
 		t.Fatalf("expected RebalanceWaveCaps(0) to restore original Wave1CapUSD=%v share=%v, got cap=%v share=%v",
 			origCap, origShare, recovered.Wave1CapUSD, recovered.Wave1Share)
+	}
+}
+
+func TestEvaluateWithProofVaultAndFailClosedSealing(t *testing.T) {
+	vaultDir := filepath.Join(t.TempDir(), "vault-proj")
+	vault, err := proof.OpenVault(vaultDir, "vault-proj", "exp-v3")
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+
+	ev := EvidenceBundle{
+		TargetURL:    "https://api.example.com/api/v1/orders/1002",
+		Layer:        planner.LayerBackend,
+		Method:       MethodLogicChain,
+		HTTPMethod:   "GET",
+		StatusCode:   200,
+		RequestRaw:   "GET /api/v1/orders/1002 HTTP/1.1\r\nX-Tenant: t-a",
+		ResponseBody: `{"order_id":1002,"owner_id":"t-b","email":"cfo@victim.example","balance":95000}`,
+		Baseline: &ControlSample{
+			StatusCode:   200,
+			PrincipalID:  "t-a",
+			ResponseBody: `{"order_id":1001,"owner_id":"t-a","email":"me@own.example","balance":10}`,
+		},
+	}
+
+	v := EvaluateWithOptions(ev, EvalOptions{
+		ProofVault:    vault,
+		ProjectSlug:   "vault-proj",
+		ExplorationID: "exp-v3",
+	})
+	if !v.Accepted || v.Receipt == nil || v.Receipt.Version != proof.ReceiptVersion {
+		t.Fatalf("expected accepted verdict with sealed cpr1 receipt, got %+v", v)
+	}
+	bundle, err := vault.ExportBundle(false)
+	if err != nil {
+		t.Fatalf("ExportBundle: %v", err)
+	}
+	rep := proof.VerifyBundle(bundle, vault.PublicKeyHex())
+	if !rep.Verified || rep.AcceptedCount != 1 {
+		t.Fatalf("expected sealed bundle to pass offline VerifyBundle, got %+v", rep)
+	}
+
+	// Fail-closed test: read-only parent dir prevents vault sealing -> verdict MUST flip to Accepted=false.
+	roParent := filepath.Join(t.TempDir(), "ro-parent")
+	if err := os.MkdirAll(roParent, 0o700); err != nil {
+		t.Fatalf("mkdir roParent: %v", err)
+	}
+	if err := os.Chmod(roParent, 0o500); err != nil {
+		t.Fatalf("chmod roParent: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(roParent, 0o700) })
+
+	roVault, err := proof.OpenVault(filepath.Join(roParent, "blocked-proj"), "blocked-proj", "exp-ro")
+	if err != nil {
+		t.Fatalf("OpenVault read-only subdir: %v", err)
+	}
+	failedV := EvaluateWithOptions(ev, EvalOptions{ProofVault: roVault})
+	if failedV.Accepted || failedV.Receipt != nil || failedV.ReceiptError == "" {
+		t.Fatalf("expected fail-closed verdict when proof vault append fails, got %+v", failedV)
+	}
+	if strings.Contains(failedV.ReceiptError, roParent) {
+		t.Fatalf("fail-closed receipt error leaked host path: %s", failedV.ReceiptError)
+	}
+}
+
+func TestSessionBanditPolicyRestoreAndEvaluateWiring(t *testing.T) {
+	plan := planner.Compute(planner.PlanRequest{
+		TargetURL:    "https://api.example.com",
+		Layers:       []string{planner.LayerWeb, planner.LayerBackend},
+		EnableChains: true,
+		EarlyStopEV:  true,
+		BudgetMode:   "usd",
+		BudgetUSD:    50.0,
+		PolicyMode:   bandit.PolicyUCBEV,
+	}, nil)
+
+	sess := NewSession("sess-bandit", plan)
+	vault, err := proof.OpenVault("", "bandit-proj", "exp-bandit")
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+	sess.AttachProofVault(vault, "bandit-proj", "exp-bandit")
+
+	dec := sess.AuthorizeWithContext(1, MethodConfigEnum, TierMed, "ep-1", 0.20, 25000, 1000, true, "probe 1", ProbeContext{
+		Layer: planner.LayerBackend,
+	})
+	if !dec.Allowed || dec.BanditDecision == nil || dec.BanditDecision.ShadowPrice <= 0 {
+		t.Fatalf("expected bandit-authorized probe with BanditDecision, got %+v", dec)
+	}
+
+	ev := EvidenceBundle{
+		TargetURL:    "https://api.example.com/proxy?url=http://169.254.169.254/latest/meta-data/iam",
+		Layer:        planner.LayerBackend,
+		Method:       MethodLogicChain,
+		HTTPMethod:   "GET",
+		StatusCode:   200,
+		RequestRaw:   "GET /proxy HTTP/1.1",
+		ResponseBody: `{"AccessKeyId":"ASIAIOSFODNN7EXAMPLE","SecretAccessKey":"wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"}`,
+	}
+	verdict := sess.Evaluate(ev)
+	if !verdict.Accepted || verdict.Receipt == nil {
+		t.Fatalf("expected Session.Evaluate to seal receipt via attached vault, got %+v", verdict)
+	}
+	if vault.Count() != 1 {
+		t.Fatalf("expected 1 receipt sealed in attached vault, got %d", vault.Count())
+	}
+
+	// Verify BanditSnapshot survives ExportRestoreState -> NewRestoredSession intact.
+	beforeSnap := sess.BanditSnapshot()
+	if beforeSnap.TotalPulls < 2 {
+		t.Fatalf("expected bandit pulls from Authorize + Evaluate, got %d", beforeSnap.TotalPulls)
+	}
+	restoreState := sess.ExportRestoreState()
+	if restoreState.BanditSnapshot == nil || restoreState.PolicyMode != bandit.PolicyUCBEV {
+		t.Fatalf("expected BanditSnapshot and PolicyMode in ExportRestoreState, got %+v", restoreState)
+	}
+
+	restored := NewRestoredSession("sess-bandit-2", restoreState.Plan, restoreState)
+	afterSnap := restored.BanditSnapshot()
+	if afterSnap.TotalPulls != beforeSnap.TotalPulls || afterSnap.ShadowPrice != beforeSnap.ShadowPrice || afterSnap.Mode != bandit.PolicyUCBEV {
+		t.Fatalf("restored bandit snapshot mismatch: got %+v want pulls=%d shadow=%v", afterSnap, beforeSnap.TotalPulls, beforeSnap.ShadowPrice)
+	}
+	statusSnap := restored.Snapshot()
+	if statusSnap.PolicyMode != bandit.PolicyUCBEV || statusSnap.BanditSnapshot == nil || statusSnap.ShadowPrice != beforeSnap.ShadowPrice {
+		t.Fatalf("expected SessionSnapshot to surface restored bandit state, got %+v", statusSnap)
+	}
+
+	// Exhaust an L1_WEB low-tier arm until UCB-EV drops below shadow price and confirm Bandit early-stop denies it.
+	for range 120 {
+		_ = restored.AuthorizeWithContext(1, MethodKnownSig, TierLow, "noise", 0.05, 50000, 100, false, "miss", ProbeContext{
+			Layer:         planner.LayerWeb,
+			BypassEVFloor: true,
+		})
+	}
+	stopped := restored.AuthorizeWithContext(1, MethodKnownSig, TierLow, "noise-end", 0.50, 50000, 100, false, "miss", ProbeContext{
+		Layer: planner.LayerWeb,
+	})
+	if stopped.Allowed || stopped.BanditDecision == nil || stopped.Reason != "arm_below_shadow_price_switch" || stopped.BanditDecision.RecommendedArm.Layer == planner.LayerWeb {
+		t.Fatalf("expected exhausted L1_WEB low-tier arm to be denied with switch recommendation, got %+v", stopped)
 	}
 }

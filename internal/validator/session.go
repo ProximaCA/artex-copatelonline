@@ -7,7 +7,9 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	"github.com/ProximaCA/artex-copatelonline/internal/bandit"
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
+	"github.com/ProximaCA/artex-copatelonline/internal/proof"
 )
 
 type branchState struct {
@@ -35,18 +37,129 @@ type Session struct {
 	Wave2Spent        float64
 	Branches          map[string]*branchState
 	Escalations       []HITLTicket
+	policyMode        bandit.PolicyMode
+	banditEng         *bandit.Engine
+	proofVault        *proof.Vault
 }
 
 // NewSession constructs a thread-safe runtime guard session from a computed SwarmPlan.
 func NewSession(id string, plan planner.SwarmPlan) *Session {
 	plan.ActiveLayers = slices.Clone(plan.ActiveLayers)
+	plan.TopArms = slices.Clone(plan.TopArms)
+	mode := plan.PolicyMode
+	if mode == "" {
+		mode = bandit.PolicyStaticLegacy
+	}
+	eng := bandit.NewEngine(bandit.Config{
+		Mode:           mode,
+		TotalBudgetUSD: plan.TotalBudgetUSD,
+		ActiveLayers:   plan.ActiveLayers,
+	})
 	return &Session{
 		ID:                id,
 		Plan:              plan,
 		initialWave1Cap:   plan.Wave1CapUSD,
 		initialWave1Share: plan.Wave1Share,
 		Branches:          make(map[string]*branchState),
+		policyMode:        eng.Mode(),
+		banditEng:         eng,
 	}
+}
+
+// AttachProofVault binds a cryptographic Proof Vault and optional project metadata to this guard session.
+func (s *Session) AttachProofVault(v *proof.Vault, projectSlug, explorationID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.proofVault = v
+	if clean := strings.TrimSpace(projectSlug); clean != "" {
+		s.ProjectSlug = clean
+	}
+	if clean := strings.TrimSpace(explorationID); clean != "" {
+		s.ExplorationID = clean
+	}
+}
+
+// SetPolicyMode switches the session's active Bandit allocation policy while preserving learned arm posteriors.
+func (s *Session) SetPolicyMode(mode bandit.PolicyMode) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureBanditLocked()
+	snap := s.banditEng.ExportSnapshot()
+	if mode == "" {
+		mode = bandit.PolicyStaticLegacy
+	}
+	snap.Mode = mode
+	if err := s.banditEng.RestoreSnapshot(snap); err == nil {
+		s.policyMode = s.banditEng.Mode()
+		s.Plan.PolicyMode = s.policyMode
+	}
+}
+
+// BanditSnapshot returns a thread-safe deep copy of the session's Bandit EV-Engine state.
+func (s *Session) BanditSnapshot() bandit.Snapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureBanditLocked()
+	return s.banditEng.ExportSnapshot()
+}
+
+// Evaluate verifies HTTP evidence against this session's attached ProofVault and records the outcome in the Bandit EV-Engine.
+func (s *Session) Evaluate(ev EvidenceBundle) Verdict {
+	return s.EvaluateWithOptions(ev, EvalOptions{})
+}
+
+// EvaluateWithOptions verifies HTTP evidence with optional overrides, seals a ProofReceipt when a vault is attached, and updates bandit posteriors.
+func (s *Session) EvaluateWithOptions(ev EvidenceBundle, opts EvalOptions) Verdict {
+	s.mu.Lock()
+	merged := opts
+	if merged.ProofVault == nil {
+		merged.ProofVault = s.proofVault
+	}
+	if strings.TrimSpace(merged.ProjectSlug) == "" {
+		merged.ProjectSlug = s.ProjectSlug
+	}
+	if strings.TrimSpace(merged.ExplorationID) == "" {
+		merged.ExplorationID = s.ExplorationID
+	}
+	s.mu.Unlock()
+
+	verdict := EvaluateWithOptions(ev, merged)
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ensureBanditLocked()
+	armKey := s.resolveArmKeyLocked(ev.Layer, ev.Method, verdict.ResolvedAssetTier)
+	remTotal := roundMicro(math.Max(0, s.Plan.TotalBudgetUSD-(s.Wave1Spent+s.Wave2Spent)))
+	s.banditEng.Observe(armKey, verdict.Accepted, bandit.MinProbeCostUSD, remTotal, 0)
+	return verdict
+}
+
+func (s *Session) ensureBanditLocked() {
+	if s.banditEng != nil {
+		return
+	}
+	mode := s.policyMode
+	if mode == "" {
+		mode = bandit.PolicyStaticLegacy
+	}
+	s.banditEng = bandit.NewEngine(bandit.Config{
+		Mode:           mode,
+		TotalBudgetUSD: s.Plan.TotalBudgetUSD,
+		ActiveLayers:   s.Plan.ActiveLayers,
+	})
+	s.policyMode = s.banditEng.Mode()
+}
+
+func (s *Session) resolveArmKeyLocked(layer, method, tier string) bandit.ArmKey {
+	l := strings.TrimSpace(layer)
+	if l == "" && len(s.Plan.ActiveLayers) > 0 {
+		l = s.Plan.ActiveLayers[0]
+	}
+	return bandit.ArmKey{
+		Layer:     l,
+		Method:    method,
+		AssetTier: tier,
+	}.Normalize()
 }
 
 // RebalanceWaveCaps updates the session's Wave-1 cap and Wave-2 reserve in place based on pending chains.
@@ -56,6 +169,7 @@ func (s *Session) RebalanceWaveCaps(pendingChains int) planner.SwarmPlan {
 
 	base := s.Plan
 	base.ActiveLayers = slices.Clone(s.Plan.ActiveLayers)
+	base.TopArms = slices.Clone(s.Plan.TopArms)
 	if s.initialWave1Cap > 0 {
 		base.Wave1CapUSD = s.initialWave1Cap
 		base.Wave1Share = s.initialWave1Share
@@ -75,6 +189,7 @@ func (s *Session) RebalanceWaveCaps(pendingChains int) planner.SwarmPlan {
 		s.Plan = base
 		out := s.Plan
 		out.ActiveLayers = slices.Clone(s.Plan.ActiveLayers)
+		out.TopArms = slices.Clone(s.Plan.TopArms)
 		return out
 	}
 
@@ -89,6 +204,7 @@ func (s *Session) RebalanceWaveCaps(pendingChains int) planner.SwarmPlan {
 	s.Plan = rebalanced
 	out := s.Plan
 	out.ActiveLayers = slices.Clone(s.Plan.ActiveLayers)
+	out.TopArms = slices.Clone(s.Plan.TopArms)
 	return out
 }
 
@@ -143,7 +259,7 @@ type BranchRestoreState struct {
 	Hypotheses []string
 }
 
-// SessionRestoreState captures portable guard session spend, plan, and branch state for warm restarts.
+// SessionRestoreState captures portable guard session spend, plan, branch, and bandit state for warm restarts.
 type SessionRestoreState struct {
 	SessionID          string
 	TargetURL          string
@@ -155,6 +271,8 @@ type SessionRestoreState struct {
 	Wave1Spent         float64
 	Wave2Spent         float64
 	Branches           map[string]BranchRestoreState
+	PolicyMode         bandit.PolicyMode `json:"policy_mode,omitempty"`
+	BanditSnapshot     *bandit.Snapshot  `json:"bandit_snapshot,omitempty"`
 }
 
 // ExportRestoreState returns a thread-safe deep copy of the session state suitable for checkpoint persistence.
@@ -162,8 +280,10 @@ func (s *Session) ExportRestoreState() SessionRestoreState {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.ensureBanditLocked()
 	planCopy := s.Plan
 	planCopy.ActiveLayers = slices.Clone(s.Plan.ActiveLayers)
+	planCopy.TopArms = slices.Clone(s.Plan.TopArms)
 	branches := make(map[string]BranchRestoreState, len(s.Branches))
 	for k, b := range s.Branches {
 		if b == nil {
@@ -177,6 +297,7 @@ func (s *Session) ExportRestoreState() SessionRestoreState {
 			Hypotheses: slices.Clone(b.hypotheses),
 		}
 	}
+	banditSnap := s.banditEng.ExportSnapshot()
 	return SessionRestoreState{
 		SessionID:          s.ID,
 		TargetURL:          s.TargetURL,
@@ -188,6 +309,8 @@ func (s *Session) ExportRestoreState() SessionRestoreState {
 		Wave1Spent:         s.Wave1Spent,
 		Wave2Spent:         s.Wave2Spent,
 		Branches:           branches,
+		PolicyMode:         s.policyMode,
+		BanditSnapshot:     &banditSnap,
 	}
 }
 
@@ -262,6 +385,28 @@ func (s *Session) applyRestoreState(st SessionRestoreState) {
 		}
 		s.Branches[cleanKey] = bs
 	}
+	s.ensureBanditLocked()
+	if st.BanditSnapshot != nil {
+		snap := *st.BanditSnapshot
+		if snap.Mode == "" {
+			if st.PolicyMode != "" {
+				snap.Mode = st.PolicyMode
+			} else {
+				snap.Mode = s.policyMode
+			}
+		}
+		if err := s.banditEng.RestoreSnapshot(snap); err == nil {
+			s.policyMode = s.banditEng.Mode()
+			s.Plan.PolicyMode = s.policyMode
+		}
+	} else if st.PolicyMode != "" {
+		snap := s.banditEng.ExportSnapshot()
+		snap.Mode = st.PolicyMode
+		if err := s.banditEng.RestoreSnapshot(snap); err == nil {
+			s.policyMode = s.banditEng.Mode()
+			s.Plan.PolicyMode = s.policyMode
+		}
+	}
 }
 
 // SetARTEXTask associates an upstream ARTEX task identifier with this guard session.
@@ -293,6 +438,9 @@ type SessionSnapshot struct {
 	RemainingTotal    float64           `json:"remaining_total_usd"`
 	ActiveBranches    int               `json:"active_branches"`
 	Escalations       []HITLTicket      `json:"escalations,omitempty"`
+	PolicyMode        bandit.PolicyMode `json:"policy_mode,omitempty"`
+	ShadowPrice       float64           `json:"shadow_price,omitempty"`
+	BanditSnapshot    *bandit.Snapshot  `json:"bandit_snapshot,omitempty"`
 }
 
 // Snapshot returns a thread-safe copy of the session's current spend and circuit-breaker state.
@@ -300,16 +448,18 @@ func (s *Session) Snapshot() SessionSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.ensureBanditLocked()
 	esc := make([]HITLTicket, len(s.Escalations))
 	for i, e := range s.Escalations {
 		esc[i] = cloneHITLTicket(e)
 	}
 	planCopy := s.Plan
 	planCopy.ActiveLayers = slices.Clone(s.Plan.ActiveLayers)
+	planCopy.TopArms = slices.Clone(s.Plan.TopArms)
 	remTotal := roundMicro(math.Max(0, s.Plan.TotalBudgetUSD-(s.Wave1Spent+s.Wave2Spent)))
 	remW1 := roundMicro(math.Min(remTotal, math.Max(0, s.Plan.Wave1CapUSD-s.Wave1Spent)))
 
-	return SessionSnapshot{
+	snap := SessionSnapshot{
 		ID:                s.ID,
 		ProjectSlug:       s.ProjectSlug,
 		Plan:              planCopy,
@@ -322,6 +472,13 @@ func (s *Session) Snapshot() SessionSnapshot {
 		ActiveBranches:    len(s.Branches),
 		Escalations:       esc,
 	}
+	if s.policyMode != bandit.PolicyStaticLegacy || s.banditEng.TotalPulls() > 0 {
+		bSnap := s.banditEng.ExportSnapshot()
+		snap.PolicyMode = s.policyMode
+		snap.ShadowPrice = bSnap.ShadowPrice
+		snap.BanditSnapshot = &bSnap
+	}
+	return snap
 }
 
 func cloneHITLTicket(t HITLTicket) HITLTicket {
@@ -430,7 +587,26 @@ func (s *Session) AuthorizeWithContext(wave int, method, assetTier, branchKey st
 		}
 	}
 
-	if s.Plan.EarlyStopEV && !pctx.BypassEVFloor && effectiveEV < s.Plan.MarginalEVFloorUSD {
+	s.ensureBanditLocked()
+	armKey := s.resolveArmKeyLocked(pctx.Layer, cleanMethod, cleanTier)
+	var bDecPtr *bandit.Decision
+	if s.policyMode != bandit.PolicyStaticLegacy {
+		bDec := s.banditEng.ScoreProbe(armKey, pctx.ChainDepth, pctx.ChainDeltaEV, costUSD)
+		bDecPtr = &bDec
+		if s.Plan.EarlyStopEV && !pctx.BypassEVFloor && !bDec.Allowed {
+			return ProbeDecision{
+				Allowed:         false,
+				Wave:            normWave,
+				Reason:          bDec.Reason,
+				RemainingWave1:  remW1,
+				RemainingTotal:  remTotal,
+				RecommendedPool: route,
+				EffectiveEVUSD:  effectiveEV,
+				MatchedItemID:   matchedID,
+				BanditDecision:  bDecPtr,
+			}
+		}
+	} else if s.Plan.EarlyStopEV && !pctx.BypassEVFloor && effectiveEV < s.Plan.MarginalEVFloorUSD {
 		return ProbeDecision{
 			Allowed:         false,
 			Wave:            normWave,
@@ -591,6 +767,7 @@ func (s *Session) AuthorizeWithContext(wave int, method, assetTier, branchKey st
 	}
 	remTotal = roundMicro(math.Max(0, s.Plan.TotalBudgetUSD-(s.Wave1Spent+s.Wave2Spent)))
 	remW1 = roundMicro(math.Min(remTotal, math.Max(0, s.Plan.Wave1CapUSD-s.Wave1Spent)))
+	s.banditEng.Observe(armKey, madeProgress, costUSD, remTotal, 0)
 
 	var outEV float64
 	if isFiniteNonNegative(pctx.EVMultiplier) && pctx.EVMultiplier > 0 && pctx.EVMultiplier != 1.0 {
@@ -605,6 +782,7 @@ func (s *Session) AuthorizeWithContext(wave int, method, assetTier, branchKey st
 		RecommendedPool: route,
 		EffectiveEVUSD:  outEV,
 		MatchedItemID:   matchedID,
+		BanditDecision:  bDecPtr,
 	}
 }
 

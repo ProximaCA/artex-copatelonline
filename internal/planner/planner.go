@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"math"
 	"slices"
+	"sort"
 	"strings"
+
+	"github.com/ProximaCA/artex-copatelonline/internal/bandit"
 )
 
 // RegimeScarcity represents tight budgets ($15 or below) where Wave 1 only scans cheap root surfaces.
@@ -47,25 +50,27 @@ type ModelProfile struct {
 
 // PlanRequest defines user inputs for computing a swarm execution plan.
 type PlanRequest struct {
-	Name              string   `json:"name,omitempty"`
-	Project           string   `json:"project,omitempty"`
-	TaskMode          string   `json:"task_mode,omitempty"`
-	ExplorationID     string   `json:"exploration_id,omitempty"`
-	RestoreToken      string   `json:"restore_token,omitempty"`
-	TargetURL         string   `json:"target_url"`
-	Description       string   `json:"description,omitempty"`
-	Layers            []string `json:"layers"`
-	EnableChains      bool     `json:"enable_chains"`
-	EarlyStopEV       bool     `json:"early_stop_ev"`
-	EnableChainsSet   bool     `json:"-"`
-	EarlyStopEVSet    bool     `json:"-"`
-	FallbackLocal     bool     `json:"fallback_local,omitempty"`
-	BudgetMode        string   `json:"budget_mode"`
-	BudgetUSD         float64  `json:"budget_usd"`
-	TokenBudget       int64    `json:"token_budget"`
-	MaxWorkers        int      `json:"max_workers"`
-	RoutineProfileID  string   `json:"routine_profile_id,omitempty"`
-	FlagshipProfileID string   `json:"flagship_profile_id,omitempty"`
+	Name              string            `json:"name,omitempty"`
+	Project           string            `json:"project,omitempty"`
+	TaskMode          string            `json:"task_mode,omitempty"`
+	ExplorationID     string            `json:"exploration_id,omitempty"`
+	RestoreToken      string            `json:"restore_token,omitempty"`
+	TargetURL         string            `json:"target_url"`
+	Description       string            `json:"description,omitempty"`
+	Layers            []string          `json:"layers"`
+	EnableChains      bool              `json:"enable_chains"`
+	EarlyStopEV       bool              `json:"early_stop_ev"`
+	EnableChainsSet   bool              `json:"-"`
+	EarlyStopEVSet    bool              `json:"-"`
+	FallbackLocal     bool              `json:"fallback_local,omitempty"`
+	BudgetMode        string            `json:"budget_mode"`
+	BudgetUSD         float64           `json:"budget_usd"`
+	TokenBudget       int64             `json:"token_budget"`
+	MaxWorkers        int               `json:"max_workers"`
+	RoutineProfileID  string            `json:"routine_profile_id,omitempty"`
+	FlagshipProfileID string            `json:"flagship_profile_id,omitempty"`
+	PolicyMode        bandit.PolicyMode `json:"policy_mode,omitempty"`
+	BanditSnapshot    *bandit.Snapshot  `json:"bandit_snapshot,omitempty"`
 }
 
 // UnmarshalJSON decodes PlanRequest while accepting natural agent aliases (target/url, objective/goal, budget, tokens, workers) and defaulting omitted enable_chains and early_stop_ev fields to true.
@@ -73,19 +78,20 @@ func (r *PlanRequest) UnmarshalJSON(data []byte) error {
 	type alias PlanRequest
 	aux := struct {
 		*alias
-		Target       string   `json:"target"`
-		URL          string   `json:"url"`
-		ProjectID    string   `json:"project_id"`
-		Mode         string   `json:"mode"`
-		Exploration  string   `json:"exploration"`
-		ResumeToken  string   `json:"resume_token"`
-		Objective    string   `json:"objective"`
-		Goal         string   `json:"goal"`
-		Budget       *float64 `json:"budget"`
-		Tokens       *int64   `json:"tokens"`
-		Workers      *int     `json:"workers"`
-		EnableChains *bool    `json:"enable_chains"`
-		EarlyStopEV  *bool    `json:"early_stop_ev"`
+		Target         string            `json:"target"`
+		URL            string            `json:"url"`
+		ProjectID      string            `json:"project_id"`
+		Mode           string            `json:"mode"`
+		AllocationMode bandit.PolicyMode `json:"allocation_mode"`
+		Exploration    string            `json:"exploration"`
+		ResumeToken    string            `json:"resume_token"`
+		Objective      string            `json:"objective"`
+		Goal           string            `json:"goal"`
+		Budget         *float64          `json:"budget"`
+		Tokens         *int64            `json:"tokens"`
+		Workers        *int              `json:"workers"`
+		EnableChains   *bool             `json:"enable_chains"`
+		EarlyStopEV    *bool             `json:"early_stop_ev"`
 	}{
 		alias: (*alias)(r),
 	}
@@ -105,6 +111,9 @@ func (r *PlanRequest) UnmarshalJSON(data []byte) error {
 	}
 	if strings.TrimSpace(r.TaskMode) == "" && strings.TrimSpace(aux.Mode) != "" {
 		r.TaskMode = aux.Mode
+	}
+	if strings.TrimSpace(string(r.PolicyMode)) == "" && strings.TrimSpace(string(aux.AllocationMode)) != "" {
+		r.PolicyMode = aux.AllocationMode
 	}
 	if strings.TrimSpace(r.ExplorationID) == "" && strings.TrimSpace(aux.Exploration) != "" {
 		r.ExplorationID = aux.Exploration
@@ -138,25 +147,28 @@ func (r *PlanRequest) UnmarshalJSON(data []byte) error {
 
 // SwarmPlan holds the orchestrator's resolved concurrency, wave quotas, and routing parameters.
 type SwarmPlan struct {
-	Regime               string   `json:"regime"`
-	TotalBudgetUSD       float64  `json:"total_budget_usd"`
-	TokenBudget          int64    `json:"token_budget"`
-	RecommendedWorkers   int      `json:"recommended_workers"`
-	MaxWorkersCap        int      `json:"max_workers_cap"`
-	Wave1Share           float64  `json:"wave1_share"`
-	Wave1CapUSD          float64  `json:"wave1_cap_usd"`
-	Wave2ReserveUSD      float64  `json:"wave2_reserve_usd"`
-	Wave1MaxItemCostUSD  float64  `json:"wave1_max_item_cost_usd"`
-	ParallelWave2Workers int      `json:"parallel_wave2_workers"`
-	MarginalEVFloorUSD   float64  `json:"marginal_ev_floor_usd"`
-	ActiveLayers         []string `json:"active_layers"`
-	EnableChains         bool     `json:"enable_chains"`
-	EarlyStopEV          bool     `json:"early_stop_ev"`
-	RoutineModel         string   `json:"routine_model"`
-	FlagshipModel        string   `json:"flagship_model"`
-	RoutineBlendedPerM   float64  `json:"routine_blended_per_m"`
-	FlagshipBlendedPerM  float64  `json:"flagship_blended_per_m"`
-	BlendedSwarmPerM     float64  `json:"blended_swarm_per_m"`
+	Regime               string            `json:"regime"`
+	TotalBudgetUSD       float64           `json:"total_budget_usd"`
+	TokenBudget          int64             `json:"token_budget"`
+	RecommendedWorkers   int               `json:"recommended_workers"`
+	MaxWorkersCap        int               `json:"max_workers_cap"`
+	Wave1Share           float64           `json:"wave1_share"`
+	Wave1CapUSD          float64           `json:"wave1_cap_usd"`
+	Wave2ReserveUSD      float64           `json:"wave2_reserve_usd"`
+	Wave1MaxItemCostUSD  float64           `json:"wave1_max_item_cost_usd"`
+	ParallelWave2Workers int               `json:"parallel_wave2_workers"`
+	MarginalEVFloorUSD   float64           `json:"marginal_ev_floor_usd"`
+	ActiveLayers         []string          `json:"active_layers"`
+	EnableChains         bool              `json:"enable_chains"`
+	EarlyStopEV          bool              `json:"early_stop_ev"`
+	RoutineModel         string            `json:"routine_model"`
+	FlagshipModel        string            `json:"flagship_model"`
+	RoutineBlendedPerM   float64           `json:"routine_blended_per_m"`
+	FlagshipBlendedPerM  float64           `json:"flagship_blended_per_m"`
+	BlendedSwarmPerM     float64           `json:"blended_swarm_per_m"`
+	PolicyMode           bandit.PolicyMode `json:"policy_mode,omitempty"`
+	ShadowPrice          float64           `json:"shadow_price,omitempty"`
+	TopArms              []bandit.Decision `json:"top_arms,omitempty"`
 }
 
 // DefaultCatalog returns built-in reference model profiles for standalone operation.
@@ -363,7 +375,7 @@ func Compute(req PlanRequest, pool []ModelProfile) SwarmPlan {
 	w1Cap := roundFn(totalUSD * w1Share)
 	w2Reserve := roundFn(math.Max(0, totalUSD-w1Cap))
 
-	return SwarmPlan{
+	plan := SwarmPlan{
 		Regime:               regime,
 		TotalBudgetUSD:       totalUSD,
 		TokenBudget:          tokens,
@@ -384,12 +396,95 @@ func Compute(req PlanRequest, pool []ModelProfile) SwarmPlan {
 		FlagshipBlendedPerM:  fBlend,
 		BlendedSwarmPerM:     swarmPerM,
 	}
+	if strings.TrimSpace(string(req.PolicyMode)) != "" || req.BanditSnapshot != nil {
+		applyBanditAdaptation(&plan, req, roundFn)
+	}
+	return plan
+}
+
+func applyBanditAdaptation(plan *SwarmPlan, req PlanRequest, roundFn func(float64) float64) {
+	mode := bandit.PolicyMode(strings.ToLower(strings.TrimSpace(string(req.PolicyMode))))
+	if mode == "" && req.BanditSnapshot != nil {
+		mode = req.BanditSnapshot.Mode
+	}
+	if mode == "" {
+		mode = bandit.PolicyThompsonWhittle
+	}
+
+	eng := bandit.NewEngine(bandit.Config{
+		Mode:           mode,
+		Seed:           1,
+		TotalBudgetUSD: plan.TotalBudgetUSD,
+		ActiveLayers:   plan.ActiveLayers,
+	})
+	hasHistory := false
+	if req.BanditSnapshot != nil {
+		snap := *req.BanditSnapshot
+		if snap.Mode == "" {
+			snap.Mode = mode
+		}
+		if err := eng.RestoreSnapshot(snap); err == nil {
+			hasHistory = snap.TotalPulls > 0
+		}
+	}
+
+	plan.PolicyMode = eng.Mode()
+	plan.ShadowPrice = round2(eng.ShadowPrice())
+	if eng.Mode() == bandit.PolicyStaticLegacy {
+		return
+	}
+
+	allRanked := eng.TopArms(bandit.MaxArms)
+	if len(allRanked) == 0 {
+		return
+	}
+	topLimit := minInt(6, len(allRanked))
+	plan.TopArms = slices.Clone(allRanked[:topLimit])
+
+	// Reorder ActiveLayers by descending best per-layer UCB-EV score (stable on original order).
+	bestByLayer := make(map[string]float64, len(plan.ActiveLayers))
+	var w1Weight, w2Weight float64
+	for _, d := range allRanked {
+		if cur, ok := bestByLayer[d.Arm.Layer]; !ok || d.UCBIndex > cur {
+			bestByLayer[d.Arm.Layer] = d.UCBIndex
+		}
+		if d.Arm.Method == bandit.MethodLogicChain {
+			w2Weight += math.Max(0, d.UCBIndex)
+		} else {
+			w1Weight += math.Max(0, d.UCBIndex)
+		}
+	}
+	origOrder := make(map[string]int, len(plan.ActiveLayers))
+	for i, layer := range plan.ActiveLayers {
+		origOrder[layer] = i
+	}
+	reordered := slices.Clone(plan.ActiveLayers)
+	sort.SliceStable(reordered, func(i, j int) bool {
+		si := bestByLayer[reordered[i]]
+		sj := bestByLayer[reordered[j]]
+		if si != sj {
+			return si > sj
+		}
+		return origOrder[reordered[i]] < origOrder[reordered[j]]
+	})
+	plan.ActiveLayers = reordered
+
+	// When empirical bandit pulls exist, smoothly blend Wave-1/Wave-2 split toward observed arm yield.
+	if hasHistory && plan.EnableChains && (w1Weight+w2Weight) > 0 {
+		empiricalW1 := w1Weight / (w1Weight + w2Weight)
+		blended := 0.5*plan.Wave1Share + 0.5*empiricalW1
+		blended = math.Min(0.70, math.Max(0.15, blended))
+		plan.Wave1Share = round4(blended)
+		plan.Wave1CapUSD = roundFn(plan.TotalBudgetUSD * plan.Wave1Share)
+		plan.Wave2ReserveUSD = roundFn(math.Max(0, plan.TotalBudgetUSD-plan.Wave1CapUSD))
+	}
 }
 
 // RebalanceWaveBudget sweeps unspent Wave-1 surface budget into Wave-2 chain reserve when open chains await verification.
 func RebalanceWaveBudget(plan SwarmPlan, wave1SpentUSD float64, pendingChains int) SwarmPlan {
 	out := plan
 	out.ActiveLayers = slices.Clone(plan.ActiveLayers)
+	out.TopArms = slices.Clone(plan.TopArms)
 	if !out.EnableChains || pendingChains <= 0 {
 		return out
 	}

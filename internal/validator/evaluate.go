@@ -4,13 +4,16 @@ package validator
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"math"
 	"net/url"
 	"regexp"
 	"slices"
 	"strings"
 
+	"github.com/ProximaCA/artex-copatelonline/internal/bandit"
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
+	"github.com/ProximaCA/artex-copatelonline/internal/proof"
 )
 
 // TierLow denotes non-critical public or informational assets.
@@ -112,14 +115,16 @@ func (b *EvidenceBundle) UnmarshalJSON(data []byte) error {
 
 // Verdict reports whether an HTTP evidence bundle proves impact and provides calibrated EV risk metrics.
 type Verdict struct {
-	Accepted              bool     `json:"accepted"`
-	Reason                string   `json:"reason"`
-	ResolvedAssetTier     string   `json:"resolved_asset_tier"`
-	CriticalityConfidence string   `json:"criticality_confidence"`
-	CalibratedLossUSD     float64  `json:"calibrated_loss_usd"`
-	ExpectedValueUSD      float64  `json:"expected_value_usd"`
-	GoodhartRatio         float64  `json:"goodhart_ratio"`
-	SignalsMatched        []string `json:"signals_matched,omitempty"`
+	Accepted              bool           `json:"accepted"`
+	Reason                string         `json:"reason"`
+	ResolvedAssetTier     string         `json:"resolved_asset_tier"`
+	CriticalityConfidence string         `json:"criticality_confidence"`
+	CalibratedLossUSD     float64        `json:"calibrated_loss_usd"`
+	ExpectedValueUSD      float64        `json:"expected_value_usd"`
+	GoodhartRatio         float64        `json:"goodhart_ratio"`
+	SignalsMatched        []string       `json:"signals_matched,omitempty"`
+	Receipt               *proof.Receipt `json:"receipt,omitempty"`
+	ReceiptError          string         `json:"receipt_error,omitempty"`
 }
 
 // HITLTicket captures context for human escalation when a logic-chain worker hits the circuit breaker.
@@ -142,19 +147,23 @@ type ProbeContext struct {
 	ExtraM3Tokens      int64   `json:"extra_m3_tokens,omitempty"`
 	CooldownBlocked    bool    `json:"cooldown_blocked,omitempty"`
 	MatchedItemID      string  `json:"matched_item_id,omitempty"`
+	Layer              string  `json:"layer,omitempty"`
+	ChainDepth         int     `json:"chain_depth,omitempty"`
+	ChainDeltaEV       float64 `json:"chain_delta_ev,omitempty"`
 }
 
 // ProbeDecision reports whether a worker is allowed to spend budget on a candidate action.
 type ProbeDecision struct {
-	Allowed         bool        `json:"allowed"`
-	Wave            int         `json:"wave"`
-	Reason          string      `json:"reason"`
-	RemainingWave1  float64     `json:"remaining_wave1_usd"`
-	RemainingTotal  float64     `json:"remaining_total_usd"`
-	RecommendedPool string      `json:"recommended_pool"`
-	EffectiveEVUSD  float64     `json:"effective_ev_usd,omitempty"`
-	MatchedItemID   string      `json:"matched_item_id,omitempty"`
-	Escalation      *HITLTicket `json:"escalation,omitempty"`
+	Allowed         bool             `json:"allowed"`
+	Wave            int              `json:"wave"`
+	Reason          string           `json:"reason"`
+	RemainingWave1  float64          `json:"remaining_wave1_usd"`
+	RemainingTotal  float64          `json:"remaining_total_usd"`
+	RecommendedPool string           `json:"recommended_pool"`
+	EffectiveEVUSD  float64          `json:"effective_ev_usd,omitempty"`
+	MatchedItemID   string           `json:"matched_item_id,omitempty"`
+	Escalation      *HITLTicket      `json:"escalation,omitempty"`
+	BanditDecision  *bandit.Decision `json:"bandit_decision,omitempty"`
 }
 
 type proofRule struct {
@@ -190,9 +199,12 @@ var (
 	k8sSecretKindRe = regexp.MustCompile(`(?i)"kind"\s*:\s*"secret(?:list)?"`)
 )
 
-// EvalOptions configures optional RCI policy constraints during HTTP evidence evaluation.
+// EvalOptions configures optional RCI policy constraints and cryptographic proof sealing during HTTP evidence evaluation.
 type EvalOptions struct {
 	RequireBaselineProof bool
+	ProofVault           *proof.Vault
+	ProjectSlug          string
+	ExplorationID        string
 }
 
 // Evaluate verifies raw HTTP evidence and computes asset-calibrated Expected Value (EV).
@@ -200,8 +212,66 @@ func Evaluate(ev EvidenceBundle) Verdict {
 	return EvaluateWithOptions(ev, EvalOptions{})
 }
 
-// EvaluateWithOptions verifies raw HTTP evidence while enforcing optional RCI policy constraints.
+// EvaluateWithOptions verifies raw HTTP evidence while enforcing optional RCI policy constraints and sealing a ProofReceipt when configured.
 func EvaluateWithOptions(ev EvidenceBundle, opts EvalOptions) Verdict {
+	v := evaluateCore(ev, opts)
+	return sealVerdictIfConfigured(ev, v, opts)
+}
+
+func sealVerdictIfConfigured(ev EvidenceBundle, v Verdict, opts EvalOptions) Verdict {
+	if opts.ProofVault == nil {
+		return v
+	}
+	var base *proof.BaselineInput
+	if ev.Baseline != nil {
+		base = &proof.BaselineInput{
+			StatusCode:   ev.Baseline.StatusCode,
+			ResponseBody: ev.Baseline.ResponseBody,
+			PrincipalID:  ev.Baseline.PrincipalID,
+		}
+	}
+	var respHeaders map[string]string
+	if len(ev.ResponseHeader) > 0 {
+		respHeaders = maps.Clone(ev.ResponseHeader)
+	}
+	rec, err := opts.ProofVault.Append(proof.AppendInput{
+		Evidence: proof.EvidenceInput{
+			TargetURL:       ev.TargetURL,
+			Layer:           ev.Layer,
+			Method:          ev.Method,
+			HTTPMethod:      ev.HTTPMethod,
+			StatusCode:      ev.StatusCode,
+			RequestRaw:      ev.RequestRaw,
+			ResponseBody:    ev.ResponseBody,
+			ResponseHeaders: respHeaders,
+			Baseline:        base,
+		},
+		Verdict: proof.VerdictInput{
+			Accepted:              v.Accepted,
+			Reason:                v.Reason,
+			ResolvedAssetTier:     v.ResolvedAssetTier,
+			CriticalityConfidence: v.CriticalityConfidence,
+			CalibratedLossUSD:     v.CalibratedLossUSD,
+			ExpectedValueUSD:      v.ExpectedValueUSD,
+			GoodhartRatio:         v.GoodhartRatio,
+			SignalsMatched:        slices.Clone(v.SignalsMatched),
+		},
+	})
+	if err != nil {
+		v.Accepted = false
+		v.CalibratedLossUSD = 0
+		v.ExpectedValueUSD = 0
+		v.GoodhartRatio = 0
+		v.Receipt = nil
+		v.ReceiptError = err.Error()
+		v.Reason = "proof vault sealing failed"
+		return v
+	}
+	v.Receipt = &rec
+	return v
+}
+
+func evaluateCore(ev EvidenceBundle, opts EvalOptions) Verdict {
 	tier, confidence := resolveCriticality(ev.TargetURL, ev.AssetTier)
 	targetClean := strings.TrimSpace(ev.TargetURL)
 	methodClean := strings.TrimSpace(ev.HTTPMethod)

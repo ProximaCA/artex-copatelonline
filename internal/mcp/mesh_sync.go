@@ -162,6 +162,38 @@ func (s *Server) syncMeshGraphGet(ctx context.Context, slug string) (graph.Summa
 	return decoded.Summary, true, nil
 }
 
+func (s *Server) syncMeshProofCount(ctx context.Context, slug string) (int, *apperr.Detail) {
+	cleanSlug := hive.SlugifyTarget("", slug)
+	payload, _ := json.Marshal(map[string]string{"project": cleanSlug})
+	rpcCtx, cancel := s.meshRPCContext(ctx)
+	defer cancel()
+
+	resp, err := s.cfg.MeshClient.SyncRPC(rpcCtx, mesh.SyncRequest{
+		Op:      "proof.list",
+		Project: cleanSlug,
+		Payload: payload,
+	})
+	if err != nil {
+		d := apperr.New(codeMeshSyncError, "mesh coordinator proof count sync failed: "+err.Error(), "Verify --coordinator reachability and cmn1 node token.", true)
+		return 0, &d
+	}
+	if !resp.OK {
+		if resp.Code == apperr.CodeProjectNotFound {
+			return 0, nil
+		}
+		d := mapMeshSyncError(resp, "Verify project slug and coordinator permissions.")
+		return 0, &d
+	}
+	var decoded struct {
+		Count int `json:"count"`
+	}
+	if err := json.Unmarshal(resp.Data, &decoded); err != nil {
+		d := apperr.New(codeMeshSyncError, "invalid coordinator proof list response", "Check coordinator version compatibility.", false)
+		return 0, &d
+	}
+	return decoded.Count, nil
+}
+
 func (s *Server) syncMeshProofAppend(ctx context.Context, slug string, ev validator.EvidenceBundle, verdict validator.Verdict) (*proof.Receipt, *apperr.Detail) {
 	cleanSlug := hive.SlugifyTarget("", slug)
 	if cleanSlug == "" {

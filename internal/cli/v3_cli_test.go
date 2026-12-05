@@ -15,7 +15,10 @@ import (
 	"time"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/cli/arena"
+	"github.com/ProximaCA/artex-copatelonline/internal/graph"
+	"github.com/ProximaCA/artex-copatelonline/internal/hive"
 	"github.com/ProximaCA/artex-copatelonline/internal/mesh"
+	"github.com/ProximaCA/artex-copatelonline/internal/planner"
 	"github.com/ProximaCA/artex-copatelonline/internal/proof"
 	"github.com/ProximaCA/artex-copatelonline/internal/server"
 	"github.com/ProximaCA/artex-copatelonline/internal/validator"
@@ -505,5 +508,107 @@ func TestCLIHealthcheck(t *testing.T) {
 	err = RunWithStdin([]string{"healthcheck", "--url", "http://" + closedAddr + "/healthz", "--timeout", "500ms"}, "v3.0.0", nil, &out, &errOut)
 	if ExitCodeOf(err) != 1 {
 		t.Fatalf("expected exit 1 on unreachable endpoint, got %d (%v)", ExitCodeOf(err), err)
+	}
+}
+
+func TestCLIRCICycleAppliesGraphPolicyWR02(t *testing.T) {
+	projectsDir := filepath.Join(t.TempDir(), "cli-rci-projects")
+	store, err := hive.NewStore(projectsDir)
+	if err != nil {
+		t.Fatalf("hive.NewStore: %v", err)
+	}
+	for _, in := range []hive.RecordInput{
+		{
+			TargetURL: "https://clirci.example.com",
+			Project:   "cli-rci-proj",
+			Endpoint:  "/api/v1/billing/config",
+			Severity:  "medium",
+			Category:  "token_leak",
+			Layer:     planner.LayerBackend,
+			Summary:   "Internal service token leaked in config response",
+			Verified:  true,
+		},
+		{
+			TargetURL: "https://clirci.example.com",
+			Project:   "cli-rci-proj",
+			Endpoint:  "/api/v1/billing/orders/42",
+			Severity:  "high",
+			Category:  "idor_read",
+			Layer:     planner.LayerBackend,
+			Summary:   "Cross-tenant IDOR read on billing orders",
+			Verified:  true,
+		},
+		{
+			TargetURL: "https://clirci.example.com",
+			Project:   "cli-rci-proj",
+			Endpoint:  "/api/v1/billing/webhook",
+			Severity:  "high",
+			Category:  "ssrf_primitive",
+			Layer:     planner.LayerBackend,
+			Summary:   "SSRF callback primitive on billing webhook preview",
+			Verified:  true,
+		},
+	} {
+		if _, err := store.Record(in); err != nil {
+			t.Fatalf("seed record: %v", err)
+		}
+	}
+	pm, err := store.LoadExisting("https://clirci.example.com", "cli-rci-proj")
+	if err != nil || len(pm.Chains) < 2 {
+		t.Fatalf("expected >=2 chains, got err=%v len=%d", err, len(pm.Chains))
+	}
+	verifiedChain := pm.Chains[0]
+	if _, err := store.Record(hive.RecordInput{
+		TargetURL:  "https://clirci.example.com",
+		Project:    "cli-rci-proj",
+		ResolveID:  verifiedChain.ID,
+		Resolution: "verified",
+	}); err != nil {
+		t.Fatalf("verify first chain: %v", err)
+	}
+	ruleKey := strings.TrimSpace(verifiedChain.Rule)
+	if ruleKey == "" {
+		ruleKey = verifiedChain.ID
+	}
+	if _, err := store.ApplyProjectGraphPolicy("cli-rci-proj", func(g *graph.Hypergraph) int {
+		_ = g.AddNode(graph.Node{ID: "cli-src", Kind: graph.KindRoute, Layer: planner.LayerBackend, AssetTier: validator.TierCritical, Label: "/api/v1/billing/webhook"})
+		_ = g.AddNode(graph.Node{ID: "cli-dst", Kind: graph.KindAsset, Layer: planner.LayerInfra, AssetTier: validator.TierCritical, Label: "billing-creds", ImpactUSD: 250000})
+		_ = g.AddHyperedge(graph.Hyperedge{
+			ID:         "edge-cli-rci-target",
+			TailIDs:    []string{"cli-src"},
+			HeadID:     "cli-dst",
+			EdgeType:   ruleKey,
+			Weight:     0.50,
+			Confidence: 0.90,
+		})
+		return 1
+	}); err != nil {
+		t.Fatalf("seed hyperedge: %v", err)
+	}
+
+	var out, errOut bytes.Buffer
+	if err := RunWithStdin([]string{
+		"rci", "--projects-dir", projectsDir, "--project", "cli-rci-proj", "--action", "cycle", "--json",
+	}, "v3.0.0", nil, &out, &errOut); err != nil {
+		t.Fatalf("copatel rci cycle failed: %v stderr=%s", err, errOut.String())
+	}
+
+	reloaded, err := hive.NewStore(projectsDir)
+	if err != nil {
+		t.Fatalf("reload hive.Store: %v", err)
+	}
+	gSnap, _, err := reloaded.ProjectGraph("cli-rci-proj")
+	if err != nil {
+		t.Fatalf("ProjectGraph after CLI RCI cycle: %v", err)
+	}
+	found := false
+	for _, e := range gSnap.Edges {
+		if e.ID == "edge-cli-rci-target" && e.Weight == 0.85 {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected CLI RCI cycle to persist calibrated edge weight 0.85 on disk, got edges=%+v", gSnap.Edges)
 	}
 }

@@ -173,6 +173,7 @@ func (e *Engine) attachLaunchRestoreHook(sess *validator.Session, req planner.Pl
 		SessionID:       sess.ID,
 		ActivitySummary: "session launched",
 		SessionState:    &saved,
+		BanditSnapshot:  saved.BanditSnapshot,
 	}); err == nil {
 		res.ExplorationID = hook.ExplorationID
 		res.RestoreToken = hook.RestoreToken
@@ -197,7 +198,7 @@ func (e *Engine) restoreWarmSessionHTTP(
 		return bridge.LaunchResult{}, err
 	}
 	if sess, ok := e.registry.Get(res.SessionID); ok && sess != nil {
-		e.hydrateSessionV3(sess, res.WarmContext.ProjectSlug, res.ExplorationID, r)
+		e.hydrateRestoredSessionV3(sess, res.WarmContext.ProjectSlug, res.ExplorationID, r)
 	}
 	if strings.TrimSpace(agentID) != "" {
 		_ = e.hive.RecordAgentActivity(hive.AgentActivityInput{

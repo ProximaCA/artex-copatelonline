@@ -84,11 +84,17 @@ func handleCoordinatorSyncForMCPTest(store *hive.Store, req mesh.SyncRequest) me
 		}
 		res, err := store.SwarmBoardOp(in)
 		if err != nil {
+			status := http.StatusBadRequest
 			code := apperr.CodeInvalidArgument
-			if errors.Is(err, hive.ErrStaleFenceEpoch) {
+			switch {
+			case errors.Is(err, hive.ErrStaleFenceEpoch):
+				status = http.StatusConflict
 				code = "MESH_EPOCH_STALE"
+			case errors.Is(err, hive.ErrTaskNotFound):
+				status = http.StatusNotFound
+				code = apperr.CodeTaskNotFound
 			}
-			return mesh.SyncResponse{OK: false, Code: code, Error: err.Error(), HTTPStatus: http.StatusBadRequest}
+			return mesh.SyncResponse{OK: false, Code: code, Error: err.Error(), HTTPStatus: status}
 		}
 		raw, _ := json.Marshal(res)
 		return mesh.SyncResponse{OK: true, Data: raw, HTTPStatus: http.StatusOK}
@@ -103,6 +109,24 @@ func handleCoordinatorSyncForMCPTest(store *hive.Store, req mesh.SyncRequest) me
 			return mesh.SyncResponse{OK: false, Code: code, Error: err.Error(), HTTPStatus: http.StatusNotFound}
 		}
 		raw, _ := json.Marshal(map[string]any{"project": req.Project, "snapshot": snap, "summary": sum})
+		return mesh.SyncResponse{OK: true, Data: raw, HTTPStatus: http.StatusOK}
+
+	case op == "proof.list":
+		slug := req.Project
+		recs, err := store.ListProofReceipts(slug)
+		if err != nil {
+			code := apperr.CodeInvalidArgument
+			status := http.StatusBadRequest
+			if errors.Is(err, hive.ErrProjectNotFound) {
+				code = apperr.CodeProjectNotFound
+				status = http.StatusNotFound
+			}
+			return mesh.SyncResponse{OK: false, Code: code, Error: err.Error(), HTTPStatus: status}
+		}
+		if recs == nil {
+			recs = []proof.Receipt{}
+		}
+		raw, _ := json.Marshal(map[string]any{"project_slug": slug, "count": len(recs), "receipts": recs})
 		return mesh.SyncResponse{OK: true, Data: raw, HTTPStatus: http.StatusOK}
 
 	case op == "proof.append":
@@ -208,6 +232,19 @@ func TestMCPMeshFederationEndToEndCR05(t *testing.T) {
 		MeshClient: client,
 	})
 
+	// 0. Unseeded brand-new project succeeds gracefully when Coordinator returns 404 PROJECT_NOT_FOUND on graph.get (CR-01 + WR-05).
+	unseededRes := srv.executeTool(context.Background(), "copatel_project_context", json.RawMessage(`{"project":"unseeded-new-proj","target_url":"https://brandnew.example.com"}`), nil)
+	if unseededRes.IsError {
+		t.Fatalf("federated project_context on unseeded project should succeed on 404 PROJECT_NOT_FOUND, got: %+v", unseededRes.Content)
+	}
+	unseededMap, ok := unseededRes.StructuredContent.(map[string]any)
+	if !ok || unseededMap["mesh_federated"] != true || unseededMap["proof_count"] != 0 {
+		t.Fatalf("expected unseeded federated project_context mesh_federated=true proof_count=0, got %#v", unseededRes.StructuredContent)
+	}
+	if _, hasGraph := unseededMap["graph_summary"]; hasGraph {
+		t.Fatalf("expected no graph_summary for unseeded project, got %#v", unseededMap["graph_summary"])
+	}
+
 	// 1. Federated copatel_swarm_board add + claim -> lands on coordHive.
 	addRes := srv.executeTool(context.Background(), "copatel_swarm_board", json.RawMessage(`{"action":"add","project":"fed-proj","title":"Verify IMDS chain","priority":"P0","role":"alchemist","agent_id":"worker-mcp-1"}`), nil)
 	if addRes.IsError {
@@ -257,6 +294,43 @@ func TestMCPMeshFederationEndToEndCR05(t *testing.T) {
 	}
 	if rep := proof.VerifyBundle(coordBundle, coordBundle.SignerPubKey); !rep.Verified {
 		t.Fatalf("coordinator bundle failed offline verify: %+v", rep)
+	}
+
+	// 3b. WR-05: Federated copatel_project_context reflects Coordinator proof_count=1 (not local worker disk 0).
+	ctxAfterProof := srv.executeTool(context.Background(), "copatel_project_context", json.RawMessage(`{"project":"fed-proj","target_url":"https://fed.example.com"}`), nil)
+	if ctxAfterProof.IsError {
+		t.Fatalf("federated project_context after proof failed: %+v", ctxAfterProof.Content)
+	}
+	afterProofMap, ok := ctxAfterProof.StructuredContent.(map[string]any)
+	if !ok || afterProofMap["proof_count"] != 1 {
+		t.Fatalf("expected Coordinator proof_count=1 in federated project_context, got %#v", afterProofMap["proof_count"])
+	}
+
+	// 3c. CR-01: Domain 404 TASK_NOT_FOUND and 401 INVALID_RESTORE_TOKEN surface exact domain codes (not MESH_SYNC_ERROR).
+	missingTaskRes := srv.executeTool(context.Background(), "copatel_swarm_board", json.RawMessage(`{"action":"complete","project":"fed-proj","task_id":"TASK-999","agent_id":"worker-mcp-1"}`), nil)
+	if !missingTaskRes.IsError || errCodeFromToolResult(missingTaskRes) != apperr.CodeTaskNotFound {
+		t.Fatalf("expected exact %s on missing federated task, got isErr=%v code=%q content=%+v", apperr.CodeTaskNotFound, missingTaskRes.IsError, errCodeFromToolResult(missingTaskRes), missingTaskRes.Content)
+	}
+	badRestoreRes := srv.executeTool(context.Background(), "copatel_session_restore", json.RawMessage(`{"exploration_id":"exp-fed-proj","restore_token":"crt1.forged.token","project":"fed-proj"}`), nil)
+	if !badRestoreRes.IsError || errCodeFromToolResult(badRestoreRes) != apperr.CodeInvalidRestoreToken {
+		t.Fatalf("expected exact %s on invalid federated restore token, got isErr=%v code=%q content=%+v", apperr.CodeInvalidRestoreToken, badRestoreRes.IsError, errCodeFromToolResult(badRestoreRes), badRestoreRes.Content)
+	}
+
+	// 3d. CR-01: Invalid cmn1 node token still fails closed as MESH_SYNC_ERROR.
+	badClient, err := mesh.NewClient(mesh.ClientConfig{
+		CoordinatorURL: coordURL,
+		NodeToken:      "cmn1.worker-mcp-1.1.0000000000000000000000000000000000000000000000000000000000000000",
+		NodeID:         "worker-mcp-1",
+		AllowH2C:       true,
+		Timeout:        5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("badClient: %v", err)
+	}
+	badSrv := New(Config{Hive: workerHive, Registry: validator.NewRegistry(), MeshClient: badClient})
+	badAuthRes := badSrv.executeTool(context.Background(), "copatel_swarm_board", json.RawMessage(`{"action":"status","project":"fed-proj"}`), nil)
+	if !badAuthRes.IsError || errCodeFromToolResult(badAuthRes) != codeMeshSyncError {
+		t.Fatalf("expected fail-closed %s on invalid cmn1 token, got isErr=%v code=%q", codeMeshSyncError, badAuthRes.IsError, errCodeFromToolResult(badAuthRes))
 	}
 
 	// 4. Federated copatel_session_start -> checkpoint synced -> second worker restores via restore.restore.
@@ -425,21 +499,64 @@ func TestMCPRCICycleAndSessionPolicyPropagationWR06(t *testing.T) {
 		t.Fatalf("expected newly started session to inherit active RCI bandit priors: baseline=%v got=%v", alphaBefore, got)
 	}
 
-	// Restored session also applies persisted active RCI policy cleanly.
-	restorePayload, _ := json.Marshal(map[string]any{
-		"exploration_id": launch.ExplorationID,
-		"restore_token":  launch.RestoreToken,
+	// WR-01: Repeated warm restores of a checkpoint carrying a saved BanditSnapshot must NOT compound additive nudges.
+	curExpID := launch.ExplorationID
+	curToken := launch.RestoreToken
+	for i := range 3 {
+		restorePayload, _ := json.Marshal(map[string]any{
+			"exploration_id": curExpID,
+			"restore_token":  curToken,
+			"project":        "rci-proj",
+		})
+		restRes := srv.executeTool(context.Background(), "copatel_session_restore", restorePayload, nil)
+		if restRes.IsError {
+			t.Fatalf("session_restore #%d failed: %+v", i+1, restRes.Content)
+		}
+		restLaunch := restRes.StructuredContent.(bridge.LaunchResult)
+		restSess, _ := reg.Get(restLaunch.SessionID)
+		if got := armAlphaFromSnapshot(restSess.BanditSnapshot(), targetKey); got != alphaAfter {
+			t.Fatalf("restore #%d compounded bandit alpha: want exact %v, got %v", i+1, alphaAfter, got)
+		}
+		curExpID = restLaunch.ExplorationID
+		curToken = restLaunch.RestoreToken
+	}
+
+	// Legacy checkpoint without saved BanditSnapshot still receives active RCI policy once on restore.
+	legacyHook, err := hv.UpsertCheckpoint(hive.CheckpointInput{
+		ExplorationID:   "exp-rci-legacy",
+		TargetURL:       "https://rci.example.com",
+		Project:         "rci-proj",
+		SessionID:       "sess-legacy",
+		ActivitySummary: "legacy checkpoint without bandit snapshot",
+	})
+	if err != nil {
+		t.Fatalf("UpsertCheckpoint legacy: %v", err)
+	}
+	legacyPayload, _ := json.Marshal(map[string]any{
+		"exploration_id": legacyHook.ExplorationID,
+		"restore_token":  legacyHook.RestoreToken,
 		"project":        "rci-proj",
 	})
-	restRes := srv.executeTool(context.Background(), "copatel_session_restore", restorePayload, nil)
-	if restRes.IsError {
-		t.Fatalf("session_restore failed: %+v", restRes.Content)
+	legacyRes := srv.executeTool(context.Background(), "copatel_session_restore", legacyPayload, nil)
+	if legacyRes.IsError {
+		t.Fatalf("legacy session_restore failed: %+v", legacyRes.Content)
 	}
-	restLaunch := restRes.StructuredContent.(bridge.LaunchResult)
-	restSess, _ := reg.Get(restLaunch.SessionID)
-	if got := armAlphaFromSnapshot(restSess.BanditSnapshot(), targetKey); got <= alphaBefore {
-		t.Fatalf("expected restored session to retain/apply active RCI bandit priors: baseline=%v got=%v", alphaBefore, got)
+	legacyLaunch := legacyRes.StructuredContent.(bridge.LaunchResult)
+	legacySess, _ := reg.Get(legacyLaunch.SessionID)
+	if got := armAlphaFromSnapshot(legacySess.BanditSnapshot(), targetKey); got != alphaAfter {
+		t.Fatalf("expected legacy checkpoint restore to apply active RCI policy once: want %v, got %v", alphaAfter, got)
 	}
+}
+
+func errCodeFromToolResult(res toolResult) string {
+	env, ok := res.StructuredContent.(map[string]any)
+	if !ok {
+		return ""
+	}
+	if detail, ok := env["error"].(apperr.Detail); ok {
+		return detail.Code
+	}
+	return ""
 }
 
 func armAlphaFromSnapshot(snap bandit.Snapshot, key bandit.ArmKey) float64 {

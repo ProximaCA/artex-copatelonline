@@ -252,9 +252,23 @@ func (c *Client) SyncRPC(ctx context.Context, req SyncRequest) (SyncResponse, er
 		return SyncResponse{}, ErrMissingToken
 	}
 	var resp SyncResponse
-	statusCode, err := c.doJSONAllowStatus(ctx, http.MethodPost, "/api/v1/mesh/rpc", tok, req, &resp, http.StatusConflict)
+	statusCode, err := c.doJSONAllowStatus(
+		ctx, http.MethodPost, "/api/v1/mesh/rpc", tok, req, &resp,
+		http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusConflict,
+	)
 	if err != nil {
 		return SyncResponse{}, err
+	}
+	if statusCode >= http.StatusBadRequest && statusCode < http.StatusInternalServerError {
+		// Keep mesh node-auth failures (MESH_AUTH_FAILED, MESH_TOKEN_EXPIRED, MESH_QUERY_TOKEN_FORBIDDEN)
+		// and unstructured 4xx responses as transport errors; return structured domain SyncResponses cleanly.
+		isMeshAuthErr := statusCode == http.StatusUnauthorized && (resp.Code == "" || strings.HasPrefix(resp.Code, "MESH_"))
+		if isMeshAuthErr || resp.Code == "" {
+			if resp.Error != "" {
+				return SyncResponse{}, fmt.Errorf("mesh POST /api/v1/mesh/rpc failed (%d %s): %s", statusCode, resp.Code, resp.Error)
+			}
+			return SyncResponse{}, fmt.Errorf("mesh POST /api/v1/mesh/rpc failed (%d)", statusCode)
+		}
 	}
 	resp.HTTPStatus = statusCode
 	return resp, nil

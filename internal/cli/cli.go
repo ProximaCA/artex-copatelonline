@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/bridge"
+	"github.com/ProximaCA/artex-copatelonline/internal/graph"
 	"github.com/ProximaCA/artex-copatelonline/internal/hive"
 	"github.com/ProximaCA/artex-copatelonline/internal/mcp"
 	"github.com/ProximaCA/artex-copatelonline/internal/mesh"
@@ -642,6 +643,11 @@ func runRCI(args []string, stdout, stderr io.Writer) error {
 		})
 		if cErr != nil {
 			return cErr
+		}
+		if _, gErr := store.ApplyProjectGraphPolicy(pm.ProjectSlug, func(g *graph.Hypergraph) int {
+			return rci.ApplyPolicyToGraph(g, rep.Policy)
+		}); gErr != nil && !errors.Is(gErr, hive.ErrProjectNotFound) {
+			return gErr
 		}
 		if *autoBrainstorm {
 			rci.PostCycleBrainstorm(store, eng, pm.TargetURL, pm.ProjectSlug, &rep)

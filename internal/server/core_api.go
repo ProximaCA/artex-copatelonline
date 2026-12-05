@@ -79,7 +79,7 @@ func (e *Engine) handleValidate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	verdict, sealSlug, ok := e.evaluateValidateRequest(w, r, rawPayload, bundle, evalOpts, authed)
+	verdict, resolvedSID, sealSlug, ok := e.evaluateValidateRequest(w, r, rawPayload, bundle, evalOpts, authed)
 	if !ok {
 		return
 	}
@@ -87,8 +87,12 @@ func (e *Engine) handleValidate(w http.ResponseWriter, r *http.Request) {
 		if err := e.hive.RecordProofVerdict(bundle.TargetURL, verdict.Accepted, verdict.Reason); err != nil {
 			e.telemetry.TrackHTTP(r, "hive_persist_error", "", "validate")
 		}
-		if verdict.Accepted {
-			_ = e.refreshHTTPCheckpoint("", bundle.TargetURL, "", "", "verified HTTP proof")
+		if verdict.Accepted || resolvedSID != "" {
+			summary := "verified HTTP proof"
+			if !verdict.Accepted {
+				summary = "evaluated HTTP proof"
+			}
+			_ = e.refreshHTTPCheckpoint(resolvedSID, bundle.TargetURL, sealSlug, "", summary)
 		}
 	}
 	if verdict.Receipt != nil {

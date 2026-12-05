@@ -568,15 +568,16 @@ func validatePolicyMode(mode bandit.PolicyMode) (bandit.PolicyMode, error) {
 	}
 }
 
-func (e *Engine) applyActiveRCIPolicyToSession(sess *validator.Session, projSlug string) {
+func (e *Engine) applyActiveRCIPolicyToSession(sess *validator.Session, projSlug string) int {
 	if e == nil || e.rci == nil || sess == nil || strings.TrimSpace(projSlug) == "" {
-		return
+		return 0
 	}
 	if pol, ok := e.rci.ActivePolicy(projSlug); ok {
-		sess.ApplyBanditPolicy(func(b *bandit.Engine) int {
+		return sess.ApplyBanditPolicy(func(b *bandit.Engine) int {
 			return rci.ApplyPolicyToBandit(b, pol)
 		})
 	}
+	return 0
 }
 
 func (e *Engine) applyRCIPolicyClosedLoop(projSlug string, pol rci.HarnessPolicy) {
@@ -618,6 +619,43 @@ func (e *Engine) hydrateSessionV3(sess *validator.Session, projSlug, expID strin
 	e.applyActiveRCIPolicyToSession(sess, slug)
 }
 
+func (e *Engine) hydrateRestoredSessionV3(sess *validator.Session, projSlug, expID string, r *http.Request) {
+	slug := strings.TrimSpace(projSlug)
+	if e == nil || sess == nil || slug == "" {
+		return
+	}
+	if e.hive != nil && e.authorizedProjectAccess(r) {
+		if vault, err := e.hive.OpenProofVault(slug); err == nil && vault != nil {
+			sess.AttachProofVault(vault, slug, expID)
+		}
+	}
+	// WR-01: Only apply active RCI BanditPriorNudges when restoring a legacy checkpoint that lacked
+	// an already-nudged/observed BanditSnapshot, preventing additive compounding across warm restores.
+	if !hasSavedBanditAdaptation(sess) {
+		if applied := e.applyActiveRCIPolicyToSession(sess, slug); applied > 0 && e.hive != nil && e.authorizedProjectAccess(r) {
+			_ = e.refreshHTTPCheckpoint(sess.ID, "", slug, "", "hydrated RCI bandit priors on legacy restore")
+		}
+	}
+}
+
+func hasSavedBanditAdaptation(sess *validator.Session) bool {
+	if sess == nil {
+		return false
+	}
+	snap := sess.BanditSnapshot()
+	if snap.TotalPulls > 0 {
+		return true
+	}
+	for _, arm := range snap.Arms {
+		defA, defB, _ := bandit.DefaultArmPrior(arm.Key)
+		if arm.Pulls > 0 || arm.Alpha != arm.PriorAlpha || arm.Beta != arm.PriorBeta ||
+			arm.PriorAlpha != defA || arm.PriorBeta != defB {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *Engine) evaluateValidateRequest(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -625,7 +663,7 @@ func (e *Engine) evaluateValidateRequest(
 	bundle validator.EvidenceBundle,
 	evalOpts validator.EvalOptions,
 	authed bool,
-) (validator.Verdict, string, bool) {
+) (validator.Verdict, string, string, bool) {
 	var meta struct {
 		ProjectSlug string `json:"project_slug"`
 		Project     string `json:"project"`
@@ -634,22 +672,26 @@ func (e *Engine) evaluateValidateRequest(
 	}
 	_ = json.Unmarshal(rawPayload, &meta)
 
-	var sess *validator.Session
+	var (
+		sess        *validator.Session
+		resolvedSID string
+	)
 	if sid := firstNonEmptyHTTP(meta.SessionID, meta.ID); sid != "" {
 		if !authed {
 			writeDetailError(w, http.StatusUnauthorized, apperr.FromHTTPGuard(http.StatusUnauthorized, "admin token required to validate against a session"))
-			return validator.Verdict{}, "", false
+			return validator.Verdict{}, "", "", false
 		}
 		if e.registry == nil {
 			writeDetailError(w, http.StatusNotFound, apperr.New(apperr.CodeSessionNotFound, "session not found: "+sid, "Verify the session ID returned by /api/v1/launch.", false))
-			return validator.Verdict{}, "", false
+			return validator.Verdict{}, "", "", false
 		}
 		found, ok := e.registry.Get(sid)
 		if !ok || found == nil {
 			writeDetailError(w, http.StatusNotFound, apperr.New(apperr.CodeSessionNotFound, "session not found: "+sid, "Verify the session ID returned by /api/v1/launch.", false))
-			return validator.Verdict{}, "", false
+			return validator.Verdict{}, "", "", false
 		}
 		sess = found
+		resolvedSID = found.ID
 	}
 
 	sealSlug := ""
@@ -662,7 +704,7 @@ func (e *Engine) evaluateValidateRequest(
 			vault, vErr := e.hive.OpenProofVault(sealSlug)
 			if vErr != nil {
 				writeProofError(w, vErr)
-				return validator.Verdict{}, "", false
+				return validator.Verdict{}, "", "", false
 			}
 			evalOpts.ProofVault = vault
 			evalOpts.ProjectSlug = sealSlug
@@ -670,7 +712,7 @@ func (e *Engine) evaluateValidateRequest(
 	}
 
 	if sess != nil {
-		return sess.EvaluateWithOptions(bundle, evalOpts), sealSlug, true
+		return sess.EvaluateWithOptions(bundle, evalOpts), resolvedSID, sealSlug, true
 	}
-	return validator.EvaluateWithOptions(bundle, evalOpts), sealSlug, true
+	return validator.EvaluateWithOptions(bundle, evalOpts), resolvedSID, sealSlug, true
 }

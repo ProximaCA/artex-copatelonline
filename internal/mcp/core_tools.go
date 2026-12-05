@@ -402,12 +402,19 @@ func (s *Server) executeTool(ctx context.Context, name string, rawArgs json.RawM
 			if hasGraph {
 				out["graph_summary"] = gSum
 			}
+			proofCount, proofErr := s.syncMeshProofCount(ctx, pm.ProjectSlug)
+			if proofErr != nil {
+				return errToolDetail(*proofErr)
+			}
+			out["proof_count"] = proofCount
 			out["mesh_federated"] = true
-		} else if _, gSum, gErr := s.cfg.Hive.ProjectGraph(pm.ProjectSlug); gErr == nil {
-			out["graph_summary"] = gSum
-		}
-		if recs, pErr := s.cfg.Hive.ListProofReceipts(pm.ProjectSlug); pErr == nil {
-			out["proof_count"] = len(recs)
+		} else {
+			if _, gSum, gErr := s.cfg.Hive.ProjectGraph(pm.ProjectSlug); gErr == nil {
+				out["graph_summary"] = gSum
+			}
+			if recs, pErr := s.cfg.Hive.ListProofReceipts(pm.ProjectSlug); pErr == nil {
+				out["proof_count"] = len(recs)
+			}
 		}
 		return okTool(out)
 

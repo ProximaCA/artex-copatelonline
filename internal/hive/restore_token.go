@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/ProximaCA/artex-copatelonline/internal/bandit"
+	"github.com/ProximaCA/artex-copatelonline/internal/graph"
 	"github.com/ProximaCA/artex-copatelonline/internal/planner"
 	"github.com/ProximaCA/artex-copatelonline/internal/proof"
 )
@@ -730,4 +731,53 @@ func peekProofExplorationID(projDir, slug string) string {
 		break
 	}
 	return fallback
+}
+
+func (s *Store) recordGraphEdgeCalibrationsLocked(slug string, deltas map[string]float64) {
+	if len(deltas) == 0 {
+		return
+	}
+	pm, err := s.loadExistingLocked("", slug)
+	if err != nil || pm == nil {
+		return
+	}
+	if pm.GraphEdgeCalibrations == nil {
+		pm.GraphEdgeCalibrations = make(map[string]float64, len(deltas))
+	}
+	for k, v := range deltas {
+		if len(pm.GraphEdgeCalibrations) >= graph.MaxEdges*2 {
+			if _, exists := pm.GraphEdgeCalibrations[k]; !exists {
+				continue
+			}
+		}
+		pm.GraphEdgeCalibrations[k] = v
+	}
+	if s.baseDir != "" && pm.ProjectDir != "" {
+		if memBytes, mErr := json.MarshalIndent(pm, "", "  "); mErr == nil {
+			_ = writeFileAtomic(filepath.Join(pm.ProjectDir, "memory.json"), append(memBytes, '\n'))
+		}
+	}
+}
+
+func preservePrevGraphWeights(g, prev *graph.Hypergraph, cal map[string]float64) {
+	if g == nil || prev == nil {
+		return
+	}
+	prevByID := make(map[string]float64)
+	for _, e := range prev.ExportSnapshot().Edges {
+		prevByID[e.ID] = e.Weight
+	}
+	for _, edge := range g.ExportSnapshot().Edges {
+		if _, hasID := cal[edge.ID]; hasID {
+			continue
+		}
+		if _, hasType := cal[edge.EdgeType]; hasType {
+			continue
+		}
+		if prevW, ok := prevByID[edge.ID]; ok && !math.IsNaN(prevW) && !math.IsInf(prevW, 0) && prevW > 0 && math.Abs(prevW-edge.Weight) > 1e-9 {
+			updated := edge
+			updated.Weight = prevW
+			_ = g.AddHyperedge(updated)
+		}
+	}
 }

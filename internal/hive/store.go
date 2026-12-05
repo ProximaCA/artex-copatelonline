@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -808,4 +809,37 @@ func loadGraphFileReadOnly(graphPath, slug string) (*graph.Hypergraph, bool, err
 		return nil, false, safeStorageErr(errors.New("graph storage error"), "restore", slug+"/graph.json", err)
 	}
 	return g, true, nil
+}
+
+func extractEdgeWeightDeltas(prevSnap, nextSnap graph.Snapshot) map[string]float64 {
+	prevByID := make(map[string]float64, len(prevSnap.Edges))
+	for _, e := range prevSnap.Edges {
+		prevByID[e.ID] = e.Weight
+	}
+	deltas := make(map[string]float64)
+	changedTypes := make(map[string]float64)
+	for _, e := range nextSnap.Edges {
+		if math.IsNaN(e.Weight) || math.IsInf(e.Weight, 0) || e.Weight <= 0 {
+			continue
+		}
+		if prevW, ok := prevByID[e.ID]; !ok || math.Abs(e.Weight-prevW) > 1e-9 {
+			deltas[e.ID] = e.Weight
+			if e.EdgeType != "" {
+				changedTypes[e.EdgeType] = e.Weight
+			}
+		}
+	}
+	for et, w := range changedTypes {
+		uniform := true
+		for _, e := range nextSnap.Edges {
+			if e.EdgeType == et && math.Abs(e.Weight-w) > 1e-9 {
+				uniform = false
+				break
+			}
+		}
+		if uniform {
+			deltas[et] = w
+		}
+	}
+	return deltas
 }

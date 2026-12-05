@@ -151,19 +151,20 @@ type HarnessTelemetry struct {
 
 // ProjectMemory holds the persistent cross-agent knowledge base for a single target project.
 type ProjectMemory struct {
-	ProjectSlug string            `json:"project_slug"`
-	TargetURL   string            `json:"target_url"`
-	TaskMode    string            `json:"task_mode,omitempty"`
-	ProjectDir  string            `json:"-"`
-	CreatedUTC  string            `json:"created_utc"`
-	UpdatedUTC  string            `json:"updated_utc"`
-	KnownRoutes []string          `json:"known_routes,omitempty"`
-	Findings    []FindingSignal   `json:"findings,omitempty"`
-	OpenLeads   []OpenLead        `json:"open_leads,omitempty"`
-	Chains      []ChainCandidate  `json:"chain_candidates,omitempty"`
-	Brainstorms []BarSession      `json:"brainstorms,omitempty"`
-	Telemetry   *HarnessTelemetry `json:"telemetry,omitempty"`
-	Stats       ProjectStats      `json:"stats"`
+	ProjectSlug           string             `json:"project_slug"`
+	TargetURL             string             `json:"target_url"`
+	TaskMode              string             `json:"task_mode,omitempty"`
+	ProjectDir            string             `json:"-"`
+	CreatedUTC            string             `json:"created_utc"`
+	UpdatedUTC            string             `json:"updated_utc"`
+	KnownRoutes           []string           `json:"known_routes,omitempty"`
+	Findings              []FindingSignal    `json:"findings,omitempty"`
+	OpenLeads             []OpenLead         `json:"open_leads,omitempty"`
+	Chains                []ChainCandidate   `json:"chain_candidates,omitempty"`
+	Brainstorms           []BarSession       `json:"brainstorms,omitempty"`
+	Telemetry             *HarnessTelemetry  `json:"telemetry,omitempty"`
+	GraphEdgeCalibrations map[string]float64 `json:"graph_edge_calibrations,omitempty"`
+	Stats                 ProjectStats       `json:"stats"`
 }
 
 // RecordInput carries a new finding, discovered route, or lead/chain status resolution into project memory.
@@ -783,10 +784,10 @@ func (s *Store) ApplyProjectGraphPolicy(projectSlug string, fn func(*graph.Hyper
 	}
 	g.Propagate()
 	g.ComputeLayout()
+	nextSnap := g.ExportSnapshot()
 	if projDir != "" {
 		if info, statErr := os.Stat(projDir); statErr == nil && info.IsDir() {
-			snap := g.ExportSnapshot()
-			raw, mErr := json.MarshalIndent(snap, "", "  ")
+			raw, mErr := json.MarshalIndent(nextSnap, "", "  ")
 			if mErr != nil {
 				if wasCached {
 					_ = g.RestoreSnapshot(prevSnap)
@@ -804,11 +805,19 @@ func (s *Store) ApplyProjectGraphPolicy(projectSlug string, fn func(*graph.Hyper
 		}
 	}
 	s.cacheGraphLocked(slug, g)
+	s.recordGraphEdgeCalibrationsLocked(slug, extractEdgeWeightDeltas(prevSnap, nextSnap))
 	return applied, nil
 }
 
 func (s *Store) syncProjectHypergraphLocked(pm *ProjectMemory, nowUTC string) []ChainCandidate {
+	prevGraph := s.graphs[pm.ProjectSlug]
+	if prevGraph == nil && s.baseDir != "" && pm.ProjectSlug != "" {
+		if loaded, found, err := loadGraphFileReadOnly(filepath.Join(s.baseDir, pm.ProjectSlug, "graph.json"), pm.ProjectSlug); err == nil && found {
+			prevGraph = loaded
+		}
+	}
 	g := buildProjectHypergraph(pm)
+	preservePrevGraphWeights(g, prevGraph, pm.GraphEdgeCalibrations)
 	g.Propagate()
 	g.ComputeLayout()
 	added := projectHypergraphChains(pm, g, nowUTC)

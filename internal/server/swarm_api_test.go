@@ -1101,4 +1101,88 @@ func TestFixBCR04WR06WR07ServerParityAndClosedLoop(t *testing.T) {
 	if sess2Arm.Alpha == freshArm.Alpha && sess2Arm.Beta == freshArm.Beta {
 		t.Fatalf("WR-06 expected newly launched session to hydrate active RCI BanditPriorNudges on arm %+v", nudgedKey)
 	}
+
+	// 6. WR-01 (Fix-C): 3 consecutive warm restores MUST keep nudged Bandit Alpha/Beta strictly invariant (no compounding).
+	baseRestoreArm, _ := findArm(sess2.BanditSnapshot(), nudgedKey)
+	curToken := launched2.RestoreToken
+	curExpID := launched2.ExplorationID
+	for round := 1; round <= 3; round++ {
+		recRest := postAuth("/api/v1/sessions/restore", `{"exploration_id":"`+curExpID+`","restore_token":"`+curToken+`","project":"parity-proj"}`)
+		if recRest.Code != http.StatusOK {
+			t.Fatalf("WR-01 warm restore #%d = %d: %s", round, recRest.Code, recRest.Body.String())
+		}
+		var restOut bridge.LaunchResult
+		if err := json.Unmarshal(recRest.Body.Bytes(), &restOut); err != nil {
+			t.Fatalf("WR-01 decode restore #%d: %v", round, err)
+		}
+		rSess, ok := eng.registry.Get(restOut.SessionID)
+		if !ok {
+			t.Fatalf("WR-01 restored session #%d missing", round)
+		}
+		rArm, _ := findArm(rSess.BanditSnapshot(), nudgedKey)
+		if rArm.Alpha != baseRestoreArm.Alpha || rArm.Beta != baseRestoreArm.Beta {
+			t.Fatalf("WR-01 warm restore #%d compounded RCI priors on %+v: want (%.4f, %.4f), got (%.4f, %.4f)",
+				round, nudgedKey, baseRestoreArm.Alpha, baseRestoreArm.Beta, rArm.Alpha, rArm.Beta)
+		}
+		curToken = restOut.RestoreToken
+		curExpID = restOut.ExplorationID
+	}
+
+	// 7. WR-04 (Fix-C): HTTP POST /api/v1/validate persists updated session Bandit Alpha/Beta into warm checkpoint across restart.
+	recW4Launch := postAuth("/api/v1/launch", `{"target_url":"https://wr04.example","project":"wr04-proj","budget_usd":20,"policy_mode":"thompson_whittle"}`)
+	if recW4Launch.Code != http.StatusCreated {
+		t.Fatalf("WR-04 launch = %d: %s", recW4Launch.Code, recW4Launch.Body.String())
+	}
+	var w4Launch bridge.LaunchResult
+	_ = json.Unmarshal(recW4Launch.Body.Bytes(), &w4Launch)
+	w4Sess, ok := eng.registry.Get(w4Launch.SessionID)
+	if !ok {
+		t.Fatalf("WR-04 session missing")
+	}
+	w4ArmKey := bandit.ArmKey{Layer: bandit.LayerBackend, Method: bandit.MethodKnownSig, AssetTier: bandit.TierMed}
+	w4Before, _ := findArm(w4Sess.BanditSnapshot(), w4ArmKey)
+
+	recW4Val := postAuth("/api/v1/validate", `{
+		"session_id": "`+w4Launch.SessionID+`",
+		"target_url": "https://other-host.example/api/v2/invoices/77",
+		"layer": "L2_BACKEND", "method": "M1_KNOWN_SIG", "asset_tier": "A2_MED",
+		"http_method": "GET", "status_code": 200,
+		"request_raw": "GET /api/v2/invoices/77 HTTP/1.1\r\nAuthorization: Bearer userA\r\n",
+		"response_body": "{\"invoice_id\":77,\"tenant\":\"userB\",\"ssn\":\"123-45-6789\",\"balance\":85000}",
+		"baseline": {"status_code": 403, "response_body": "{\"error\":\"forbidden\"}"}
+	}`)
+	if recW4Val.Code != http.StatusOK {
+		t.Fatalf("WR-04 validate = %d: %s", recW4Val.Code, recW4Val.Body.String())
+	}
+	w4AfterVal, _ := findArm(w4Sess.BanditSnapshot(), w4ArmKey)
+	if w4AfterVal.Alpha <= w4Before.Alpha {
+		t.Fatalf("WR-04 expected live session Alpha to rise after validate: before=%v after=%v", w4Before.Alpha, w4AfterVal.Alpha)
+	}
+
+	// Restore into a fresh Engine backed by the same Hive dir (simulating crash/restart) and assert persisted Bandit Alpha survived!
+	storeRestart, err := hive.NewStore(dir)
+	if err != nil {
+		t.Fatalf("WR-04 NewStore restart: %v", err)
+	}
+	engRestart := NewWithOptions(Options{Version: "3.0.0-test", AdminToken: "fixb-secret", Hive: storeRestart})
+	defer engRestart.Close()
+	reqW4Rest := httptest.NewRequest(http.MethodPost, "http://127.0.0.1/api/v1/sessions/restore", strings.NewReader(`{"exploration_id":"`+w4Launch.ExplorationID+`","restore_token":"`+w4Launch.RestoreToken+`","project":"wr04-proj"}`))
+	reqW4Rest.Header.Set("Content-Type", "application/json")
+	reqW4Rest.Header.Set("Authorization", "Bearer fixb-secret")
+	recW4Rest := httptest.NewRecorder()
+	engRestart.Handler().ServeHTTP(recW4Rest, reqW4Rest)
+	if recW4Rest.Code != http.StatusOK {
+		t.Fatalf("WR-04 restore after crash = %d: %s", recW4Rest.Code, recW4Rest.Body.String())
+	}
+	var w4RestOut bridge.LaunchResult
+	_ = json.Unmarshal(recW4Rest.Body.Bytes(), &w4RestOut)
+	w4RestSess, ok := engRestart.registry.Get(w4RestOut.SessionID)
+	if !ok {
+		t.Fatalf("WR-04 restored session missing in restarted Engine")
+	}
+	w4RestArm, _ := findArm(w4RestSess.BanditSnapshot(), w4ArmKey)
+	if w4RestArm.Alpha != w4AfterVal.Alpha || w4RestArm.Beta != w4AfterVal.Beta {
+		t.Fatalf("WR-04 HTTP /api/v1/validate failed to persist updated Bandit posteriors into checkpoint: want (%.4f, %.4f), got (%.4f, %.4f)",
+			w4AfterVal.Alpha, w4AfterVal.Beta, w4RestArm.Alpha, w4RestArm.Beta)
+	}
 }

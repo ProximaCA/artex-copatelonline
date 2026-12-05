@@ -319,6 +319,12 @@ func cloneProjectMemory(pm *ProjectMemory) ProjectMemory {
 		}
 		out.Telemetry = &telCopy
 	}
+	if len(pm.GraphEdgeCalibrations) > 0 {
+		out.GraphEdgeCalibrations = make(map[string]float64, len(pm.GraphEdgeCalibrations))
+		for k, v := range pm.GraphEdgeCalibrations {
+			out.GraphEdgeCalibrations[k] = v
+		}
+	}
 	return out
 }
 
@@ -641,6 +647,7 @@ func buildProjectHypergraph(pm *ProjectMemory) *graph.Hypergraph {
 			}
 		}
 	}
+	applyGraphEdgeCalibrations(g, pm.GraphEdgeCalibrations)
 	return g
 }
 
@@ -804,5 +811,23 @@ func chainRuleMeta(rule string, sources []string) (title, hypothesis string, bas
 		return "Cross-Module Multi-Package Upgrade Hypothesis", "Multiple engineering signals span distinct packages; unify contracts and verify end-to-end invariants with go test -race in Wave 2.", 0.85
 	default:
 		return "Cross-Layer Multi-Signal Escalation Hypothesis", fmt.Sprintf("Verify causal multi-hop escalation across %s in Wave 2.", joined), 0.85
+	}
+}
+
+func applyGraphEdgeCalibrations(g *graph.Hypergraph, cal map[string]float64) {
+	if g == nil || len(cal) == 0 {
+		return
+	}
+	for _, edge := range g.ExportSnapshot().Edges {
+		w, ok := cal[edge.ID]
+		if !ok {
+			w, ok = cal[edge.EdgeType]
+		}
+		if !ok || math.IsNaN(w) || math.IsInf(w, 0) || w <= 0 || math.Abs(w-edge.Weight) < 1e-9 {
+			continue
+		}
+		updated := edge
+		updated.Weight = w
+		_ = g.AddHyperedge(updated)
 	}
 }

@@ -182,21 +182,24 @@ func (s *Server) restoreWarmSession(
 		return s.fetchPoolForRequest(c, httpReq)
 	}
 	var (
-		res bridge.LaunchResult
-		err error
+		res            bridge.LaunchResult
+		hasSavedBandit bool
+		err            error
 	)
 	if s.cfg.MeshClient != nil {
-		res, err = restoreWarmSessionWithLoader(ctx, s.cfg.Hive, s.cfg.Registry, in, opts, fetchProfiles, true, func(ri hive.RestoreInput) (hive.RestoreResult, error) {
+		res, hasSavedBandit, err = restoreWarmSessionWithLoader(ctx, s.cfg.Hive, s.cfg.Registry, in, opts, fetchProfiles, true, func(ri hive.RestoreInput) (hive.RestoreResult, error) {
 			return s.syncMeshRestore(ctx, ri)
 		})
 	} else {
-		res, err = RestoreWarmSession(ctx, s.cfg.Hive, s.cfg.Registry, in, opts, fetchProfiles)
+		res, hasSavedBandit, err = restoreWarmSessionWithLoader(ctx, s.cfg.Hive, s.cfg.Registry, in, opts, fetchProfiles, false, s.cfg.Hive.VerifyAndRestoreCheckpoint)
 	}
 	if err != nil {
 		return bridge.LaunchResult{}, err
 	}
-	if sess, ok := s.cfg.Registry.Get(res.SessionID); ok && sess != nil {
-		s.applyActiveRCIPolicyToSession(sess, res.WarmContext.ProjectSlug)
+	if !hasSavedBandit {
+		if sess, ok := s.cfg.Registry.Get(res.SessionID); ok && sess != nil {
+			s.applyActiveRCIPolicyToSession(sess, res.WarmContext.ProjectSlug)
+		}
 	}
 	s.recordMCPAgentActivity(httpReq, hive.AgentActivityInput{
 		AgentID:          agentID,
@@ -221,7 +224,8 @@ func RestoreWarmSession(
 	if store == nil {
 		return bridge.LaunchResult{}, errors.New("hive store is not configured")
 	}
-	return restoreWarmSessionWithLoader(ctx, store, reg, in, opts, fetchProfiles, false, store.VerifyAndRestoreCheckpoint)
+	res, _, err := restoreWarmSessionWithLoader(ctx, store, reg, in, opts, fetchProfiles, false, store.VerifyAndRestoreCheckpoint)
+	return res, err
 }
 
 func restoreWarmSessionWithLoader(
@@ -233,20 +237,22 @@ func restoreWarmSessionWithLoader(
 	fetchProfiles func(context.Context) []planner.ModelProfile,
 	federated bool,
 	loadRestore func(hive.RestoreInput) (hive.RestoreResult, error),
-) (bridge.LaunchResult, error) {
+) (bridge.LaunchResult, bool, error) {
 	if !federated && store == nil {
-		return bridge.LaunchResult{}, errors.New("hive store is not configured")
+		return bridge.LaunchResult{}, false, errors.New("hive store is not configured")
 	}
 	if reg == nil {
-		return bridge.LaunchResult{}, errors.New("session registry is not configured")
+		return bridge.LaunchResult{}, false, errors.New("session registry is not configured")
 	}
 	newSessID := validator.NewSessionID()
 	in.NewSessionID = newSessID
 
 	restored, err := loadRestore(in)
 	if err != nil {
-		return bridge.LaunchResult{}, err
+		return bridge.LaunchResult{}, false, err
 	}
+	hasSavedBandit := restored.Checkpoint.BanditSnapshot != nil ||
+		(restored.Checkpoint.SessionState != nil && restored.Checkpoint.SessionState.BanditSnapshot != nil)
 
 	var (
 		plan           planner.SwarmPlan
@@ -332,7 +338,7 @@ func restoreWarmSessionWithLoader(
 		if needsStateSync {
 			savedState := SavedStateFromValidator(sess.ExportRestoreState())
 			if err := store.PersistRestoredSessionState(restored.ProjectSlug, restored.ExplorationID, newSessID, savedState); err != nil {
-				return bridge.LaunchResult{}, err
+				return bridge.LaunchResult{}, false, err
 			}
 		}
 	}
@@ -353,7 +359,7 @@ func restoreWarmSessionWithLoader(
 		ProjectBrief:         &briefCopy,
 		WarmContext:          &warmCopy,
 		ContextSavings:       &savCopy,
-	}, nil
+	}, hasSavedBandit, nil
 }
 
 func (s *Server) finalizeLaunchedSession(

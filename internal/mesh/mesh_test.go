@@ -1040,3 +1040,82 @@ func TestCoordinatorEvictsExpiredNodesPastCapacityWR02(t *testing.T) {
 		}
 	}
 }
+
+func TestClientSyncRPCDomain4xxAndAuthFailureCR01(t *testing.T) {
+	key, err := LoadOrCreateKey(filepath.Join(t.TempDir(), "cr01.key"))
+	if err != nil {
+		t.Fatalf("key: %v", err)
+	}
+	auth, err := NewNodeAuth(key)
+	if err != nil {
+		t.Fatalf("auth: %v", err)
+	}
+	coord := NewCoordinator(CoordinatorConfig{
+		Auth:       auth,
+		JoinSecret: "cr01-secret",
+		Broker:     NewBroker(BrokerConfig{DisableKeepalive: true}),
+		OnSyncGraph: func(_ context.Context, _ SyncRequest) (SyncResponse, error) {
+			return SyncResponse{OK: false, Code: "PROJECT_NOT_FOUND", Error: "project not found", HTTPStatus: http.StatusNotFound}, nil
+		},
+		OnSyncTask: func(_ context.Context, _ SyncRequest) (SyncResponse, error) {
+			return SyncResponse{OK: false, Code: "INVALID_ARGUMENT", Error: "bad task input", HTTPStatus: http.StatusBadRequest}, nil
+		},
+		OnSyncRestore: func(_ context.Context, _ SyncRequest) (SyncResponse, error) {
+			return SyncResponse{OK: false, Code: "INVALID_RESTORE_TOKEN", Error: "restore token mismatch", HTTPStatus: http.StatusUnauthorized}, nil
+		},
+	})
+	baseURL, cleanup := startTestServer(t, coord.Handler(), false, 5*time.Second)
+	defer cleanup()
+	defer coord.Close()
+
+	cl, err := NewClient(ClientConfig{
+		CoordinatorURL: baseURL,
+		JoinSecret:     "cr01-secret",
+		NodeID:         "cr01-worker",
+	})
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	if _, err := cl.Join(context.Background()); err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+
+	// 1. 404 PROJECT_NOT_FOUND domain response returns (resp, nil).
+	resp404, err := cl.SyncRPC(context.Background(), SyncRequest{Op: "graph.get", Project: "unseeded"})
+	if err != nil {
+		t.Fatalf("404 domain SyncRPC returned transport error: %v", err)
+	}
+	if resp404.OK || resp404.HTTPStatus != http.StatusNotFound || resp404.Code != "PROJECT_NOT_FOUND" {
+		t.Fatalf("unexpected 404 domain SyncResponse: %+v", resp404)
+	}
+
+	// 2. 400 INVALID_ARGUMENT domain response returns (resp, nil).
+	resp400, err := cl.SyncRPC(context.Background(), SyncRequest{Op: "task.op", Project: "p"})
+	if err != nil {
+		t.Fatalf("400 domain SyncRPC returned transport error: %v", err)
+	}
+	if resp400.OK || resp400.HTTPStatus != http.StatusBadRequest || resp400.Code != "INVALID_ARGUMENT" {
+		t.Fatalf("unexpected 400 domain SyncResponse: %+v", resp400)
+	}
+
+	// 3. 401 INVALID_RESTORE_TOKEN domain response returns (resp, nil).
+	resp401Domain, err := cl.SyncRPC(context.Background(), SyncRequest{Op: "restore.restore", Project: "p"})
+	if err != nil {
+		t.Fatalf("401 domain SyncRPC returned transport error: %v", err)
+	}
+	if resp401Domain.OK || resp401Domain.HTTPStatus != http.StatusUnauthorized || resp401Domain.Code != "INVALID_RESTORE_TOKEN" {
+		t.Fatalf("unexpected 401 domain SyncResponse: %+v", resp401Domain)
+	}
+
+	// 4. 401 MESH_AUTH_FAILED (bad cmn1 node token) MUST still return a transport/auth error.
+	badTokClient, err := NewClient(ClientConfig{
+		CoordinatorURL: baseURL,
+		NodeToken:      "cmn1.cr01-worker.9999999999.0000000000000000000000000000000000000000000000000000000000000000",
+	})
+	if err != nil {
+		t.Fatalf("NewClient bad token: %v", err)
+	}
+	if _, err := badTokClient.SyncRPC(context.Background(), SyncRequest{Op: "graph.get", Project: "p"}); err == nil || !strings.Contains(err.Error(), "MESH_AUTH_FAILED") {
+		t.Fatalf("expected MESH_AUTH_FAILED error on invalid cmn1 token, got %v", err)
+	}
+}

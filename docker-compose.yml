@@ -43,7 +43,7 @@ services:
       COPATEL_ALLOWED_HOSTS: ${COPATEL_ALLOWED_HOSTS:-}
       COPATEL_TRUST_PROXY: ${COPATEL_TRUST_PROXY:-false}
     volumes:
-      - copatel_data:/data
+      - copatel_mesh_data:/data
     healthcheck:
       test: ["CMD", "/copatel", "healthcheck", "--url", "http://127.0.0.1:8790/healthz"]
       interval: 15s
@@ -54,3 +54,4 @@ services:
 
 volumes:
   copatel_data:
+  copatel_mesh_data:

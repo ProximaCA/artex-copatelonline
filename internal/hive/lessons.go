@@ -181,6 +181,21 @@ func (s *Store) RecordLesson(in LessonInput) (AgentLesson, error) {
 		s.lastPersistErr = err
 		return AgentLesson{}, err
 	}
+	if len(s.lessons) >= 3 {
+		if fErr := s.loadFleetReadOnlyLocked(); fErr == nil && s.fleet != nil {
+			if s.fleet.AchievementUnlocked == nil {
+				s.fleet.AchievementUnlocked = make(map[string]string)
+			}
+			if s.fleet.AchievementUnlocked["wisdom_keeper"] == "" {
+				backupFleet := cloneFleetRecord(s.fleet)
+				s.fleet.AchievementUnlocked["wisdom_keeper"] = nowUTC
+				s.fleet.UpdatedUTC = nowUTC
+				if pErr := s.persistFleetLocked(); pErr != nil {
+					s.fleet = backupFleet
+				}
+			}
+		}
+	}
 	return saved, nil
 }
 
@@ -271,11 +286,11 @@ func (s *Store) loadLessonsReadOnlyLocked() error {
 		return nil
 	}
 	if err != nil {
-		return safeLessonStorageErr("read", "_global/lessons.json", err)
+		return safeStorageErr(ErrLessonStorage, "read", "_global/lessons.json", err)
 	}
 	var loaded []AgentLesson
 	if err := json.Unmarshal(raw, &loaded); err != nil {
-		return safeLessonStorageErr("corrupt", "_global/lessons.json", err)
+		return safeStorageErr(ErrLessonStorage, "corrupt", "_global/lessons.json", err)
 	}
 	for i := range loaded {
 		loaded[i] = sanitizeLoadedLesson(loaded[i])
@@ -314,7 +329,7 @@ func (s *Store) persistLessonsLocked() error {
 		dirExisted = true
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return safeLessonStorageErr("mkdir", "_global", err)
+		return safeStorageErr(ErrLessonStorage, "mkdir", "_global", err)
 	}
 
 	jsonPath := filepath.Join(dir, "lessons.json")
@@ -324,13 +339,16 @@ func (s *Store) persistLessonsLocked() error {
 
 	rawJSON, err := json.MarshalIndent(s.lessons, "", "  ")
 	if err != nil {
-		return safeLessonStorageErr("marshal", "_global/lessons.json", err)
+		if !dirExisted {
+			_ = os.Remove(dir)
+		}
+		return safeStorageErr(ErrLessonStorage, "marshal", "_global/lessons.json", err)
 	}
 	if err := writeFileAtomic(jsonPath, rawJSON); err != nil {
 		if !dirExisted {
 			_ = os.Remove(dir)
 		}
-		return safeLessonStorageErr("write", "_global/lessons.json", err)
+		return safeStorageErr(ErrLessonStorage, "write", "_global/lessons.json", err)
 	}
 	if err := writeFileAtomic(mdPath, []byte(renderLessonsMarkdown(s.lessons))); err != nil {
 		if hadPrevJSON {
@@ -341,21 +359,29 @@ func (s *Store) persistLessonsLocked() error {
 				_ = os.Remove(dir)
 			}
 		}
-		return safeLessonStorageErr("write", "_global/LESSONS.md", err)
+		return safeStorageErr(ErrLessonStorage, "write", "_global/LESSONS.md", err)
 	}
 	return nil
 }
 
-func safeLessonStorageErr(op, logicalPath string, err error) error {
+func safeStorageErr(sentinel error, op, logicalPath string, err error) error {
 	var pathErr *os.PathError
 	if errors.As(err, &pathErr) && pathErr.Err != nil {
-		return fmt.Errorf("%w: %s %s: %s", ErrLessonStorage, op, logicalPath, pathErr.Err.Error())
+		return fmt.Errorf("%w: %s %s: %s", sentinel, op, logicalPath, pathErr.Err.Error())
 	}
 	var linkErr *os.LinkError
 	if errors.As(err, &linkErr) && linkErr.Err != nil {
-		return fmt.Errorf("%w: %s %s: %s", ErrLessonStorage, op, logicalPath, linkErr.Err.Error())
+		return fmt.Errorf("%w: %s %s: %s", sentinel, op, logicalPath, linkErr.Err.Error())
 	}
-	return fmt.Errorf("%w: %s %s: %s", ErrLessonStorage, op, logicalPath, redactSensitiveText(err.Error(), 240))
+	var synErr *json.SyntaxError
+	if errors.As(err, &synErr) {
+		return fmt.Errorf("%w: %s %s: %s", sentinel, op, logicalPath, synErr.Error())
+	}
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &typeErr) {
+		return fmt.Errorf("%w: %s %s: %s", sentinel, op, logicalPath, typeErr.Error())
+	}
+	return fmt.Errorf("%w: %s %s: %s", sentinel, op, logicalPath, redactSensitiveText(err.Error(), 240))
 }
 
 func renderLessonsMarkdown(lessons []AgentLesson) string {

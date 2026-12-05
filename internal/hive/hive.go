@@ -308,6 +308,8 @@ type RecordResult struct {
 	ProjectSlug     string           `json:"project_slug"`
 	ProjectDir      string           `json:"-"`
 	RecordedFinding *FindingSignal   `json:"recorded_finding,omitempty"`
+	FindingCreated  bool             `json:"finding_created,omitempty"`
+	FindingUpgraded bool             `json:"finding_upgraded,omitempty"`
 	ResolvedItemID  string           `json:"resolved_item_id,omitempty"`
 	NewLeads        []OpenLead       `json:"new_leads,omitempty"`
 	NewChains       []ChainCandidate `json:"new_chains,omitempty"`
@@ -819,6 +821,7 @@ func (s *Store) Record(in RecordInput) (RecordResult, error) {
 			cp := *existing
 			res.RecordedFinding = &cp
 			if upgraded {
+				res.FindingUpgraded = true
 				dirty = true
 				res.NewChains = append(res.NewChains, synthesizeChains(pm, nowUTC)...)
 			}
@@ -843,6 +846,7 @@ func (s *Store) Record(in RecordInput) (RecordResult, error) {
 			pm.Findings = append(pm.Findings, sig)
 			cp := sig
 			res.RecordedFinding = &cp
+			res.FindingCreated = true
 			dirty = true
 
 			if cleanEndpoint != "" {

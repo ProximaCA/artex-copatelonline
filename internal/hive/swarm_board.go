@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,7 +19,10 @@ const (
 	maxBoardMessages    = 128
 	maxCachedBoards     = 512
 	defaultTaskLeaseTTL = 15 * time.Minute
+	maxTaskLeaseMinutes = 180
 	maxBoardBodyBytes   = 384
+	maxMetricFloat      = 1e12
+	maxCounterInt       = math.MaxInt / 4
 )
 
 // ErrTaskAlreadyClaimed indicates that a Kanban task is actively leased by a different agent.
@@ -237,7 +241,7 @@ func (s *Store) SwarmBoardStatus(targetURL, explicitProject string) (SwarmBoard,
 		return SwarmBoard{}, err
 	}
 	if board == nil {
-		return emptySwarmBoard(slug, sanitizeSingleLine(targetURL, 512)), nil
+		return emptySwarmBoard(slug, sanitizeBoardTargetURL(targetURL)), nil
 	}
 	cp := cloneSwarmBoard(board)
 	recomputeBoardStats(&cp)
@@ -307,11 +311,14 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 	role := normalizeRole(in.Role)
 
 	var (
-		res             BoardResult
-		activity        *AgentActivityInput
-		linkedToResolve string
-		linkedResStatus string
-		dirty           bool
+		res              BoardResult
+		activity         *AgentActivityInput
+		handoffRecipient *AgentActivityInput
+		clearPrevOwnerID string
+		clearPrevTaskID  string
+		linkedToResolve  string
+		linkedResStatus  string
+		dirty            bool
 	)
 	res.Action = action
 	res.ProjectSlug = board.ProjectSlug
@@ -322,7 +329,7 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		if pmErr != nil && !errors.Is(pmErr, ErrProjectNotFound) {
 			rollback()
 			s.mu.Unlock()
-			return BoardResult{}, pmErr
+			return BoardResult{}, safeStorageErr(ErrBoardStorage, "read", slug+"/memory.json", pmErr)
 		}
 		if pm != nil {
 			added, changed := syncBoardFromProjectLocked(board, pm, nowUTC)
@@ -330,13 +337,13 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 			dirty = changed || !existedBefore
 		}
 	case "add":
-		title := sanitizeLessonText(in.Title, 180)
+		title := sanitizeBoardText(in.Title, 180)
 		if title == "" {
 			rollback()
 			s.mu.Unlock()
 			return BoardResult{}, errors.New("title is required to add a swarm task")
 		}
-		desc := sanitizeLessonText(in.Description, maxBoardBodyBytes)
+		desc := sanitizeBoardText(in.Description, maxBoardBodyBytes)
 		prio := normalizePriority(in.Priority)
 		if role == "" {
 			role = RoleForager
@@ -368,6 +375,12 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 			s.mu.Unlock()
 			return BoardResult{}, errors.New("agent_id is required to claim a swarm task")
 		}
+		leaseTTL, leaseErr := resolveLeaseTTL(in.LeaseMinutes)
+		if leaseErr != nil {
+			rollback()
+			s.mu.Unlock()
+			return BoardResult{}, leaseErr
+		}
 		// Auto-sync pending CHAIN-*/LEAD-*/Brainstorm slices when claiming so swarms never stall on an empty board.
 		if pm, pmErr := s.loadExistingLocked(in.TargetURL, in.Project); pmErr == nil && pm != nil {
 			added, changed := syncBoardFromProjectLocked(board, pm, nowUTC)
@@ -376,21 +389,11 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 				dirty = true
 			}
 		}
-		leaseTTL := defaultTaskLeaseTTL
-		if in.LeaseMinutes > 0 && in.LeaseMinutes <= 180 {
-			leaseTTL = time.Duration(in.LeaseMinutes) * time.Minute
-		}
 		leaseUntil := now.Add(leaseTTL).Format(time.RFC3339)
 
 		idx, claimErr := selectTaskForClaim(board.Tasks, strings.TrimSpace(in.TaskID), agentID, role, now)
 		if claimErr != nil {
-			if dirty {
-				board.UpdatedUTC = nowUTC
-				recomputeBoardStats(board)
-				_ = s.persistBoardLocked(board)
-			} else {
-				rollback()
-			}
+			rollback()
 			s.mu.Unlock()
 			return BoardResult{}, claimErr
 		}
@@ -413,7 +416,8 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 			s.mu.Unlock()
 			return res, nil
 		}
-		alreadyOwned := board.Tasks[idx].Column == "in_progress" && strings.EqualFold(board.Tasks[idx].OwnerAgentID, agentID)
+		prevOwner := board.Tasks[idx].OwnerAgentID
+		alreadyOwned := board.Tasks[idx].Column == "in_progress" && strings.EqualFold(prevOwner, agentID)
 		board.Tasks[idx].Column = "in_progress"
 		board.Tasks[idx].OwnerAgentID = agentID
 		board.Tasks[idx].Blocked = false
@@ -425,6 +429,10 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		claimedCopy := board.Tasks[idx]
 		res.Task = &claimedCopy
 		dirty = true
+		if prevOwner != "" && !strings.EqualFold(prevOwner, agentID) {
+			clearPrevOwnerID = prevOwner
+			clearPrevTaskID = claimedCopy.ID
+		}
 		if !alreadyOwned {
 			res.XPAwarded = xpTaskClaimed
 			activity = &AgentActivityInput{
@@ -447,17 +455,12 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 			return BoardResult{}, ErrTaskNotFound
 		}
 		t := &board.Tasks[idx]
-		if t.Column == "in_progress" && t.OwnerAgentID != "" && agentID != "" && !strings.EqualFold(t.OwnerAgentID, agentID) && !leaseExpired(t.LeaseUntilUTC, now) {
-			nextID := nextClaimableTaskID(board.Tasks, t.ID, role, now)
+		if ownErr := checkActiveLeaseOwnership(board.Tasks, *t, agentID, role, now); ownErr != nil {
 			rollback()
 			s.mu.Unlock()
-			return BoardResult{}, &TaskClaimConflictError{
-				TaskID:       t.ID,
-				OwnerAgentID: t.OwnerAgentID,
-				NextTaskID:   nextID,
-			}
+			return BoardResult{}, ownErr
 		}
-		wasDone := t.Column == "done"
+		prevOwner := t.OwnerAgentID
 		t.Column = "done"
 		t.Blocked = false
 		t.BlockedReason = ""
@@ -468,13 +471,13 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		resStatus := normalizeTaskResolution(in.Resolution)
 		t.Resolution = resStatus
 		if in.TokensUsed > 0 {
-			t.TokensUsed += in.TokensUsed
+			t.TokensUsed = addClampedInt(t.TokensUsed, in.TokensUsed)
 		}
-		if validPositiveFloat(in.CostUSD) {
-			t.CostUSD = roundMetric(t.CostUSD + in.CostUSD)
+		if cost := clampPositive(in.CostUSD); cost > 0 {
+			t.CostUSD = roundMetric(t.CostUSD + cost)
 		}
-		if validPositiveFloat(in.DurationSec) {
-			t.DurationSec = roundMetric(t.DurationSec + in.DurationSec)
+		if dur := clampPositive(in.DurationSec); dur > 0 {
+			t.DurationSec = roundMetric(t.DurationSec + dur)
 		} else if t.ClaimedUTC != "" && t.DurationSec == 0 {
 			if claimedAt, parseErr := time.Parse(time.RFC3339, t.ClaimedUTC); parseErr == nil {
 				elapsed := now.Sub(claimedAt).Seconds()
@@ -488,7 +491,7 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		res.Task = &doneCopy
 		dirty = true
 
-		if note := sanitizeLessonText(in.Message, maxBoardBodyBytes); note != "" {
+		if note := sanitizeBoardText(in.Message, maxBoardBodyBytes); note != "" {
 			msg := appendBoardMessage(board, SwarmMessage{
 				FromAgent:  fallbackAgentName(agentID, doneCopy.OwnerAgentID),
 				ToAgent:    "all",
@@ -508,34 +511,33 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 				linkedResStatus = "verified"
 			}
 		}
-		if !wasDone {
-			award := xpForCompletedTask(doneCopy.Priority)
-			chainsDelta := 0
-			if strings.HasPrefix(strings.ToUpper(doneCopy.LinkedItemID), "CHAIN-") && linkedResStatus == "verified" {
-				chainsDelta = 1
-				award += xpChainVerified
-			}
-			res.XPAwarded = award
-			evDelta := 0.0
-			if validPositiveFloat(in.EVUSD) {
-				evDelta = in.EVUSD
-			}
-			actor := fallbackAgentName(agentID, doneCopy.OwnerAgentID)
-			activity = &AgentActivityInput{
-				AgentID:        actor,
-				Role:           firstNonEmptyRole(role, doneCopy.Role),
-				ProjectSlug:    board.ProjectSlug,
-				Status:         "idle",
-				CurrentProject: board.ProjectSlug,
-				ClearTask:      true,
-				TasksCompleted: 1,
-				TokensUsed:     max(0, in.TokensUsed),
-				CostUSD:        clampPositive(in.CostUSD),
-				DurationSec:    clampPositive(doneCopy.DurationSec),
-				ChainsVerified: chainsDelta,
-				EVUSD:          evDelta,
-				XPDelta:        award,
-			}
+		award := xpForCompletedTask(doneCopy.Priority)
+		chainsDelta := 0
+		if strings.HasPrefix(strings.ToUpper(doneCopy.LinkedItemID), "CHAIN-") && linkedResStatus == "verified" {
+			chainsDelta = 1
+			award += xpChainVerified
+		}
+		res.XPAwarded = award
+		evDelta := clampPositive(in.EVUSD)
+		actor := fallbackAgentName(agentID, doneCopy.OwnerAgentID)
+		activity = &AgentActivityInput{
+			AgentID:        actor,
+			Role:           firstNonEmptyRole(role, doneCopy.Role),
+			ProjectSlug:    board.ProjectSlug,
+			Status:         "idle",
+			CurrentProject: board.ProjectSlug,
+			ClearTask:      true,
+			TasksCompleted: 1,
+			TokensUsed:     clampNonNegInt(in.TokensUsed),
+			CostUSD:        clampPositive(in.CostUSD),
+			DurationSec:    clampPositive(doneCopy.DurationSec),
+			ChainsVerified: chainsDelta,
+			EVUSD:          evDelta,
+			XPDelta:        award,
+		}
+		if prevOwner != "" && !strings.EqualFold(prevOwner, actor) {
+			clearPrevOwnerID = prevOwner
+			clearPrevTaskID = doneCopy.ID
 		}
 	case "release":
 		idx := findTaskIndex(board.Tasks, in.TaskID)
@@ -545,16 +547,12 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 			return BoardResult{}, ErrTaskNotFound
 		}
 		t := &board.Tasks[idx]
-		if t.Column == "in_progress" && t.OwnerAgentID != "" && agentID != "" && !strings.EqualFold(t.OwnerAgentID, agentID) && !leaseExpired(t.LeaseUntilUTC, now) {
-			nextID := nextClaimableTaskID(board.Tasks, t.ID, role, now)
+		if ownErr := checkActiveLeaseOwnership(board.Tasks, *t, agentID, role, now); ownErr != nil {
 			rollback()
 			s.mu.Unlock()
-			return BoardResult{}, &TaskClaimConflictError{
-				TaskID:       t.ID,
-				OwnerAgentID: t.OwnerAgentID,
-				NextTaskID:   nextID,
-			}
+			return BoardResult{}, ownErr
 		}
+		prevOwner := t.OwnerAgentID
 		t.Column = "todo"
 		t.OwnerAgentID = ""
 		t.ClaimedUTC = ""
@@ -574,6 +572,10 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 				ClearTask:      true,
 			}
 		}
+		if prevOwner != "" && !strings.EqualFold(prevOwner, agentID) {
+			clearPrevOwnerID = prevOwner
+			clearPrevTaskID = cp.ID
+		}
 	case "block":
 		idx := findTaskIndex(board.Tasks, in.TaskID)
 		if idx < 0 {
@@ -581,20 +583,27 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 			s.mu.Unlock()
 			return BoardResult{}, ErrTaskNotFound
 		}
-		reason := sanitizeLessonText(in.BlockedReason, maxBoardBodyBytes)
+		t := &board.Tasks[idx]
+		if ownErr := checkActiveLeaseOwnership(board.Tasks, *t, agentID, role, now); ownErr != nil {
+			rollback()
+			s.mu.Unlock()
+			return BoardResult{}, ownErr
+		}
+		reason := sanitizeBoardText(in.BlockedReason, maxBoardBodyBytes)
 		if reason == "" {
-			reason = sanitizeLessonText(in.Message, maxBoardBodyBytes)
+			reason = sanitizeBoardText(in.Message, maxBoardBodyBytes)
 		}
 		if reason == "" {
 			reason = "blocked pending peer assistance"
 		}
-		t := &board.Tasks[idx]
 		t.Blocked = true
 		t.BlockedReason = reason
 		cp := *t
 		res.Task = &cp
+		ownsTask := cp.OwnerAgentID != "" && agentID != "" && strings.EqualFold(cp.OwnerAgentID, agentID)
+		from := fallbackAgentName(agentID, "swarm-agent")
 		msg := appendBoardMessage(board, SwarmMessage{
-			FromAgent:  fallbackAgentName(agentID, cp.OwnerAgentID),
+			FromAgent:  from,
 			ToAgent:    "all",
 			Role:       firstNonEmptyRole(role, cp.Role),
 			TaskID:     cp.ID,
@@ -604,19 +613,23 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		})
 		res.Message = &msg
 		dirty = true
-		actor := fallbackAgentName(agentID, cp.OwnerAgentID)
-		activity = &AgentActivityInput{
-			AgentID:          actor,
-			Role:             firstNonEmptyRole(role, cp.Role),
-			ProjectSlug:      board.ProjectSlug,
-			Status:           "blocked",
-			CurrentProject:   board.ProjectSlug,
-			CurrentTaskID:    cp.ID,
-			CurrentTaskTitle: cp.Title,
-			MessagesSent:     1,
+		if agentID != "" {
+			act := AgentActivityInput{
+				AgentID:        agentID,
+				Role:           firstNonEmptyRole(role, cp.Role),
+				ProjectSlug:    board.ProjectSlug,
+				CurrentProject: board.ProjectSlug,
+				MessagesSent:   1,
+			}
+			if ownsTask {
+				act.Status = "blocked"
+				act.CurrentTaskID = cp.ID
+				act.CurrentTaskTitle = cp.Title
+			}
+			activity = &act
 		}
 	case "post", "handoff":
-		body := sanitizeLessonText(in.Message, maxBoardBodyBytes)
+		body := sanitizeBoardText(in.Message, maxBoardBodyBytes)
 		if body == "" {
 			rollback()
 			s.mu.Unlock()
@@ -629,21 +642,40 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		}
 		kind := normalizeMessageKind(in.Kind, action)
 		taskID := sanitizeLessonIdentifier(in.TaskID, 32)
+		handedTask := false
 		if action == "handoff" && taskID != "" && to != "all" {
+			leaseTTL, leaseErr := resolveLeaseTTL(in.LeaseMinutes)
+			if leaseErr != nil {
+				rollback()
+				s.mu.Unlock()
+				return BoardResult{}, leaseErr
+			}
 			idx := findTaskIndex(board.Tasks, taskID)
 			if idx < 0 {
 				rollback()
 				s.mu.Unlock()
 				return BoardResult{}, ErrTaskNotFound
 			}
-			board.Tasks[idx].Column = "in_progress"
-			board.Tasks[idx].OwnerAgentID = to
-			board.Tasks[idx].Blocked = false
-			board.Tasks[idx].BlockedReason = ""
-			board.Tasks[idx].ClaimedUTC = nowUTC
-			board.Tasks[idx].LeaseUntilUTC = now.Add(defaultTaskLeaseTTL).Format(time.RFC3339)
-			cp := board.Tasks[idx]
+			t := &board.Tasks[idx]
+			if ownErr := checkActiveLeaseOwnership(board.Tasks, *t, agentID, role, now); ownErr != nil {
+				rollback()
+				s.mu.Unlock()
+				return BoardResult{}, ownErr
+			}
+			prevOwner := t.OwnerAgentID
+			t.Column = "in_progress"
+			t.OwnerAgentID = to
+			t.Blocked = false
+			t.BlockedReason = ""
+			t.ClaimedUTC = nowUTC
+			t.LeaseUntilUTC = now.Add(leaseTTL).Format(time.RFC3339)
+			cp := *t
 			res.Task = &cp
+			handedTask = true
+			if prevOwner != "" && !strings.EqualFold(prevOwner, from) && !strings.EqualFold(prevOwner, to) {
+				clearPrevOwnerID = prevOwner
+				clearPrevTaskID = cp.ID
+			}
 		}
 		msg := appendBoardMessage(board, SwarmMessage{
 			FromAgent:  from,
@@ -657,7 +689,7 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 		res.Message = &msg
 		res.XPAwarded = xpSwarmHandoff
 		dirty = true
-		activity = &AgentActivityInput{
+		fromAct := AgentActivityInput{
 			AgentID:        from,
 			Role:           role,
 			ProjectSlug:    board.ProjectSlug,
@@ -666,6 +698,25 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 			MessagesSent:   1,
 			XPDelta:        xpSwarmHandoff,
 		}
+		if handedTask && res.Task != nil {
+			if !strings.EqualFold(from, to) {
+				fromAct.Status = "idle"
+				fromAct.ClearTask = true
+				handoffRecipient = &AgentActivityInput{
+					AgentID:          to,
+					Role:             res.Task.Role,
+					ProjectSlug:      board.ProjectSlug,
+					Status:           "working",
+					CurrentProject:   board.ProjectSlug,
+					CurrentTaskID:    res.Task.ID,
+					CurrentTaskTitle: res.Task.Title,
+				}
+			} else {
+				fromAct.CurrentTaskID = res.Task.ID
+				fromAct.CurrentTaskTitle = res.Task.Title
+			}
+		}
+		activity = &fromAct
 	default:
 		rollback()
 		s.mu.Unlock()
@@ -707,7 +758,15 @@ func (s *Store) SwarmBoardOp(in BoardInput) (BoardResult, error) {
 	s.mu.Unlock()
 
 	if activity != nil {
-		_ = s.RecordAgentActivity(*activity)
+		if err := s.RecordAgentActivity(*activity); err != nil {
+			res.XPAwarded = 0
+		}
+	}
+	if clearPrevOwnerID != "" {
+		s.clearAgentCurrentTask(clearPrevOwnerID, clearPrevTaskID)
+	}
+	if handoffRecipient != nil {
+		_ = s.RecordAgentActivity(*handoffRecipient)
 	}
 	return res, nil
 }
@@ -728,11 +787,11 @@ func (s *Store) loadBoardReadOnlyLocked(slug string) (*SwarmBoard, error) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, safeBoardStorageErr("read", slug+"/board.json", err)
+		return nil, safeStorageErr(ErrBoardStorage, "read", slug+"/board.json", err)
 	}
 	var loaded SwarmBoard
 	if err := json.Unmarshal(raw, &loaded); err != nil {
-		return nil, safeBoardStorageErr("corrupt", slug+"/board.json", err)
+		return nil, safeStorageErr(ErrBoardStorage, "corrupt", slug+"/board.json", err)
 	}
 	loaded = sanitizeLoadedBoard(loaded, slug)
 	recomputeBoardStats(&loaded)
@@ -749,7 +808,7 @@ func (s *Store) beginBoardTxLocked(slug, targetURL string) (*SwarmBoard, bool, f
 		snap := cloneSwarmBoard(existing)
 		return existing, true, func() { *existing = snap }, nil
 	}
-	fresh := emptySwarmBoard(slug, sanitizeSingleLine(targetURL, 512))
+	fresh := emptySwarmBoard(slug, sanitizeBoardTargetURL(targetURL))
 	ptr := &fresh
 	prevOrder := slices.Clone(s.boardOrder)
 	var evictedSlug string
@@ -789,40 +848,38 @@ func (s *Store) persistBoardLocked(board *SwarmBoard) error {
 		return nil
 	}
 	projDir := filepath.Join(s.baseDir, board.ProjectSlug)
+	dirExisted := false
+	if info, statErr := os.Stat(projDir); statErr == nil && info.IsDir() {
+		dirExisted = true
+	}
 	if err := s.ensureProjectDirLocked(projDir); err != nil {
 		s.lastPersistErr = err
-		return safeBoardStorageErr("mkdir", board.ProjectSlug, err)
+		return safeStorageErr(ErrBoardStorage, "mkdir", board.ProjectSlug, err)
 	}
 	raw, err := json.MarshalIndent(board, "", "  ")
 	if err != nil {
+		if !dirExisted {
+			_ = os.Remove(projDir)
+		}
 		s.lastPersistErr = err
-		return safeBoardStorageErr("marshal", board.ProjectSlug+"/board.json", err)
+		return safeStorageErr(ErrBoardStorage, "marshal", board.ProjectSlug+"/board.json", err)
 	}
 	path := filepath.Join(projDir, "board.json")
 	if err := writeFileAtomic(path, append(raw, '\n')); err != nil {
+		if !dirExisted {
+			_ = os.Remove(projDir)
+		}
 		s.lastPersistErr = err
-		return safeBoardStorageErr("write", board.ProjectSlug+"/board.json", err)
+		return safeStorageErr(ErrBoardStorage, "write", board.ProjectSlug+"/board.json", err)
 	}
 	return nil
-}
-
-func safeBoardStorageErr(op, logicalPath string, err error) error {
-	var pathErr *os.PathError
-	if errors.As(err, &pathErr) && pathErr.Err != nil {
-		return fmt.Errorf("%w: %s %s: %s", ErrBoardStorage, op, logicalPath, pathErr.Err.Error())
-	}
-	var linkErr *os.LinkError
-	if errors.As(err, &linkErr) && linkErr.Err != nil {
-		return fmt.Errorf("%w: %s %s: %s", ErrBoardStorage, op, logicalPath, linkErr.Err.Error())
-	}
-	return fmt.Errorf("%w: %s %s: %s", ErrBoardStorage, op, logicalPath, redactSensitiveText(err.Error(), 240))
 }
 
 func syncBoardFromProjectLocked(board *SwarmBoard, pm *ProjectMemory, nowUTC string) (int, bool) {
 	added := 0
 	changed := false
 	if board.TargetURL == "" && pm.TargetURL != "" {
-		board.TargetURL = sanitizeSingleLine(pm.TargetURL, 512)
+		board.TargetURL = sanitizeBoardTargetURL(pm.TargetURL)
 		changed = true
 	}
 
@@ -843,6 +900,8 @@ func syncBoardFromProjectLocked(board *SwarmBoard, pm *ProjectMemory, nowUTC str
 		if st, ok := resolvedMap[key]; ok && board.Tasks[i].Column != "done" {
 			board.Tasks[i].Column = "done"
 			board.Tasks[i].Resolution = st
+			board.Tasks[i].Blocked = false
+			board.Tasks[i].BlockedReason = ""
 			board.Tasks[i].LeaseUntilUTC = ""
 			board.Tasks[i].CompletedUTC = nowUTC
 			changed = true
@@ -852,12 +911,12 @@ func syncBoardFromProjectLocked(board *SwarmBoard, pm *ProjectMemory, nowUTC str
 	// Import pending chains as P0 alchemist tasks.
 	for _, c := range sortedPendingChains(pm.Chains) {
 		_, created := upsertBoardTask(board, SwarmTask{
-			Title:        sanitizeLessonText(fmt.Sprintf("Verify %s: %s", c.ID, c.Title), 180),
-			Description:  sanitizeLessonText(c.Hypothesis, maxBoardBodyBytes),
+			Title:        sanitizeBoardText(fmt.Sprintf("Verify %s: %s", c.ID, c.Title), 180),
+			Description:  sanitizeBoardText(c.Hypothesis, maxBoardBodyBytes),
 			Column:       "todo",
 			Priority:     "P0",
 			Role:         RoleAlchemist,
-			LinkedItemID: c.ID,
+			LinkedItemID: sanitizeLessonIdentifier(c.ID, 64),
 			CreatedUTC:   nowUTC,
 		})
 		if created {
@@ -868,12 +927,12 @@ func syncBoardFromProjectLocked(board *SwarmBoard, pm *ProjectMemory, nowUTC str
 	// Import pending leads as P1 forager tasks.
 	for _, l := range sortedPendingLeads(pm.OpenLeads) {
 		_, created := upsertBoardTask(board, SwarmTask{
-			Title:        sanitizeLessonText(fmt.Sprintf("Explore %s: %s", l.ID, l.SuggestedPath), 180),
-			Description:  sanitizeLessonText(l.Rationale, maxBoardBodyBytes),
+			Title:        sanitizeBoardText(fmt.Sprintf("Explore %s: %s", l.ID, l.SuggestedPath), 180),
+			Description:  sanitizeBoardText(l.Rationale, maxBoardBodyBytes),
 			Column:       "todo",
 			Priority:     "P1",
 			Role:         RoleForager,
-			LinkedItemID: l.ID,
+			LinkedItemID: sanitizeLessonIdentifier(l.ID, 64),
 			CreatedUTC:   nowUTC,
 		})
 		if created {
@@ -893,8 +952,8 @@ func syncBoardFromProjectLocked(board *SwarmBoard, pm *ProjectMemory, nowUTC str
 				r = RoleForager
 			}
 			_, created := upsertBoardTask(board, SwarmTask{
-				Title:        sanitizeLessonText(fmt.Sprintf("Consensus [%s]: %s", r, slice.Directive), 180),
-				Description:  sanitizeLessonText(pm.Brainstorms[i].Consensus.SharedHypothesis, maxBoardBodyBytes),
+				Title:        sanitizeBoardText(fmt.Sprintf("Consensus [%s]: %s", r, slice.Directive), 180),
+				Description:  sanitizeBoardText(pm.Brainstorms[i].Consensus.SharedHypothesis, maxBoardBodyBytes),
 				Column:       "todo",
 				Priority:     "P1",
 				Role:         r,
@@ -1092,13 +1151,9 @@ func recomputeBoardStats(board *SwarmBoard) {
 		if t.Blocked {
 			st.BlockedCount++
 		}
-		st.TotalTokens += max(0, t.TokensUsed)
-		if validPositiveFloat(t.CostUSD) {
-			st.TotalCostUSD += t.CostUSD
-		}
-		if validPositiveFloat(t.DurationSec) {
-			st.TotalDuration += t.DurationSec
-		}
+		st.TotalTokens = addClampedInt(st.TotalTokens, t.TokensUsed)
+		st.TotalCostUSD += clampPositive(t.CostUSD)
+		st.TotalDuration += clampPositive(t.DurationSec)
 	}
 	st.MessageCount = len(board.Messages)
 	st.TotalCostUSD = roundMetric(st.TotalCostUSD)
@@ -1127,27 +1182,35 @@ func cloneSwarmBoard(src *SwarmBoard) SwarmBoard {
 
 func sanitizeLoadedBoard(b SwarmBoard, slug string) SwarmBoard {
 	b.ProjectSlug = slug
-	b.TargetURL = sanitizeSingleLine(b.TargetURL, 512)
-	b.UpdatedUTC = sanitizeSingleLine(b.UpdatedUTC, 48)
+	b.TargetURL = sanitizeBoardTargetURL(b.TargetURL)
+	b.UpdatedUTC = sanitizeRFC3339(b.UpdatedUTC)
 	tasks := make([]SwarmTask, 0, len(b.Tasks))
 	for _, t := range b.Tasks {
 		t.ID = sanitizeLessonIdentifier(t.ID, 32)
 		if t.ID == "" {
 			continue
 		}
-		t.Title = sanitizeLessonText(t.Title, 180)
-		t.Description = sanitizeLessonText(t.Description, maxBoardBodyBytes)
+		t.Title = sanitizeBoardText(t.Title, 180)
+		t.Description = sanitizeBoardText(t.Description, maxBoardBodyBytes)
 		t.Column = normalizeBoardColumn(t.Column)
 		t.Priority = normalizePriority(t.Priority)
 		t.Role = firstNonEmptyRole(normalizeRole(t.Role), RoleForager)
 		t.OwnerAgentID = sanitizeLessonIdentifier(t.OwnerAgentID, 64)
 		t.LinkedItemID = sanitizeLessonIdentifier(t.LinkedItemID, 64)
-		t.BlockedReason = sanitizeLessonText(t.BlockedReason, maxBoardBodyBytes)
+		t.BlockedReason = sanitizeBoardText(t.BlockedReason, maxBoardBodyBytes)
 		t.Resolution = sanitizeLessonIdentifier(t.Resolution, 32)
-		t.CreatedUTC = sanitizeSingleLine(t.CreatedUTC, 48)
-		t.ClaimedUTC = sanitizeSingleLine(t.ClaimedUTC, 48)
-		t.LeaseUntilUTC = sanitizeSingleLine(t.LeaseUntilUTC, 48)
-		t.CompletedUTC = sanitizeSingleLine(t.CompletedUTC, 48)
+		t.TokensUsed = clampNonNegInt(t.TokensUsed)
+		t.CostUSD = roundMetric(clampPositive(t.CostUSD))
+		t.DurationSec = roundMetric(clampPositive(t.DurationSec))
+		t.CreatedUTC = sanitizeRFC3339(t.CreatedUTC)
+		t.ClaimedUTC = sanitizeRFC3339(t.ClaimedUTC)
+		t.LeaseUntilUTC = sanitizeRFC3339(t.LeaseUntilUTC)
+		t.CompletedUTC = sanitizeRFC3339(t.CompletedUTC)
+		if t.Column == "done" {
+			t.Blocked = false
+			t.BlockedReason = ""
+			t.LeaseUntilUTC = ""
+		}
 		tasks = append(tasks, t)
 	}
 	if len(tasks) > maxBoardTasks {
@@ -1164,8 +1227,8 @@ func sanitizeLoadedBoard(b SwarmBoard, slug string) SwarmBoard {
 		m.Role = normalizeRole(m.Role)
 		m.TaskID = sanitizeLessonIdentifier(m.TaskID, 32)
 		m.Kind = normalizeMessageKind(m.Kind, "post")
-		m.Body = sanitizeLessonText(m.Body, maxBoardBodyBytes)
-		m.CreatedUTC = sanitizeSingleLine(m.CreatedUTC, 48)
+		m.Body = sanitizeBoardText(m.Body, maxBoardBodyBytes)
+		m.CreatedUTC = sanitizeRFC3339(m.CreatedUTC)
 		msgs = append(msgs, m)
 	}
 	if len(msgs) > maxBoardMessages {
@@ -1174,6 +1237,67 @@ func sanitizeLoadedBoard(b SwarmBoard, slug string) SwarmBoard {
 	b.Tasks = tasks
 	b.Messages = msgs
 	return b
+}
+
+func checkActiveLeaseOwnership(tasks []SwarmTask, t SwarmTask, agentID, role string, now time.Time) error {
+	if t.Column == "done" {
+		return fmt.Errorf("task %s is already completed", t.ID)
+	}
+	if t.Column == "in_progress" && t.OwnerAgentID != "" && !leaseExpired(t.LeaseUntilUTC, now) && (agentID == "" || !strings.EqualFold(t.OwnerAgentID, agentID)) {
+		return &TaskClaimConflictError{
+			TaskID:       t.ID,
+			OwnerAgentID: t.OwnerAgentID,
+			NextTaskID:   nextClaimableTaskID(tasks, t.ID, role, now),
+		}
+	}
+	return nil
+}
+
+func resolveLeaseTTL(leaseMinutes int) (time.Duration, error) {
+	if leaseMinutes < 0 {
+		return 0, errors.New("lease_minutes must be non-negative")
+	}
+	if leaseMinutes == 0 {
+		return defaultTaskLeaseTTL, nil
+	}
+	if leaseMinutes > maxTaskLeaseMinutes {
+		leaseMinutes = maxTaskLeaseMinutes
+	}
+	return time.Duration(leaseMinutes) * time.Minute, nil
+}
+
+func sanitizeRFC3339(raw string) string {
+	clean := strings.TrimSpace(raw)
+	if clean == "" || len(clean) > 48 {
+		return ""
+	}
+	ts, err := time.Parse(time.RFC3339, clean)
+	if err != nil {
+		return ""
+	}
+	return ts.UTC().Format(time.RFC3339)
+}
+
+func sanitizeBoardTargetURL(raw string) string {
+	clean := sanitizeSingleLine(raw, 512)
+	if clean == "" {
+		return ""
+	}
+	candidate := clean
+	hasScheme := strings.Contains(candidate, "://")
+	if !hasScheme && !strings.ContainsAny(candidate, " \t") {
+		candidate = "https://" + candidate
+	}
+	if u, err := url.Parse(candidate); err == nil && u.Host != "" && (u.Scheme == "http" || u.Scheme == "https") {
+		u.User = nil
+		u.RawQuery = ""
+		u.Fragment = ""
+		if !hasScheme {
+			return sanitizeSingleLine(strings.TrimPrefix(u.String(), "https://"), 512)
+		}
+		return sanitizeSingleLine(u.String(), 512)
+	}
+	return sanitizeLessonText(clean, 512)
 }
 
 func normalizeBoardColumn(s string) string {
@@ -1253,13 +1377,12 @@ func fallbackAgentName(vals ...string) string {
 	return "swarm-agent"
 }
 
-func validPositiveFloat(v float64) bool {
-	return !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0
-}
-
 func clampPositive(v float64) float64 {
-	if !validPositiveFloat(v) {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
 		return 0
+	}
+	if v > maxMetricFloat {
+		return maxMetricFloat
 	}
 	return v
 }
@@ -1268,5 +1391,33 @@ func roundMetric(v float64) float64 {
 	if math.IsNaN(v) || math.IsInf(v, 0) {
 		return 0
 	}
-	return math.Round(v*1000) / 1000
+	if v > maxMetricFloat {
+		v = maxMetricFloat
+	} else if v < -maxMetricFloat {
+		v = -maxMetricFloat
+	}
+	scaled := math.Round(v * 1000)
+	if math.IsInf(scaled, 0) || math.IsNaN(scaled) {
+		return 0
+	}
+	return scaled / 1000
+}
+
+func clampNonNegInt(v int) int {
+	if v <= 0 {
+		return 0
+	}
+	if v > maxCounterInt {
+		return maxCounterInt
+	}
+	return v
+}
+
+func addClampedInt(cur, delta int) int {
+	c := clampNonNegInt(cur)
+	d := clampNonNegInt(delta)
+	if d > maxCounterInt-c {
+		return maxCounterInt
+	}
+	return c + d
 }

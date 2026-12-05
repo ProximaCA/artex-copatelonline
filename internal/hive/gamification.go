@@ -17,6 +17,7 @@ import (
 
 const (
 	maxTrackedAgents   = 256
+	maxLevelXP         = 1_000_000_000
 	activeAgentWindow  = 15 * time.Minute
 	xpSessionLaunched  = 15
 	xpTaskClaimed      = 10
@@ -32,6 +33,9 @@ const (
 	xpSwarmHandoff     = 20
 	xpRCICycleExecuted = 75
 )
+
+// ChainVerifiedXP is the XP bonus awarded when a multi-hop vulnerability chain is verified.
+const ChainVerifiedXP = xpChainVerified
 
 // ErrProfileStorage indicates a server-side gamification and fleet telemetry storage failure.
 var ErrProfileStorage = errors.New("agent profile storage error")
@@ -170,12 +174,34 @@ type ProfileQueryResult struct {
 	Leaderboard []AgentProfile  `json:"leaderboard"`
 }
 
+type fleetArchivedTotals struct {
+	AgentsSpawned  int     `json:"agents_spawned,omitempty"`
+	Sessions       int     `json:"sessions,omitempty"`
+	TasksClaimed   int     `json:"tasks_claimed,omitempty"`
+	TasksCompleted int     `json:"tasks_completed,omitempty"`
+	Messages       int     `json:"messages,omitempty"`
+	DurationSec    float64 `json:"duration_sec,omitempty"`
+	Tokens         int     `json:"tokens,omitempty"`
+	CostUSD        float64 `json:"cost_usd,omitempty"`
+	VerifiedProofs int     `json:"verified_proofs,omitempty"`
+	ChainsVerified int     `json:"chains_verified,omitempty"`
+	RCICycles      int     `json:"rci_cycles,omitempty"`
+	EVUSD          float64 `json:"ev_usd,omitempty"`
+	XP             int     `json:"xp,omitempty"`
+}
+
 type fleetRecord struct {
 	OperatorName        string                  `json:"operator_name"`
 	OperatorSeed        string                  `json:"operator_seed,omitempty"`
 	AchievementUnlocked map[string]string       `json:"achievement_unlocked,omitempty"`
+	Archived            fleetArchivedTotals     `json:"archived,omitempty"`
 	Agents              map[string]AgentProfile `json:"agents"`
 	UpdatedUTC          string                  `json:"updated_utc"`
+}
+
+// SanitizeAgentID validates and scrubs an agent identifier for telemetry and Kanban ownership.
+func SanitizeAgentID(raw string) string {
+	return sanitizeLessonIdentifier(raw, 64)
 }
 
 // RecordAgentActivity updates an agent's RPG XP, status, and business telemetry atomically in RAM and _global/agents.json.
@@ -195,6 +221,7 @@ func (s *Store) RecordAgentActivity(in AgentActivityInput) error {
 	if err := s.loadFleetReadOnlyLocked(); err != nil {
 		return err
 	}
+	_ = s.loadLessonsReadOnlyLocked()
 	backup := cloneFleetRecord(s.fleet)
 	nowUTC := time.Now().UTC().Format(time.RFC3339)
 
@@ -205,7 +232,9 @@ func (s *Store) RecordAgentActivity(in AgentActivityInput) error {
 		prof, exists := s.fleet.Agents[agentID]
 		if !exists {
 			if len(s.fleet.Agents) >= maxTrackedAgents {
-				evictOldestIdleAgent(s.fleet.Agents)
+				if evicted, ok := evictOldestIdleAgent(s.fleet.Agents); ok {
+					archiveEvictedAgent(&s.fleet.Archived, evicted)
+				}
 			}
 			role := firstNonEmptyRole(in.Role, RoleForager)
 			prof = AgentProfile{
@@ -237,31 +266,41 @@ func (s *Store) RecordAgentActivity(in AgentActivityInput) error {
 			}
 		}
 
-		prof.SessionsLaunched += max(0, in.SessionsLaunched)
-		prof.TasksClaimed += max(0, in.TasksClaimed)
-		prof.TasksCompleted += max(0, in.TasksCompleted)
-		prof.MessagesSent += max(0, in.MessagesSent)
-		prof.TokensUsed += max(0, in.TokensUsed)
+		sessionsDelta := clampNonNegInt(in.SessionsLaunched)
+		claimedDelta := clampNonNegInt(in.TasksClaimed)
+		completedDelta := clampNonNegInt(in.TasksCompleted)
+		messagesDelta := clampNonNegInt(in.MessagesSent)
+		tokensDelta := clampNonNegInt(in.TokensUsed)
+		proofsDelta := clampNonNegInt(in.VerifiedProofs)
+		chainsDelta := clampNonNegInt(in.ChainsVerified)
+		lessonsDelta := clampNonNegInt(in.LessonsContributed)
+		rciDelta := clampNonNegInt(in.RCICycles)
+
+		prof.SessionsLaunched = addClampedInt(prof.SessionsLaunched, sessionsDelta)
+		prof.TasksClaimed = addClampedInt(prof.TasksClaimed, claimedDelta)
+		prof.TasksCompleted = addClampedInt(prof.TasksCompleted, completedDelta)
+		prof.MessagesSent = addClampedInt(prof.MessagesSent, messagesDelta)
+		prof.TokensUsed = addClampedInt(prof.TokensUsed, tokensDelta)
 		prof.CostUSD = roundMetric(prof.CostUSD + clampPositive(in.CostUSD))
 		prof.DurationSec = roundMetric(prof.DurationSec + clampPositive(in.DurationSec))
-		prof.VerifiedProofs += max(0, in.VerifiedProofs)
-		prof.ChainsVerified += max(0, in.ChainsVerified)
-		prof.LessonsContributed += max(0, in.LessonsContributed)
-		prof.RCICycles += max(0, in.RCICycles)
+		prof.VerifiedProofs = addClampedInt(prof.VerifiedProofs, proofsDelta)
+		prof.ChainsVerified = addClampedInt(prof.ChainsVerified, chainsDelta)
+		prof.LessonsContributed = addClampedInt(prof.LessonsContributed, lessonsDelta)
+		prof.RCICycles = addClampedInt(prof.RCICycles, rciDelta)
 		prof.EVCapturedUSD = roundMetric(prof.EVCapturedUSD + clampPositive(in.EVUSD))
 
-		xpGain := in.XPDelta
+		xpGain := clampNonNegInt(in.XPDelta)
 		if xpGain <= 0 {
-			xpGain = in.SessionsLaunched*xpSessionLaunched +
-				in.TasksClaimed*xpTaskClaimed +
-				in.TasksCompleted*xpTaskCompletedP2 +
-				in.VerifiedProofs*xpProofVerified +
-				in.ChainsVerified*xpChainVerified +
-				in.LessonsContributed*xpLessonRecorded +
-				in.RCICycles*xpRCICycleExecuted
+			xpGain = addMulClampedInt(xpGain, sessionsDelta, xpSessionLaunched)
+			xpGain = addMulClampedInt(xpGain, claimedDelta, xpTaskClaimed)
+			xpGain = addMulClampedInt(xpGain, completedDelta, xpTaskCompletedP2)
+			xpGain = addMulClampedInt(xpGain, proofsDelta, xpProofVerified)
+			xpGain = addMulClampedInt(xpGain, chainsDelta, xpChainVerified)
+			xpGain = addMulClampedInt(xpGain, lessonsDelta, xpLessonRecorded)
+			xpGain = addMulClampedInt(xpGain, rciDelta, xpRCICycleExecuted)
 		}
 		if xpGain > 0 {
-			prof.XP += xpGain
+			prof.XP = addClampedInt(prof.XP, xpGain)
 		}
 		prof.LastSeenUTC = nowUTC
 		enrichAgentDerivedFields(&prof)
@@ -286,6 +325,44 @@ func (s *Store) RecordAgentActivity(in AgentActivityInput) error {
 		return err
 	}
 	return nil
+}
+
+func (s *Store) clearAgentCurrentTask(agentID, taskID string) {
+	if s == nil {
+		return
+	}
+	cleanID := sanitizeLessonIdentifier(agentID, 64)
+	if cleanID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if err := s.loadFleetReadOnlyLocked(); err != nil || s.fleet == nil {
+		return
+	}
+	prof, exists := s.fleet.Agents[cleanID]
+	if !exists {
+		return
+	}
+	if taskID != "" && prof.CurrentTaskID != "" && !strings.EqualFold(prof.CurrentTaskID, taskID) {
+		return
+	}
+	if prof.CurrentTaskID == "" && prof.CurrentTaskTitle == "" && prof.Status == "idle" {
+		return
+	}
+	backup := cloneFleetRecord(s.fleet)
+	prof.CurrentTaskID = ""
+	prof.CurrentTaskTitle = ""
+	if prof.Status == "working" || prof.Status == "blocked" {
+		prof.Status = "idle"
+	}
+	s.fleet.Agents[cleanID] = prof
+	s.fleet.UpdatedUTC = time.Now().UTC().Format(time.RFC3339)
+	if err := s.persistFleetLocked(); err != nil {
+		s.fleet = backup
+		s.lastPersistErr = err
+	}
 }
 
 // FindingXP returns the XP reward for recording a finding of a given severity.
@@ -368,7 +445,10 @@ func (s *Store) SwarmOverview(requestedProject string) (SwarmOverview, error) {
 	var activeBoard SwarmBoard
 	if activeSlug != "" {
 		b, err := s.loadBoardReadOnlyLocked(activeSlug)
-		if err == nil && b != nil {
+		if err != nil {
+			return SwarmOverview{}, err
+		}
+		if b != nil {
 			activeBoard = cloneSwarmBoard(b)
 			recomputeBoardStats(&activeBoard)
 		} else {
@@ -466,11 +546,11 @@ func (s *Store) loadFleetReadOnlyLocked() error {
 		return nil
 	}
 	if err != nil {
-		return safeProfileStorageErr("read", "_global/agents.json", err)
+		return safeStorageErr(ErrProfileStorage, "read", "_global/agents.json", err)
 	}
 	var loaded fleetRecord
 	if err := json.Unmarshal(raw, &loaded); err != nil {
-		return safeProfileStorageErr("corrupt", "_global/agents.json", err)
+		return safeStorageErr(ErrProfileStorage, "corrupt", "_global/agents.json", err)
 	}
 	cleaned := sanitizeLoadedFleet(loaded)
 	s.fleet = cleaned
@@ -488,32 +568,23 @@ func (s *Store) persistFleetLocked() error {
 		dirExisted = true
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return safeProfileStorageErr("mkdir", "_global", err)
+		return safeStorageErr(ErrProfileStorage, "mkdir", "_global", err)
 	}
 	raw, err := json.MarshalIndent(s.fleet, "", "  ")
 	if err != nil {
-		return safeProfileStorageErr("marshal", "_global/agents.json", err)
+		if !dirExisted {
+			_ = os.Remove(dir)
+		}
+		return safeStorageErr(ErrProfileStorage, "marshal", "_global/agents.json", err)
 	}
 	path := filepath.Join(dir, "agents.json")
 	if err := writeFileAtomic(path, append(raw, '\n')); err != nil {
 		if !dirExisted {
 			_ = os.Remove(dir)
 		}
-		return safeProfileStorageErr("write", "_global/agents.json", err)
+		return safeStorageErr(ErrProfileStorage, "write", "_global/agents.json", err)
 	}
 	return nil
-}
-
-func safeProfileStorageErr(op, logicalPath string, err error) error {
-	var pathErr *os.PathError
-	if errors.As(err, &pathErr) && pathErr.Err != nil {
-		return fmt.Errorf("%w: %s %s: %s", ErrProfileStorage, op, logicalPath, pathErr.Err.Error())
-	}
-	var linkErr *os.LinkError
-	if errors.As(err, &linkErr) && linkErr.Err != nil {
-		return fmt.Errorf("%w: %s %s: %s", ErrProfileStorage, op, logicalPath, linkErr.Err.Error())
-	}
-	return fmt.Errorf("%w: %s %s: %s", ErrProfileStorage, op, logicalPath, redactSensitiveText(err.Error(), 240))
 }
 
 func defaultFleetRecord() *fleetRecord {
@@ -534,6 +605,7 @@ func cloneFleetRecord(src *fleetRecord) *fleetRecord {
 		OperatorName:        src.OperatorName,
 		OperatorSeed:        src.OperatorSeed,
 		AchievementUnlocked: make(map[string]string, len(src.AchievementUnlocked)),
+		Archived:            src.Archived,
 		Agents:              make(map[string]AgentProfile, len(src.Agents)),
 		UpdatedUTC:          src.UpdatedUTC,
 	}
@@ -554,17 +626,31 @@ func sanitizeLoadedFleet(in fleetRecord) *fleetRecord {
 	if seed := sanitizeLessonIdentifier(in.OperatorSeed, 64); seed != "" {
 		out.OperatorSeed = seed
 	}
-	if ts := sanitizeSingleLine(in.UpdatedUTC, 48); ts != "" {
+	if ts := sanitizeRFC3339(in.UpdatedUTC); ts != "" {
 		out.UpdatedUTC = ts
 	}
 	for k, v := range in.AchievementUnlocked {
 		ck := sanitizeLessonIdentifier(k, 48)
-		if ck != "" {
-			out.AchievementUnlocked[ck] = sanitizeSingleLine(v, 48)
+		ct := sanitizeRFC3339(v)
+		if ck != "" && ct != "" {
+			out.AchievementUnlocked[ck] = ct
 		}
 	}
-	for _, p := range in.Agents {
+	out.Archived = sanitizeArchivedTotals(in.Archived)
+
+	rawKeys := make([]string, 0, len(in.Agents))
+	for k := range in.Agents {
+		rawKeys = append(rawKeys, k)
+	}
+	sort.Strings(rawKeys)
+
+	dedup := make(map[string]AgentProfile, len(rawKeys))
+	for _, rawKey := range rawKeys {
+		p := in.Agents[rawKey]
 		id := sanitizeLessonIdentifier(p.AgentID, 64)
+		if id == "" {
+			id = sanitizeLessonIdentifier(rawKey, 64)
+		}
 		if id == "" {
 			continue
 		}
@@ -574,18 +660,85 @@ func sanitizeLoadedFleet(in fleetRecord) *fleetRecord {
 		p.CurrentProject = sanitizeLessonIdentifier(p.CurrentProject, 80)
 		p.CurrentTaskID = sanitizeLessonIdentifier(p.CurrentTaskID, 32)
 		p.CurrentTaskTitle = sanitizeLessonText(p.CurrentTaskTitle, 140)
-		p.FirstSeenUTC = sanitizeSingleLine(p.FirstSeenUTC, 48)
-		p.LastSeenUTC = sanitizeSingleLine(p.LastSeenUTC, 48)
-		p.CostUSD = clampPositive(p.CostUSD)
-		p.DurationSec = clampPositive(p.DurationSec)
-		p.EVCapturedUSD = clampPositive(p.EVCapturedUSD)
+		p.FirstSeenUTC = sanitizeRFC3339(p.FirstSeenUTC)
+		p.LastSeenUTC = sanitizeRFC3339(p.LastSeenUTC)
+		p.XP = clampNonNegInt(p.XP)
+		p.SessionsLaunched = clampNonNegInt(p.SessionsLaunched)
+		p.TasksClaimed = clampNonNegInt(p.TasksClaimed)
+		p.TasksCompleted = clampNonNegInt(p.TasksCompleted)
+		p.MessagesSent = clampNonNegInt(p.MessagesSent)
+		p.TokensUsed = clampNonNegInt(p.TokensUsed)
+		p.VerifiedProofs = clampNonNegInt(p.VerifiedProofs)
+		p.ChainsVerified = clampNonNegInt(p.ChainsVerified)
+		p.LessonsContributed = clampNonNegInt(p.LessonsContributed)
+		p.RCICycles = clampNonNegInt(p.RCICycles)
+		p.CostUSD = roundMetric(clampPositive(p.CostUSD))
+		p.DurationSec = roundMetric(clampPositive(p.DurationSec))
+		p.EVCapturedUSD = roundMetric(clampPositive(p.EVCapturedUSD))
 		enrichAgentDerivedFields(&p)
-		out.Agents[id] = p
-		if len(out.Agents) >= maxTrackedAgents {
-			break
+		if prev, exists := dedup[id]; !exists || p.XP > prev.XP || (p.XP == prev.XP && p.LastSeenUTC > prev.LastSeenUTC) {
+			dedup[id] = p
+		}
+	}
+
+	candidates := make([]AgentProfile, 0, len(dedup))
+	for _, p := range dedup {
+		candidates = append(candidates, p)
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if candidates[i].XP != candidates[j].XP {
+			return candidates[i].XP > candidates[j].XP
+		}
+		if candidates[i].LastSeenUTC != candidates[j].LastSeenUTC {
+			return candidates[i].LastSeenUTC > candidates[j].LastSeenUTC
+		}
+		return candidates[i].AgentID < candidates[j].AgentID
+	})
+	for i, p := range candidates {
+		if i < maxTrackedAgents {
+			out.Agents[p.AgentID] = p
+		} else {
+			archiveEvictedAgent(&out.Archived, p)
 		}
 	}
 	return out
+}
+
+func sanitizeArchivedTotals(in fleetArchivedTotals) fleetArchivedTotals {
+	return fleetArchivedTotals{
+		AgentsSpawned:  clampNonNegInt(in.AgentsSpawned),
+		Sessions:       clampNonNegInt(in.Sessions),
+		TasksClaimed:   clampNonNegInt(in.TasksClaimed),
+		TasksCompleted: clampNonNegInt(in.TasksCompleted),
+		Messages:       clampNonNegInt(in.Messages),
+		DurationSec:    roundMetric(clampPositive(in.DurationSec)),
+		Tokens:         clampNonNegInt(in.Tokens),
+		CostUSD:        roundMetric(clampPositive(in.CostUSD)),
+		VerifiedProofs: clampNonNegInt(in.VerifiedProofs),
+		ChainsVerified: clampNonNegInt(in.ChainsVerified),
+		RCICycles:      clampNonNegInt(in.RCICycles),
+		EVUSD:          roundMetric(clampPositive(in.EVUSD)),
+		XP:             clampNonNegInt(in.XP),
+	}
+}
+
+func archiveEvictedAgent(dst *fleetArchivedTotals, evicted AgentProfile) {
+	if dst == nil {
+		return
+	}
+	dst.AgentsSpawned = addClampedInt(dst.AgentsSpawned, 1)
+	dst.Sessions = addClampedInt(dst.Sessions, evicted.SessionsLaunched)
+	dst.TasksClaimed = addClampedInt(dst.TasksClaimed, evicted.TasksClaimed)
+	dst.TasksCompleted = addClampedInt(dst.TasksCompleted, evicted.TasksCompleted)
+	dst.Messages = addClampedInt(dst.Messages, evicted.MessagesSent)
+	dst.DurationSec = roundMetric(dst.DurationSec + clampPositive(evicted.DurationSec))
+	dst.Tokens = addClampedInt(dst.Tokens, evicted.TokensUsed)
+	dst.CostUSD = roundMetric(dst.CostUSD + clampPositive(evicted.CostUSD))
+	dst.VerifiedProofs = addClampedInt(dst.VerifiedProofs, evicted.VerifiedProofs)
+	dst.ChainsVerified = addClampedInt(dst.ChainsVerified, evicted.ChainsVerified)
+	dst.RCICycles = addClampedInt(dst.RCICycles, evicted.RCICycles)
+	dst.EVUSD = roundMetric(dst.EVUSD + clampPositive(evicted.EVCapturedUSD))
+	dst.XP = addClampedInt(dst.XP, evicted.XP)
 }
 
 func buildOperatorProfile(rec *fleetRecord, lessonsSaved int, now time.Time) OperatorProfile {
@@ -593,28 +746,40 @@ func buildOperatorProfile(rec *fleetRecord, lessonsSaved int, now time.Time) Ope
 		rec = defaultFleetRecord()
 	}
 	op := OperatorProfile{
-		OperatorName:      firstNonEmptyString(rec.OperatorName, "Hive Operator"),
-		TotalLessonsSaved: lessonsSaved,
-		UpdatedUTC:        rec.UpdatedUTC,
+		OperatorName:        firstNonEmptyString(rec.OperatorName, "Hive Operator"),
+		TotalAgentsSpawned:  clampNonNegInt(rec.Archived.AgentsSpawned),
+		TotalSessions:       clampNonNegInt(rec.Archived.Sessions),
+		TotalTasksClaimed:   clampNonNegInt(rec.Archived.TasksClaimed),
+		TotalTasksCompleted: clampNonNegInt(rec.Archived.TasksCompleted),
+		TotalMessages:       clampNonNegInt(rec.Archived.Messages),
+		TotalDurationSec:    clampPositive(rec.Archived.DurationSec),
+		TotalTokens:         clampNonNegInt(rec.Archived.Tokens),
+		TotalCostUSD:        clampPositive(rec.Archived.CostUSD),
+		TotalVerifiedProofs: clampNonNegInt(rec.Archived.VerifiedProofs),
+		TotalChainsVerified: clampNonNegInt(rec.Archived.ChainsVerified),
+		TotalLessonsSaved:   clampNonNegInt(lessonsSaved),
+		TotalRCICycles:      clampNonNegInt(rec.Archived.RCICycles),
+		TotalEVUSD:          clampPositive(rec.Archived.EVUSD),
+		UpdatedUTC:          rec.UpdatedUTC,
 	}
-	activityXP := 0
+	activityXP := clampNonNegInt(rec.Archived.XP)
 	for _, a := range rec.Agents {
-		op.TotalAgentsSpawned++
+		op.TotalAgentsSpawned = addClampedInt(op.TotalAgentsSpawned, 1)
 		if isAgentRecentlyActive(a, now) {
 			op.ActiveAgents++
 		}
-		op.TotalSessions += a.SessionsLaunched
-		op.TotalTasksClaimed += a.TasksClaimed
-		op.TotalTasksCompleted += a.TasksCompleted
-		op.TotalMessages += a.MessagesSent
-		op.TotalDurationSec += a.DurationSec
-		op.TotalTokens += a.TokensUsed
-		op.TotalCostUSD += a.CostUSD
-		op.TotalVerifiedProofs += a.VerifiedProofs
-		op.TotalChainsVerified += a.ChainsVerified
-		op.TotalRCICycles += a.RCICycles
-		op.TotalEVUSD += a.EVCapturedUSD
-		activityXP += a.XP
+		op.TotalSessions = addClampedInt(op.TotalSessions, a.SessionsLaunched)
+		op.TotalTasksClaimed = addClampedInt(op.TotalTasksClaimed, a.TasksClaimed)
+		op.TotalTasksCompleted = addClampedInt(op.TotalTasksCompleted, a.TasksCompleted)
+		op.TotalMessages = addClampedInt(op.TotalMessages, a.MessagesSent)
+		op.TotalDurationSec += clampPositive(a.DurationSec)
+		op.TotalTokens = addClampedInt(op.TotalTokens, a.TokensUsed)
+		op.TotalCostUSD += clampPositive(a.CostUSD)
+		op.TotalVerifiedProofs = addClampedInt(op.TotalVerifiedProofs, a.VerifiedProofs)
+		op.TotalChainsVerified = addClampedInt(op.TotalChainsVerified, a.ChainsVerified)
+		op.TotalRCICycles = addClampedInt(op.TotalRCICycles, a.RCICycles)
+		op.TotalEVUSD += clampPositive(a.EVCapturedUSD)
+		activityXP = addClampedInt(activityXP, a.XP)
 	}
 	op.TotalDurationSec = roundMetric(op.TotalDurationSec)
 	op.TotalCostUSD = roundMetric(op.TotalCostUSD)
@@ -630,10 +795,10 @@ func buildOperatorProfile(rec *fleetRecord, lessonsSaved int, now time.Time) Ope
 	bonusXP := 0
 	for _, ach := range op.Achievements {
 		if ach.Unlocked {
-			bonusXP += ach.XPReward
+			bonusXP = addClampedInt(bonusXP, ach.XPReward)
 		}
 	}
-	op.XP = activityXP + bonusXP
+	op.XP = addClampedInt(activityXP, bonusXP)
 	op.Level, op.NextLevelXP = computeLevel(op.XP)
 	op.Title = operatorRankTitle(op.Level)
 	op.Avatar = BuildProceduralAvatar(firstNonEmptyString(rec.OperatorSeed, op.OperatorName), "commander", op.Level)
@@ -641,6 +806,12 @@ func buildOperatorProfile(rec *fleetRecord, lessonsSaved int, now time.Time) Ope
 }
 
 func evaluateAchievements(op OperatorProfile, unlockTimes map[string]string) []Achievement {
+	evProgress := 0
+	if op.TotalEVUSD >= 5000 {
+		evProgress = 5000
+	} else if op.TotalEVUSD > 0 {
+		evProgress = int(op.TotalEVUSD)
+	}
 	defs := []struct {
 		id       string
 		name     string
@@ -657,15 +828,18 @@ func evaluateAchievements(op OperatorProfile, unlockTimes map[string]string) []A
 		{"zero_fp_guardian", "Zero-FP Guardian", "exploit", "Validate 3+ deterministic HTTP proofs with 0% false positives.", 300, op.TotalVerifiedProofs, 3},
 		{"wisdom_keeper", "Wisdom Keeper", "self_heal", "Contribute 3+ global cheat-sheet lessons to _global/LESSONS.md.", 150, op.TotalLessonsSaved, 3},
 		{"rci_architect", "RCI² Architect", "self_heal", "Run 2+ closed-loop recursive harness improvement cycles.", 250, op.TotalRCICycles, 2},
-		{"positive_ev_sovereign", "Positive-EV Sovereign", "business", "Capture $5,000+ in verified expected value across campaigns.", 500, int(op.TotalEVUSD), 5000},
+		{"positive_ev_sovereign", "Positive-EV Sovereign", "business", "Capture $5,000+ in verified expected value across campaigns.", 500, evProgress, 5000},
 	}
 	out := make([]Achievement, 0, len(defs))
 	for _, d := range defs {
-		prog := min(max(0, d.progress), d.target)
-		unlocked := d.progress >= d.target
 		unlockedUTC := ""
-		if unlocked && unlockTimes != nil {
+		if unlockTimes != nil {
 			unlockedUTC = unlockTimes[d.id]
+		}
+		unlocked := d.progress >= d.target || unlockedUTC != ""
+		prog := min(max(0, d.progress), d.target)
+		if unlocked {
+			prog = d.target
 		}
 		out = append(out, Achievement{
 			ID:          d.id,
@@ -752,9 +926,22 @@ func computeLevel(xp int) (int, int) {
 	if xp < 0 {
 		xp = 0
 	}
+	if xp > maxLevelXP {
+		xp = maxLevelXP
+	}
 	lvl := 1 + int(math.Floor(math.Sqrt(float64(xp)/100.0)))
 	nextXP := lvl * lvl * 100
 	return lvl, nextXP
+}
+
+func addMulClampedInt(cur, count, weight int) int {
+	if count <= 0 || weight <= 0 {
+		return clampNonNegInt(cur)
+	}
+	if count > maxLevelXP/weight {
+		return maxLevelXP
+	}
+	return min(maxLevelXP, addClampedInt(cur, count*weight))
 }
 
 func operatorRankTitle(level int) string {
@@ -815,9 +1002,6 @@ func xpForCompletedTask(priority string) int {
 }
 
 func isAgentRecentlyActive(p AgentProfile, now time.Time) bool {
-	if p.Status == "working" && p.CurrentTaskID != "" {
-		return true
-	}
 	if p.LastSeenUTC == "" {
 		return false
 	}
@@ -841,19 +1025,37 @@ func normalizeAgentStatus(s string) string {
 	}
 }
 
-func evictOldestIdleAgent(agents map[string]AgentProfile) {
+func agentEvictStatusRank(status string) int {
+	switch status {
+	case "idle":
+		return 0
+	case "blocked":
+		return 1
+	default:
+		return 2
+	}
+}
+
+func evictOldestIdleAgent(agents map[string]AgentProfile) (AgentProfile, bool) {
 	var evictKey string
-	var oldestTS string
+	var evictProf AgentProfile
+	evictRank := 3
 	for k, v := range agents {
-		if evictKey == "" || (v.Status == "idle" && agents[evictKey].Status != "idle") ||
-			(v.Status == agents[evictKey].Status && v.LastSeenUTC < oldestTS) {
+		r := agentEvictStatusRank(v.Status)
+		if evictKey == "" ||
+			r < evictRank ||
+			(r == evictRank && v.LastSeenUTC < evictProf.LastSeenUTC) ||
+			(r == evictRank && v.LastSeenUTC == evictProf.LastSeenUTC && k < evictKey) {
 			evictKey = k
-			oldestTS = v.LastSeenUTC
+			evictProf = v
+			evictRank = r
 		}
 	}
-	if evictKey != "" {
-		delete(agents, evictKey)
+	if evictKey == "" {
+		return AgentProfile{}, false
 	}
+	delete(agents, evictKey)
+	return evictProf, true
 }
 
 func firstNonEmptyString(vals ...string) string {

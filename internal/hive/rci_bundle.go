@@ -294,6 +294,42 @@ func sanitizeRCIEndpoint(raw string) (string, bool) {
 }
 
 func redactSensitiveText(s string, maxBytes int) string {
+	return redactSensitiveTextWithOptions(s, maxBytes, false)
+}
+
+func sanitizeBoardText(raw string, maxBytes int) string {
+	return sanitizeSingleLine(redactSensitiveTextWithOptions(raw, maxBytes, true), maxBytes)
+}
+
+func isSafeRelativeBoardRoute(core string) bool {
+	if !strings.HasPrefix(core, "/") || len(core) <= 1 || strings.HasPrefix(core, "//") {
+		return false
+	}
+	if strings.Contains(core, "..") || strings.ContainsAny(core, "\\?#@") {
+		return false
+	}
+	lower := strings.ToLower(core)
+	for _, hostPref := range []string{
+		"/users/", "/home/", "/var/", "/etc/", "/tmp/", "/private/",
+		"/opt/", "/root/", "/mnt/", "/volumes/", "/proc/", "/sys/",
+		"/usr/", "/bin/", "/sbin/", "/lib/", "/dev/",
+	} {
+		if strings.HasPrefix(lower, hostPref) || lower == strings.TrimSuffix(hostPref, "/") {
+			return false
+		}
+	}
+	for _, seg := range strings.Split(strings.TrimPrefix(core, "/"), "/") {
+		if seg == "" {
+			continue
+		}
+		if isSensitiveHostname(seg) {
+			return false
+		}
+	}
+	return true
+}
+
+func redactSensitiveTextWithOptions(s string, maxBytes int, allowRelativeRoutes bool) string {
 	clean := sanitizeSingleLine(s, max(4096, maxBytes*8))
 
 	clean = reAnyURI.ReplaceAllStringFunc(clean, func(m string) string {
@@ -326,6 +362,8 @@ func redactSensitiveText(s string, maxBytes int) string {
 		} else if strings.HasPrefix(core, "/") && len(core) > 1 {
 			if safePath, ok := sanitizeRCIEndpoint(core); ok {
 				words[i] = lead + safePath + trail
+			} else if allowRelativeRoutes && isSafeRelativeBoardRoute(core) {
+				words[i] = lead + core + trail
 			} else {
 				words[i] = lead + "[redacted-endpoint]" + trail
 			}

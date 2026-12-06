@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"path/filepath"
 	"strings"
@@ -651,5 +652,86 @@ func TestProxySwarmDedupAndAutoWitness(t *testing.T) {
 	_ = send2("/safe/items/2", "Bearer valid-user", "https://a.example")
 	if st2 := p2.Stats(); st2.AutoProofsSealed != 0 {
 		t.Fatalf("CR-03: expected 0 forged auto-proofs on secure endpoints & same-tenant reads, got %+v", st2)
+	}
+}
+
+func TestAllowPrivatePermitsRFC1918WhileBlockingMetadataAndLoopback(t *testing.T) {
+	pDefault, err := New(Config{ListenAddr: "127.0.0.1:0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pDefault.validateAddr(netip.MustParseAddr("172.18.0.5")); !errors.Is(err, ErrSSRFBlocked) {
+		t.Fatalf("default proxy must block RFC1918, got %v", err)
+	}
+
+	pPriv, err := New(Config{ListenAddr: "127.0.0.1:0", AllowPrivate: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, okIP := range []string{"10.0.0.5", "172.18.0.5", "192.168.1.20"} {
+		if err := pPriv.validateAddr(netip.MustParseAddr(okIP)); err != nil {
+			t.Fatalf("AllowPrivate proxy must permit %s, got %v", okIP, err)
+		}
+	}
+	for _, blockedIP := range []string{"169.254.169.254", "127.0.0.1", "0.0.0.0", "100.64.0.1"} {
+		if err := pPriv.validateAddr(netip.MustParseAddr(blockedIP)); !errors.Is(err, ErrSSRFBlocked) {
+			t.Fatalf("AllowPrivate proxy must STILL block %s, got %v", blockedIP, err)
+		}
+	}
+}
+
+func TestConnectPlainHTTPTunnelChainedBehindMITM(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"ok":true}`)
+	}))
+	defer upstream.Close()
+	upURL, _ := url.Parse(upstream.URL)
+
+	p, err := New(Config{
+		ListenAddr:    "127.0.0.1:0",
+		AllowLoopback: true,
+		EnableDedup:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr, err := p.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = p.Close() }()
+
+	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	_, _ = fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", upURL.Host, upURL.Host)
+	br := bufio.NewReader(conn)
+	statusLine, err := br.ReadString('\n')
+	if err != nil || !strings.Contains(statusLine, "200") {
+		t.Fatalf("expected 200 Connection Established, got %q (err=%v)", statusLine, err)
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil || line == "\r\n" {
+			break
+		}
+	}
+	// Send plain HTTP inside the CONNECT tunnel (exact pattern used by go-mitmproxy / ARTEX :8788).
+	_, _ = fmt.Fprintf(conn, "GET /health HTTP/1.1\r\nHost: %s\r\n\r\n", upURL.Host)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatalf("plain HTTP over CONNECT failed: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"ok":true`) {
+		t.Fatalf("expected 200 {ok:true}, got %d %q", resp.StatusCode, string(body))
+	}
+	if resp.Header.Get("X-Wire-Capture-ID") == "" {
+		t.Fatalf("expected X-Wire-Capture-ID header on tunneled plain HTTP response")
 	}
 }

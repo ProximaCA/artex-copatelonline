@@ -59,6 +59,7 @@ type Config struct {
 	AdminToken        string
 	AllowedHosts      []string
 	AllowLoopback     bool
+	AllowPrivate      bool
 	MaxRPS            float64
 	MaxCaptures       int
 	MaxBodyBytes      int64

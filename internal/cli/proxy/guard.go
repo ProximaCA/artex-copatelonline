@@ -150,7 +150,13 @@ func (p *Proxy) validateAddr(addr netip.Addr) error {
 		}
 		return ErrSSRFBlocked
 	}
-	if addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() || addr.IsInterfaceLocalMulticast() {
+	if addr.IsPrivate() {
+		if p.cfg.AllowPrivate {
+			return nil
+		}
+		return ErrSSRFBlocked
+	}
+	if addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() || addr.IsInterfaceLocalMulticast() {
 		return ErrSSRFBlocked
 	}
 	if addr.Is4() {

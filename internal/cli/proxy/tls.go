@@ -20,6 +20,13 @@ import (
 	"github.com/ProximaCA/artex-copatelonline/internal/apperr"
 )
 
+type peekedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c *peekedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
+
 func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	authority := strings.TrimSpace(r.Host)
 	if authority == "" {
@@ -45,11 +52,6 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	leafCert, err := p.leafCertForHost(hostOnly)
-	if err != nil {
-		writeProxyError(w, http.StatusInternalServerError, apperr.CodeInternalError, "failed to mint leaf certificate")
-		return
-	}
 	hj, ok := w.(http.Hijacker)
 	if !ok {
 		writeProxyError(w, http.StatusInternalServerError, apperr.CodeInternalError, "response writer does not support hijacking")
@@ -64,17 +66,38 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if _, err := io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
 		return
 	}
-	tlsConn := tls.Server(clientConn, &tls.Config{
-		MinVersion:   tls.VersionTLS12,
-		Certificates: []tls.Certificate{*leafCert},
-	})
-	if err := tlsConn.HandshakeContext(r.Context()); err != nil {
+
+	rawBR := bufio.NewReaderSize(clientConn, 32*1024)
+	_ = clientConn.SetReadDeadline(time.Now().Add(15 * time.Second))
+	first, err := rawBR.Peek(1)
+	if err != nil {
 		return
 	}
-	defer func() { _ = tlsConn.Close() }()
 
-	br := bufio.NewReaderSize(tlsConn, 32*1024)
-	_ = tlsConn.SetReadDeadline(time.Now().Add(15 * time.Second))
+	scheme := "http"
+	var wireConn net.Conn = clientConn
+	br := rawBR
+
+	// 0x16 = TLS Handshake record; anything else is plain HTTP over CONNECT (e.g. chained MITM proxies like ARTEX :8788).
+	if first[0] == 0x16 {
+		leafCert, certErr := p.leafCertForHost(hostOnly)
+		if certErr != nil {
+			return
+		}
+		tlsConn := tls.Server(&peekedConn{Conn: clientConn, r: rawBR}, &tls.Config{
+			MinVersion:   tls.VersionTLS12,
+			Certificates: []tls.Certificate{*leafCert},
+		})
+		if hsErr := tlsConn.HandshakeContext(r.Context()); hsErr != nil {
+			return
+		}
+		defer func() { _ = tlsConn.Close() }()
+		scheme = "https"
+		wireConn = tlsConn
+		br = bufio.NewReaderSize(tlsConn, 32*1024)
+	}
+
+	_ = wireConn.SetReadDeadline(time.Now().Add(15 * time.Second))
 	innerReq, err := http.ReadRequest(br)
 	if err != nil {
 		return
@@ -82,26 +105,26 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = innerReq.Body.Close() }()
 
 	if innerReq.URL.Host != "" && !sameAuthorityHost(innerReq.URL.Host, authority) {
-		writeConnError(tlsConn, http.StatusForbidden, "SCOPE_BLOCKED", ErrScopeBlocked.Error())
+		writeConnError(wireConn, http.StatusForbidden, "SCOPE_BLOCKED", ErrScopeBlocked.Error())
 		return
 	}
 	targetHost := authority
 	if innerReq.Host != "" && !sameAuthorityHost(innerReq.Host, authority) {
-		writeConnError(tlsConn, http.StatusForbidden, "SCOPE_BLOCKED", ErrScopeBlocked.Error())
+		writeConnError(wireConn, http.StatusForbidden, "SCOPE_BLOCKED", ErrScopeBlocked.Error())
 		return
 	}
 	if !p.isHostInScope(targetHost) {
-		writeConnError(tlsConn, http.StatusForbidden, "SCOPE_BLOCKED", ErrScopeBlocked.Error())
+		writeConnError(wireConn, http.StatusForbidden, "SCOPE_BLOCKED", ErrScopeBlocked.Error())
 		return
 	}
-	ex, resp, bodyBytes, rtErr := p.roundTripAndCapture(r.Context(), innerReq, "https", targetHost)
+	ex, resp, bodyBytes, rtErr := p.roundTripAndCapture(r.Context(), innerReq, scheme, targetHost)
 	if rtErr != nil {
 		status := p.mapUpstreamErrStatus(rtErr)
 		code := "UPSTREAM_ERROR"
 		if status == http.StatusForbidden {
 			code = "SSRF_BLOCKED"
 		}
-		writeConnError(tlsConn, status, code, rtErr.Error())
+		writeConnError(wireConn, status, code, rtErr.Error())
 		return
 	}
 	resp.Header.Set(captureHeaderName, ex.CaptureID)
@@ -109,7 +132,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	resp.ContentLength = int64(len(bodyBytes))
 	resp.TransferEncoding = nil
 	resp.Close = true
-	_ = resp.Write(tlsConn)
+	_ = resp.Write(wireConn)
 }
 
 func (p *Proxy) leafCertForHost(host string) (*tls.Certificate, error) {

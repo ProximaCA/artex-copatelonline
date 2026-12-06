@@ -29,6 +29,7 @@ func runWrappedCommand(args []string, stdin io.Reader, stdout, stderr io.Writer)
 	fs.SetOutput(stderr)
 	allowHosts := fs.String("allow-hosts", os.Getenv("COPATEL_PROXY_ALLOW_HOSTS"), "optional comma-separated allowed target hosts (supports *.domain)")
 	allowLoopback := fs.Bool("allow-loopback", false, "allow proxying to loopback targets (disabled by default for SSRF defense)")
+	allowPrivate := fs.Bool("allow-private", false, "allow proxying to RFC1918 private-network staging/Docker targets (cloud metadata link-local remains blocked)")
 	dedup := fs.Bool("dedup", true, "enable swarm-wide idempotent GET/HEAD response deduplication cache")
 	dedupTTL := fs.Duration("dedup-ttl", 60*time.Second, "TTL for proxy swarm dedup cache entries")
 	maxCaptures := fs.Int("max-captures", 4096, "maximum in-memory wire captures retained (up to 8192)")
@@ -94,6 +95,7 @@ func runWrappedCommand(args []string, stdin io.Reader, stdout, stderr io.Writer)
 		AdminToken:       proxyTok,
 		AllowedHosts:     splitCommaTrimmed(*allowHosts),
 		AllowLoopback:    *allowLoopback,
+		AllowPrivate:     *allowPrivate,
 		MaxRPS:           *rps,
 		MaxCaptures:      *maxCaptures,
 		EnableDedup:      *dedup,

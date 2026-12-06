@@ -13,7 +13,18 @@ import (
 )
 
 func TestFetchProfilesAndDispatchTask(t *testing.T) {
+	var dispatchedBody map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/auth/login" {
+			var creds map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&creds)
+			if creds["username"] != "ARTEX" || creds["password"] != "secret-pass" {
+				http.Error(w, "bad creds", http.StatusUnauthorized)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"token": "test-jwt"})
+			return
+		}
 		if r.Header.Get("Authorization") != "Bearer test-jwt" {
 			http.Error(w, "unauthorized", http.StatusUnauthorized)
 			return
@@ -27,6 +38,7 @@ func TestFetchProfilesAndDispatchTask(t *testing.T) {
 				},
 			})
 		case "/api/tasks":
+			_ = json.NewDecoder(r.Body).Decode(&dispatchedBody)
 			_ = json.NewEncoder(w).Encode(map[string]any{"id": json.Number("9007199254740993")})
 		default:
 			http.NotFound(w, r)
@@ -34,7 +46,10 @@ func TestFetchProfilesAndDispatchTask(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	cli := NewClient(srv.URL, "test-jwt")
+	cli := NewClient(srv.URL, "")
+	if tok, err := cli.Login(context.Background(), "", "secret-pass"); err != nil || tok != "test-jwt" {
+		t.Fatalf("expected Login to succeed with test-jwt, got %q (err=%v)", tok, err)
+	}
 	profs, err := cli.FetchProfiles(context.Background())
 	if err != nil || len(profs) != 2 {
 		t.Fatalf("expected 2 profiles, got %v (err=%v)", profs, err)
@@ -52,6 +67,13 @@ func TestFetchProfilesAndDispatchTask(t *testing.T) {
 	taskID, err := cli.DispatchTask(context.Background(), "", req, plan)
 	if err != nil || taskID != "9007199254740993" {
 		t.Fatalf("expected exact 64-bit numeric ID 9007199254740993, got %q (err=%v)", taskID, err)
+	}
+	if _, hasLegacy := dispatchedBody["role_models"]; hasLegacy {
+		t.Fatalf("DispatchTask must not send unsupported role_models to upstream ARTEX: %+v", dispatchedBody)
+	}
+	rawIDs, ok := dispatchedBody["llm_profile_ids"].([]any)
+	if !ok || len(rawIDs) != 2 || dispatchedBody["llm_rotate"] != true {
+		t.Fatalf("expected llm_profile_ids=[2,1] and llm_rotate=true, got %+v", dispatchedBody)
 	}
 
 	for _, badTarget := range []string{

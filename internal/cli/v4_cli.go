@@ -79,6 +79,7 @@ func buildProxyFromArgs(args []string, stderr io.Writer) (*proxy.Proxy, string, 
 	listen := fs.String("listen", defaultProxyListenAddr, "loopback listen address (127.0.0.1:<port>)")
 	allowHosts := fs.String("allow-hosts", os.Getenv("COPATEL_PROXY_ALLOW_HOSTS"), "optional comma-separated allowed target hosts (supports *.domain)")
 	allowLoopback := fs.Bool("allow-loopback", false, "allow proxying to loopback targets (disabled by default for SSRF defense)")
+	allowPrivate := fs.Bool("allow-private", false, "allow proxying to RFC1918 private-network staging/Docker targets (cloud metadata link-local remains blocked)")
 	rps := fs.Float64("rps", defaultProxyRPS, "maximum sliding-window requests per second (0 disables)")
 	maxCaptures := fs.Int("max-captures", 0, "maximum in-memory wire captures retained (default 512, max 8192)")
 	dedup := fs.Bool("dedup", false, "enable swarm-wide idempotent GET/HEAD response deduplication cache")
@@ -131,6 +132,7 @@ func buildProxyFromArgs(args []string, stderr io.Writer) (*proxy.Proxy, string, 
 		AdminToken:        adminTok,
 		AllowedHosts:      splitCommaTrimmed(*allowHosts),
 		AllowLoopback:     *allowLoopback,
+		AllowPrivate:      *allowPrivate,
 		MaxRPS:            *rps,
 		MaxCaptures:       *maxCaptures,
 		EnableDedup:       *dedup,

@@ -1,9 +1,14 @@
 ---
 name: copatel-matrix-guard
-description: Zero-Code Proxy-Sidecar (copatel run), CI Fix-Verification (copatel replay --expect-fixed), Scoped Delta MCP Context, Wire-Attested Merkle Proof Vault, Task-Body Resume Kanban, Provider $/hr Stop-Cock, and Copatel Mesh v2 protocol (MCP + CLI, v3.2.0).
+description: "Use on every security assessment and multi-worker task: persistent route and finding memory, non-overlapping swarm task coordination (avoid duplicate scans), sibling endpoint discovery, multi-step vulnerability chaining, anti-premature-stop gate, and wire-attested HTTP proof validation via mcp__copatel__* tools."
 ---
 
 # Copatel MatrixGuard Protocol
+
+**ARTEX Deferred MCP Invocation (Do This First):** Inside ARTEX, Copatel exposes 16 deferred MCP tools named `mcp__copatel__<tool>`. Load a tool schema once via `SearchExtraTools` (for example `select:mcp__copatel__copatel_project_context,mcp__copatel__copatel_memory_record,mcp__copatel__copatel_validate,mcp__copatel__copatel_finish_check`) and invoke it via `ExecuteExtraTool`:
+- **At task/intent start:** Call `mcp__copatel__copatel_project_context` (`target_url`, `scope`, `max_leads: 15`) to check already-discovered routes, findings, and open leads so workers never repeat identical recon on the same surface.
+- **After every route/clue discovery:** Call `mcp__copatel__copatel_memory_record` (`target_url`, `route`, `severity`, `summary`) so sibling workers immediately inherit the surface and synthesized `/v2/` leads or `CHAIN-xxx` candidates.
+- **Before reporting findings / stopping:** Call `mcp__copatel__copatel_validate` for differential HTTP baseline proof and `mcp__copatel__copatel_finish_check` before concluding.
 
 When `copatel` MCP tools or CLI (`copatel`) are available, every solo agent and multi-agent swarm MUST follow these 8 operational rules:
 

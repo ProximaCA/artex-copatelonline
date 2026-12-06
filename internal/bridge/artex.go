@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -78,6 +79,60 @@ func (c *Client) SetBreakerCooldown(d time.Duration) {
 	c.mu.Lock()
 	c.cooldown = d
 	c.mu.Unlock()
+}
+
+// Login exchanges ARTEX credentials at POST /api/auth/login for a session JWT and stores it on the client.
+func (c *Client) Login(ctx context.Context, username, password string) (string, error) {
+	if !c.Enabled() {
+		return "", errors.New("artex bridge is not configured")
+	}
+	if strings.TrimSpace(password) == "" {
+		return "", errors.New("artex login password is required")
+	}
+	user := strings.TrimSpace(username)
+	if user == "" {
+		user = "ARTEX"
+	}
+	raw, err := json.Marshal(map[string]string{
+		"username": user,
+		"password": password,
+	})
+	if err != nil {
+		return "", err
+	}
+	lctx, cancel := withMaxTimeout(ctx, defaultDispatchTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(lctx, http.MethodPost, c.baseURL+"/api/auth/login", bytes.NewReader(raw))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return "", fmt.Errorf("artex /api/auth/login status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var res struct {
+		Token string `json:"token"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&res); err != nil {
+		return "", err
+	}
+	tok := strings.TrimSpace(res.Token)
+	if tok == "" {
+		return "", errors.New("artex /api/auth/login returned empty token")
+	}
+	c.mu.Lock()
+	c.token = tok
+	c.mu.Unlock()
+	return tok, nil
 }
 
 // Enabled reports whether a remote ARTEX endpoint is configured.
@@ -421,8 +476,11 @@ func (c *Client) DispatchTask(ctx context.Context, name string, req planner.Plan
 		"seed_first_intent": true,
 		"coverage_enabled":  true,
 	}
-	if len(plan.RoleModels) > 0 {
-		payload["role_models"] = plan.RoleModels
+	if profileIDs := c.resolveProfileIDs(plan.FlagshipModel, plan.RoutineModel); len(profileIDs) > 0 {
+		payload["llm_profile_ids"] = profileIDs
+		if len(profileIDs) > 1 {
+			payload["llm_rotate"] = true
+		}
 	}
 
 	raw, err := json.Marshal(payload)
@@ -586,9 +644,44 @@ func parseRawID(raw json.RawMessage) (string, error) {
 	return "", errors.New("unsupported resource id format in ARTEX response")
 }
 
+func (c *Client) resolveProfileIDs(models ...string) []int64 {
+	c.mu.Lock()
+	profs := append([]planner.ModelProfile(nil), c.cachedProfiles...)
+	c.mu.Unlock()
+	if len(profs) == 0 {
+		return nil
+	}
+	var ids []int64
+	seen := make(map[int64]struct{}, len(models))
+	for _, want := range models {
+		w := strings.TrimSpace(want)
+		if w == "" {
+			continue
+		}
+		for _, p := range profs {
+			if !strings.EqualFold(strings.TrimSpace(p.Model), w) {
+				continue
+			}
+			id, err := strconv.ParseInt(strings.TrimSpace(p.ID), 10, 64)
+			if err != nil || id <= 0 {
+				continue
+			}
+			if _, ok := seen[id]; !ok {
+				seen[id] = struct{}{}
+				ids = append(ids, id)
+			}
+			break
+		}
+	}
+	return ids
+}
+
 func (c *Client) attachAuth(req *http.Request) {
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
+	c.mu.Lock()
+	tok := c.token
+	c.mu.Unlock()
+	if tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 }
 
